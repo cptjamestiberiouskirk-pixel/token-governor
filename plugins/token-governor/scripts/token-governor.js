@@ -18,8 +18,8 @@ const PENDING_TTL_MS = 15000;
 const MAX_LEDGER_READS = 512;
 const MIN_SETTLED_PLANNER_CALLS = 3;
 
-const COORD_MAX_BYTES = 24000;
-const COORD_MAX_SPAN = 400;
+const COORD_MAX_BYTES = 32000;
+const COORD_MAX_SPAN = 600;
 const SUBAGENT_MAX_BYTES = 36000;
 const SUBAGENT_MAX_SPAN = 800;
 
@@ -1072,7 +1072,7 @@ function handlePreRead(payload, deps = {}) {
         const lineCount = countLinesFast(opened.fd, opened.size, fsImpl);
         rangeDeniedReason =
           `${baseName} is ${opened.size} bytes (${lineCount} lines). ` +
-          `Pass both StartLine and EndLine (max ${maxSpan}-line span, e.g. StartLine: 1, EndLine: 250) ` +
+          `Pass both StartLine and EndLine (max ${maxSpan}-line span, e.g. StartLine: 1, EndLine: ${maxSpan}) ` +
           `for targeted sections, run a scratch search script, or delegate full-file analysis to lean-auditor / lean-worker.`;
       }
     }
@@ -1323,6 +1323,7 @@ function handlePreInvocation(payload, deps = {}) {
               `(hard orchestrator threshold: 135K). Act strictly as an orchestrator: ` +
               `delegate all remaining multi-file reads, large code or doc edits, and review passes ` +
               `to fresh lean-worker or lean-auditor subagents (max 2 concurrent heavy workers), ` +
+              `do not re-read files once a subagent returns tool-verified file:line evidence, ` +
               `and save a Trailmark checkpoint at milestone completion if Trailmark is set up for this repo.`;
           }
         } else if (tokens >= COORD_SOFT_TOKENS) {
@@ -1331,10 +1332,11 @@ function handlePreInvocation(payload, deps = {}) {
             shouldSave = true;
             message =
               `[token-governor] Context is at ~${Math.round(tokens / 1000)}K tokens ` +
-              `(delegation threshold: 80K). Keep small lookups (<= 3 turns, < 18K data) inline ` +
-              `via bounded StartLine/EndLine reads or consolidated scratch/ scripts, and delegate ` +
-              `multi-step (>= 4 turns) or file-heavy (>= 18K data) work to lean-worker, lean-auditor, ` +
-              `or run_workflow (max 2 concurrent heavy workers).`;
+              `(delegation threshold: 80K). Since Coordinator context is >= 60K, keep only targeted ` +
+              `spot-checks inline via bounded StartLine/EndLine reads (<= 600 lines) or consolidated scratch/ scripts, ` +
+              `delegate multi-file, >= 45K-token, or multi-stage work to lean-worker, lean-auditor, ` +
+              `or run_workflow (max 2 concurrent heavy workers), and do not re-read files once a subagent ` +
+              `returns tool-verified file:line evidence.`;
           }
         }
       } else if (tokens >= SUBAGENT_HARD_TOKENS) {

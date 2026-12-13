@@ -48,7 +48,7 @@ token-governor/
 
 3. **Role-Aware Large-File Range Gate (`--pre-read`)**:
    - Identifies Coordinator vs Subagent sessions by scanning top-level JSONL records in the opening `512 KB` (`64 KB` streaming chunks) of `transcript_full.jsonl` for `"source": "USER_EXPLICIT"` before the first `"type": "PLANNER_RESPONSE"` (sizing the header window above `SessionStart` handoff injections while ignoring escaped text inside prompt bodies).
-   - **Coordinator**: text files `<= 24,000` bytes pass unbounded; text files `> 24,000` bytes require explicit `StartLine` and `EndLine` with `1 <= StartLine <= EndLine` and span `<= 400` lines.
+   - **Coordinator**: text files `<= 32,000` bytes pass unbounded; text files `> 32,000` bytes require explicit `StartLine` and `EndLine` with `1 <= StartLine <= EndLine` and span `<= 600` lines.
    - **Subagents**: text files `<= 36,000` bytes pass unbounded; text files `> 36,000` bytes require explicit `StartLine` and `EndLine` with span `<= 800` lines.
    - Non-rangeable binary and media formats (`.png`, `.webp`, `.pdf`, `.zip`, or files with a `0x00` byte in the first `8 KB`) are exempt from line-range requirements while `.svg` remains range-gated as XML text.
 
@@ -57,8 +57,10 @@ token-governor/
    - Persists state under `<artifactDirectoryPath>/scratch/.token-governor-<conversationId>.json` via cross-process lockfile + atomic temp-file rename **before** emitting `injectSteps`; if state cannot be persisted, emits `{}` so notices can never loop across tool calls.
    - Threshold buckets: Coordinator `80,000` tokens (soft delegation guidance), Coordinator `135,000` tokens (hard orchestrator firewall below the Tier-1 TPM ceiling), and Subagent `135,000` tokens (stage-split wrap-up guidance). Resets automatically once per compaction or when context drops below `65,000` tokens.
 
-5. **Pre-Bundled Lean Subagents (`lean-worker` & `lean-auditor`)**:
-   - Sheds MCP server schemas and orchestration catalogs on child tasks (`~16.0K-16.8K` Turn-1 header vs `~25.8K+` on `self`) while preserving `Model: "inherit"` and `send_message` reporting.
+5. **Cold-Coordinator Inline Gate, Single-Owner Delegation & Lean Subagents (`AGENTS.md`, `lean-worker`, `lean-auditor`)**:
+   - Keeps cold-Coordinator work (`< 60K` context, `<= 5` turns, `< 45K` tokens / `~160 KB` of file/tool output) inline using parallel batched `read_file` calls (`<= 600`-line spans), reserving subagent delegation for `>= 60K` Coordinator context, `>= 45K` tokens of data, or multi-stage (`edit + test + review`, `>= 6` turns) workflows.
+   - Enforces Single-Owner Delegation: once `lean-auditor` or `lean-worker` returns tool-verified `file:line` evidence, the Coordinator does not re-read the audited or edited files (at most 1 bounded spot-check if an ambiguity or contradiction exists).
+   - Sheds MCP server schemas and orchestration catalogs on child tasks (`~14.7K-16.8K` Turn-1 header vs `~25.8K+` on `self`) while preserving `Model: "inherit"` and `send_message` reporting.
 
 ## Usage (PowerShell 7 `pwsh`)
 
@@ -96,8 +98,8 @@ The repository has no GitHub Actions security scan. An earlier `codex-security.y
 
 ## Troubleshooting
 
-- **Transient Windows `.install-*` folder lock during `agy plugin install`**:
-  If an antivirus scanner or open handle briefly blocks directory rename under `~/.gemini/config/plugins/`, remove stale staging folders and re-run `-Install`:
+- **Windows directory-watcher lock & `.install-*` staging during `agy plugin install`**:
+  While Antigravity IDE (`language_server.exe`) is open, its `ReadDirectoryChangesW` watcher can block `agy plugin install` from renaming `~/.gemini/config/plugins/token-governor`. `install.ps1 -Install` handles this automatically: after passing `agy plugin validate --strict --json`, it temporarily disables `token-governor`, falls back to an atomic in-place file sync when `token-governor` is already registered at non-reparse `~/.gemini/config/plugins/token-governor`, cleans up any leftover `.install-*` staging folders, re-enables the plugin in `finally`, and verifies the active version via `agy plugin list --json`. If a manual `agy plugin install` call ever leaves a stale staging folder behind:
   ```powershell
   Remove-Item -Path "$HOME\.gemini\config\plugins\.install-*" -Recurse -Force
   pwsh -NoProfile -File "E:\Code\token-governor\install.ps1" -Install

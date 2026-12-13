@@ -226,19 +226,201 @@ if ($Uninstall) {
 
 Invoke-Checks -AgyExe $agyExe -NodeInfo $nodeInfo
 
-if ($Install) {
-    Write-Host "[INFO] Installing plugin bundle from $PluginDir"
-    $instOut = (& $agyExe plugin install $PluginDir 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning "If Windows encountered a transient folder-rename lock, run: Remove-Item -Path `"$HOME\.gemini\config\plugins\.install-*`" -Recurse -Force"
-        throw "agy plugin install failed (exit $LASTEXITCODE): $instOut"
+function Assert-NonReparseDirectory {
+    param([string]$LiteralDir)
+    if (-not (Test-Path -LiteralPath $LiteralDir -PathType Container)) {
+        throw "Expected existing directory at $LiteralDir."
     }
-    if ($instOut) {
-        Write-Host $instOut
+    $item = Get-Item -LiteralPath $LiteralDir -Force
+    if (-not $item.PSIsContainer) {
+        throw "Path is not a directory: $LiteralDir"
+    }
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing operation on reparse-point directory: $LiteralDir"
+    }
+}
+
+function Remove-NewInstallStagingDirs {
+    param(
+        [string]$PluginsRoot,
+        [System.Collections.Generic.HashSet[string]]$PreExistingNames
+    )
+    if (-not (Test-Path -LiteralPath $PluginsRoot -PathType Container)) {
+        return
+    }
+    Assert-NonReparseDirectory -LiteralDir $PluginsRoot
+    $stagingDirs = @(Get-ChildItem -LiteralPath $PluginsRoot -Force -Directory -Filter '.install-*' -ErrorAction SilentlyContinue)
+    foreach ($dir in $stagingDirs) {
+        if ($null -ne $PreExistingNames -and $PreExistingNames.Contains($dir.Name)) {
+            continue
+        }
+        if (($dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to remove reparse-point staging folder: $($dir.FullName)"
+        }
+        foreach ($nested in @(Get-ChildItem -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue)) {
+            if (($nested.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Refusing to remove staging folder containing nested reparse point: $($nested.FullName)"
+            }
+        }
+        Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Sync-InstalledPluginInPlace {
+    param(
+        [string]$SourceDir,
+        [string]$PluginsRoot,
+        [string]$ReportedTargetDir
+    )
+    Assert-NonReparseDirectory -LiteralDir $SourceDir
+    Assert-NonReparseDirectory -LiteralDir $PluginsRoot
+
+    $expectedTarget = [System.IO.Path]::GetFullPath((Join-Path $PluginsRoot 'token-governor'))
+    $resolvedCandidate = if ([string]::IsNullOrWhiteSpace($ReportedTargetDir)) {
+        ''
+    } else {
+        [System.IO.Path]::GetFullPath($ReportedTargetDir)
+    }
+    $leaf = Split-Path -Path $expectedTarget -Leaf
+    if ($leaf -cne 'token-governor' -or [string]::IsNullOrWhiteSpace($resolvedCandidate) -or $resolvedCandidate -ine $expectedTarget) {
+        throw "Refusing in-place sync: target '$ReportedTargetDir' did not match expected '$expectedTarget'."
+    }
+    Assert-NonReparseDirectory -LiteralDir $expectedTarget
+
+    foreach ($entry in @(Get-ChildItem -LiteralPath $SourceDir -Recurse -Force)) {
+        if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing in-place sync: reparse point detected in source bundle at $($entry.FullName)"
+        }
+    }
+    foreach ($entry in @(Get-ChildItem -LiteralPath $expectedTarget -Recurse -Force)) {
+        if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing in-place sync: reparse point detected in installed target at $($entry.FullName)"
+        }
+    }
+
+    $srcPrefixLen = ([System.IO.Path]::GetFullPath($SourceDir).TrimEnd('\', '/')).Length + 1
+    $dstRootNorm = $expectedTarget.TrimEnd('\', '/')
+    $expectedRelFiles = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $expectedRelDirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($srcDir in @(Get-ChildItem -LiteralPath $SourceDir -Recurse -Force -Directory)) {
+        $relDir = $srcDir.FullName.Substring($srcPrefixLen).Replace('/', '\')
+        [void]$expectedRelDirs.Add($relDir)
+        $dstSubDir = Join-Path $expectedTarget $relDir
+        if (-not (Test-Path -LiteralPath $dstSubDir)) {
+            New-Item -ItemType Directory -Path $dstSubDir -Force | Out-Null
+        }
+        Assert-NonReparseDirectory -LiteralDir $dstSubDir
+    }
+
+    foreach ($srcFile in @(Get-ChildItem -LiteralPath $SourceDir -Recurse -Force -File)) {
+        $relFile = $srcFile.FullName.Substring($srcPrefixLen).Replace('/', '\')
+        [void]$expectedRelFiles.Add($relFile)
+        $dstFile = Join-Path $expectedTarget $relFile
+        $dstParent = Split-Path -Path $dstFile -Parent
+        if (-not (Test-Path -LiteralPath $dstParent)) {
+            New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+        }
+        Assert-NonReparseDirectory -LiteralDir $dstParent
+        $tmpFile = "$dstFile.tg-sync-$PID.tmp"
+        try {
+            [System.IO.File]::Copy($srcFile.FullName, $tmpFile, $true)
+            [System.IO.File]::Move($tmpFile, $dstFile, $true)
+        } finally {
+            if (Test-Path -LiteralPath $tmpFile) {
+                Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    foreach ($dstFile in @(Get-ChildItem -LiteralPath $expectedTarget -Recurse -Force -File)) {
+        $relDst = $dstFile.FullName.Substring($dstRootNorm.Length + 1).Replace('/', '\')
+        if (-not $expectedRelFiles.Contains($relDst)) {
+            Remove-Item -LiteralPath $dstFile.FullName -Force
+        }
+    }
+
+    $dstDirsDesc = @(Get-ChildItem -LiteralPath $expectedTarget -Recurse -Force -Directory | Sort-Object { $_.FullName.Length } -Descending)
+    foreach ($dstDir in $dstDirsDesc) {
+        $relDstDir = $dstDir.FullName.Substring($dstRootNorm.Length + 1).Replace('/', '\')
+        if (-not $expectedRelDirs.Contains($relDstDir)) {
+            Assert-NonReparseDirectory -LiteralDir $dstDir.FullName
+            Remove-Item -LiteralPath $dstDir.FullName -Recurse -Force
+        }
+    }
+}
+
+if ($Install) {
+    $manifestObj = Get-Content -LiteralPath (Join-Path $PluginDir 'plugin.json') -Raw | ConvertFrom-Json
+    $expectedVersion = [string]$manifestObj.version
+    $preStatus = Get-InstalledPluginStatus -AgyExe $agyExe
+    $wasEnabled = $false
+    if ($preStatus.Installed -and $null -ne $preStatus.Entry -and $null -ne $preStatus.Entry.PSObject.Properties['enabled']) {
+        $wasEnabled = [bool]$preStatus.Entry.enabled
+    }
+
+    $preStagingNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    if (Test-Path -LiteralPath $GlobalPluginsDir -PathType Container) {
+        foreach ($d in @(Get-ChildItem -LiteralPath $GlobalPluginsDir -Force -Directory -Filter '.install-*' -ErrorAction SilentlyContinue)) {
+            [void]$preStagingNames.Add($d.Name)
+        }
+    }
+
+    Write-Host "[INFO] Installing plugin bundle (v$expectedVersion) from $PluginDir"
+    if ($wasEnabled) {
+        Write-Host '[INFO] Temporarily disabling token-governor before install to release Windows directory watchers...'
+        $disOut = (& $agyExe plugin disable token-governor 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) {
+            throw "agy plugin disable token-governor failed (exit $LASTEXITCODE): $disOut"
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    try {
+        $instOut = (& $agyExe plugin install $PluginDir 2>&1 | Out-String).Trim()
+        $instExit = $LASTEXITCODE
+        if ($instExit -eq 0) {
+            if ($instOut) {
+                Write-Host $instOut
+            }
+        } elseif ($preStatus.Installed -and $instOut -match 'moving the installed plugin .* aside: rename .* Access is denied') {
+            Write-Host '[INFO] Active IDE directory-watcher lock detected during folder rename; syncing validated plugin files in-place...'
+            $entryPath = if ($null -ne $preStatus.Entry -and $null -ne $preStatus.Entry.PSObject.Properties['path']) {
+                [string]$preStatus.Entry.path
+            } else {
+                ''
+            }
+            Sync-InstalledPluginInPlace -SourceDir $PluginDir -PluginsRoot $GlobalPluginsDir -ReportedTargetDir $entryPath
+            Remove-NewInstallStagingDirs -PluginsRoot $GlobalPluginsDir -PreExistingNames $preStagingNames
+            Write-Host '[OK] In-place validated plugin file sync completed and .install-* staging folders cleaned.'
+        } else {
+            Write-Warning "If Windows encountered a transient folder-rename lock, run: Remove-Item -Path `"$HOME\.gemini\config\plugins\.install-*`" -Recurse -Force"
+            throw "agy plugin install failed (exit $instExit): $instOut"
+        }
+    } finally {
+        try {
+            Remove-NewInstallStagingDirs -PluginsRoot $GlobalPluginsDir -PreExistingNames $preStagingNames
+        } catch {
+            Write-Warning "Failed to clean up new .install-* staging folder: $($_.Exception.Message)"
+        }
+        if ($wasEnabled) {
+            $enOut = (& $agyExe plugin enable token-governor 2>&1 | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) {
+                throw "agy plugin enable token-governor failed in finally block (exit $LASTEXITCODE): $enOut"
+            }
+            Write-Host '[OK] token-governor re-enabled.'
+        }
     }
     $post = Get-InstalledPluginStatus -AgyExe $agyExe
     if (-not $post.Installed) {
-        throw 'agy plugin install exited 0, but token-governor was not found in agy plugin list --json.'
+        throw 'Plugin install finished, but token-governor was not found in agy plugin list --json.'
     }
-    Write-Host "[OK] token-governor installed and verified in agy plugin list --json."
+    $installedVersion = if ($null -ne $post.Entry -and $null -ne $post.Entry.PSObject.Properties['version']) {
+        [string]$post.Entry.version
+    } else {
+        ''
+    }
+    if ($installedVersion -cne $expectedVersion) {
+        throw "Installed token-governor version mismatch in agy plugin list --json (expected '$expectedVersion', got '$installedVersion')."
+    }
+    Write-Host "[OK] token-governor v$installedVersion installed and verified in agy plugin list --json."
 }
