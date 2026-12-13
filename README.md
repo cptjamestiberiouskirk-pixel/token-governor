@@ -8,14 +8,9 @@ The repository separates development and verification tooling at the root from t
 
 ```text
 token-governor/
-|-- .github/
-|   +-- workflows/
-|       +-- codex-security.yml               # Hardened Codex / Daybreak security scan
 |-- .gitignore
 |-- README.md
 |-- install.ps1                              # PowerShell 7 verifier & installer (CRLF)
-|-- scripts/
-|   +-- codex-security-gh.ps1                # GitHub Environment setup & scan watcher (CRLF)
 |-- tests/
 |   +-- token-governor.test.js               # Zero-dependency node --test suite
 +-- plugins/
@@ -86,25 +81,11 @@ Run the unit and integration test suite directly:
 node --test "E:\Code\token-governor\tests\token-governor.test.js"
 ```
 
-## Codex & Daybreak Security Scanning (GitHub Actions)
+## Security review
 
-`.github/workflows/codex-security.yml` runs `@openai/codex-security@0.13.0` on `ubuntu-24.04` using the same supply-chain and secret-isolation pattern as Trailmark's Claude Code `auto-review.yml` workflow:
+Send changes through pull requests. When the ChatGPT Codex connector has access to this repository, it runs its code review and security review on each PR; request a new round with a PR comment `@codex review` or `@codex security review`.
 
-- **Branch-locked GitHub Environment (`codex-security`)**: Credentials live inside the `codex-security` environment, which is restricted to `main` **before** any secret is uploaded so branch/PR edits cannot exfiltrate credentials.
-- **Subscription OAuth or API Key**: Supports either `CODEX_AUTH_JSON_B64` (base64-encoded `~/.codex/auth.json` from a ChatGPT/Codex login, matching Claude Code's subscription OAuth token workflow) or `CODEX_SECURITY_API_KEY` (an OpenAI API key).
-- **Daybreak selection**: `cyber_access_program: auto` (default) checks your credentials' catalog and automatically prefers `daybreak_blue` when available (falling back to `standard`), or you can explicitly select `daybreak_blue`, `standard`, or `daybreak_red` on dispatch.
-
-Check current GitHub Environment and scan status (read-only default):
-
-```powershell
-pwsh -NoProfile -File "E:\Code\token-governor\scripts\codex-security-gh.ps1"
-```
-
-Create/lock the `codex-security` environment to `main`, upload your local `~/.codex/auth.json` as `CODEX_AUTH_JSON_B64`, trigger a scan, and watch results:
-
-```powershell
-pwsh -NoProfile -File "E:\Code\token-governor\scripts\codex-security-gh.ps1" -ConfigureEnvironment -RunAndWatch
-```
+The repository has no GitHub Actions security scan. An earlier `codex-security.yml` workflow (`@openai/codex-security` on hosted runners) was removed: all three of its runs on 2026-12-12 stopped with exit code 2 after OpenAI's cyber classifier refused the scan at standard access, and it stored a ChatGPT `auth.json` login in a GitHub secret, which OpenAI's CI auth guide (https://learn.chatgpt.com/docs/auth/ci-cd-auth) limits to trusted private runners that keep the refreshed file and that no other machine shares.
 
 ## Troubleshooting
 
