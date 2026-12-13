@@ -1,0 +1,90 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} (Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [22, 24, 26]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          check-latest: true
+
+      - name: Verify pure ASCII tracked files and strict CRLF on install.ps1
+        run: |
+          node -e '
+            "use strict";
+            const { execFileSync } = require("node:child_process");
+            const fs = require("node:fs");
+            const path = require("node:path");
+
+            const files = execFileSync("git", ["ls-files", "-z"])
+              .toString("utf8")
+              .split(String.fromCharCode(0))
+              .filter(Boolean);
+            if (files.length === 0) {
+              throw new Error("git ls-files returned 0 tracked files.");
+            }
+
+            for (const rel of files) {
+              const buf = fs.readFileSync(path.resolve(rel));
+              for (let i = 0; i < buf.length; i++) {
+                if (buf[i] > 0x7f) {
+                  const hex = buf[i].toString(16).toUpperCase().padStart(2, "0");
+                  throw new Error("Non-ASCII byte 0x" + hex + " at offset " + i + " in " + rel);
+                }
+              }
+            }
+
+            const ps1 = fs.readFileSync(path.resolve("install.ps1"));
+            let crlfCount = 0;
+            for (let i = 0; i < ps1.length; i++) {
+              if (ps1[i] === 0x0a) {
+                if (i === 0 || ps1[i - 1] !== 0x0d) {
+                  throw new Error("Bare LF at byte offset " + i + " in install.ps1 (CRLF required).");
+                }
+                crlfCount++;
+              } else if (ps1[i] === 0x0d) {
+                if (i + 1 >= ps1.length || ps1[i + 1] !== 0x0a) {
+                  throw new Error("Bare CR at byte offset " + i + " in install.ps1 (CRLF required).");
+                }
+              }
+            }
+            if (crlfCount === 0) {
+              throw new Error("No CRLF line endings found in install.ps1.");
+            }
+            console.log(
+              "[OK] Pure ASCII verified across " +
+                files.length +
+                " tracked files; install.ps1 uses strict CRLF (" +
+                crlfCount +
+                " lines)."
+            );
+          '
+
+      - name: Run unit and integration test suite
+        run: node --test tests/token-governor.test.js
