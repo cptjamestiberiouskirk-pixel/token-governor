@@ -1532,3 +1532,335 @@ test('18. Regression checks: > 64 KB SessionStart headers, > 256 KB post-compact
   );
 });
 
+test('19. Post-read fallback key promotion/rollback, post-compaction PreInvocation isolation, stale-lock/rename safety, and > 2 MB stdin fail-open', t => {
+  const fx = makeFixture(t);
+
+  // 19a. handlePostRead fallback key rollback and promotion when toolCall.id is empty or pending TTL expired
+  const fbFile = path.join(fx.ws, 'fallback-empty-id.txt');
+  fs.writeFileSync(fbFile, 'fallback-content-v1\n', 'utf8');
+
+  const preEmpty1 = tg.runHook(
+    ['--pre-read'],
+    {
+      conversationId: 'conv-fb-key',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 3,
+      toolCall: { id: '', name: 'read_file', args: { Path: fbFile } },
+    },
+    { nowMs: 1000 }
+  );
+  assert.equal(preEmpty1.decision, 'allow');
+
+  // Active pending entry with empty callId still blocks concurrent duplicate read
+  const preEmptyDup = tg.runHook(
+    ['--pre-read'],
+    {
+      conversationId: 'conv-fb-key',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 3,
+      toolCall: { id: '', name: 'read_file', args: { Path: fbFile } },
+    },
+    { nowMs: 1100 }
+  );
+  assert.equal(preEmptyDup.decision, 'deny');
+
+  // Error with empty callId rolls back pending entry via computeFallbackKey()
+  const postEmptyErr = tg.runHook(
+    ['--post-read'],
+    {
+      conversationId: 'conv-fb-key',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 3,
+      error: 'read declined',
+      toolCall: { id: '', name: 'read_file', args: { Path: fbFile } },
+    },
+    { nowMs: 1200 }
+  );
+  assertValidPostToolOutput(postEmptyErr);
+
+  // Retry after fallback-key rollback is allowed, then promoted to confirmed with empty callId
+  const preEmptyRetry = tg.runHook(
+    ['--pre-read'],
+    {
+      conversationId: 'conv-fb-key',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 4,
+      toolCall: { id: '', name: 'read_file', args: { Path: fbFile } },
+    },
+    { nowMs: 1300 }
+  );
+  assert.equal(preEmptyRetry.decision, 'allow');
+
+  const postEmptyOk = tg.runHook(
+    ['--post-read'],
+    {
+      conversationId: 'conv-fb-key',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 4,
+      error: '',
+      toolCall: { id: '', name: 'read_file', args: { Path: fbFile } },
+    },
+    { nowMs: 1400 }
+  );
+  assertValidPostToolOutput(postEmptyOk);
+
+  const preAfterEmptyConfirm = tg.runHook(
+    ['--pre-read'],
+    {
+      conversationId: 'conv-fb-key',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 5,
+      toolCall: { id: 'later_id', name: 'read_file', args: { Path: fbFile } },
+    },
+    { nowMs: 60000 }
+  );
+  assert.equal(preAfterEmptyConfirm.decision, 'deny');
+  assert.match(preAfterEmptyConfirm.reason, /step 4/);
+
+  // Pending entry whose 15,000 ms TTL expired during user prompt still promotes via computeFallbackKey()
+  const slowFile = path.join(fx.ws, 'fallback-ttl-expired.txt');
+  fs.writeFileSync(slowFile, 'slow-ask-content\n', 'utf8');
+
+  assert.equal(
+    tg.runHook(
+      ['--pre-read'],
+      {
+        conversationId: 'conv-fb-key',
+        workspacePaths: [fx.ws],
+        transcriptPath: fx.coordTranscript,
+        artifactDirectoryPath: fx.artDir,
+        stepIdx: 6,
+        toolCall: { id: 'call_slow', name: 'read_file', args: { Path: slowFile } },
+      },
+      { nowMs: 2000 }
+    ).decision,
+    'allow'
+  );
+
+  const postSlowOk = tg.runHook(
+    ['--post-read'],
+    {
+      conversationId: 'conv-fb-key',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 6,
+      error: '',
+      toolCall: { id: 'call_slow', name: 'read_file', args: { Path: slowFile } },
+    },
+    { nowMs: 25000 }
+  );
+  assertValidPostToolOutput(postSlowOk);
+
+  const preAfterSlowConfirm = tg.runHook(
+    ['--pre-read'],
+    {
+      conversationId: 'conv-fb-key',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 7,
+      toolCall: { id: 'call_slow_dup', name: 'read_file', args: { Path: slowFile } },
+    },
+    { nowMs: 26000 }
+  );
+  assert.equal(preAfterSlowConfirm.decision, 'deny');
+  assert.match(preAfterSlowConfirm.reason, /step 6/);
+
+  // 19b. PreInvocation token calculation right after "# Resuming from a compaction" ignores > 140K pre-compaction PLANNER_RESPONSE
+  const cmpTranscript = path.join(fx.root, 'preinv_compact.jsonl');
+  fs.writeFileSync(
+    cmpTranscript,
+    JSON.stringify({
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      content: 'Initial task',
+    }) +
+      '\n' +
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        input_tokens: 148000,
+        cache_read_tokens: 0,
+        output_tokens: 600,
+      }) +
+      '\n',
+    'utf8'
+  );
+
+  // Before compaction, > 140K triggers the 135K hard notice
+  const preCmpAlert = tg.runHook(['--pre-invocation'], {
+    conversationId: 'conv-preinv-cmp',
+    workspacePaths: [fx.ws],
+    transcriptPath: cmpTranscript,
+    artifactDirectoryPath: fx.artDir,
+    invocationNum: 0,
+  });
+  assertValidPreInvocationOutput(preCmpAlert);
+  assert.match(preCmpAlert.injectSteps[0].systemMessage.systemMessage, /hard orchestrator threshold: 135K/);
+
+  // Append "# Resuming from a compaction" checkpoint (18K base) + post-compaction user prompt (28 chars -> 7 extra tokens)
+  const postCmpPrompt = 'Continue cleanly after reset';
+  fs.appendFileSync(
+    cmpTranscript,
+    JSON.stringify({
+      step_index: 20,
+      source: 'SYSTEM',
+      type: 'CHECKPOINT',
+      input_tokens: 18000,
+      cache_read_tokens: 0,
+      output_tokens: 400,
+      content: '# Resuming from a compaction\nCondensed state.',
+    }) +
+      '\n' +
+      JSON.stringify({
+        step_index: 21,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: postCmpPrompt,
+      }) +
+      '\n',
+    'utf8'
+  );
+
+  const cmpTail = tg.scanTranscriptTail(cmpTranscript);
+  assert.deepEqual(cmpTail, {
+    tokens: 18000 + Math.ceil(postCmpPrompt.length / 4),
+    hasPlannerCall: true,
+    newestCompactionStepIdx: 20,
+  });
+
+  // Fresh conversation does not inherit the 148.6K pre-compaction PLANNER_RESPONSE
+  assert.deepEqual(
+    tg.runHook(['--pre-invocation'], {
+      conversationId: 'conv-preinv-cmp-fresh',
+      workspacePaths: [fx.ws],
+      transcriptPath: cmpTranscript,
+      artifactDirectoryPath: fx.artDir,
+      invocationNum: 0,
+    }),
+    {}
+  );
+
+  // Existing conversation resets buckets on compaction without firing a false alert
+  assert.deepEqual(
+    tg.runHook(['--pre-invocation'], {
+      conversationId: 'conv-preinv-cmp',
+      workspacePaths: [fx.ws],
+      transcriptPath: cmpTranscript,
+      artifactDirectoryPath: fx.artDir,
+      invocationNum: 1,
+    }),
+    {}
+  );
+  const cmpState = JSON.parse(
+    fs.readFileSync(path.join(fx.artDir, 'scratch', '.token-governor-conv-preinv-cmp.json'), 'utf8')
+  );
+  assert.equal(cmpState.lastCompactionStepIdx, 20);
+  assert.deepEqual(cmpState.buckets, {});
+
+  // 19c. Stale .lock (> 2500 ms mtime) is evicted and recovered; saveStateUnlocked rename failure suppresses injection
+  const highTranscript = path.join(fx.root, 'stale_lock_high.jsonl');
+  fs.writeFileSync(
+    highTranscript,
+    JSON.stringify({
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      content: 'Check lock recovery',
+    }) +
+      '\n' +
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        input_tokens: 90000,
+        cache_read_tokens: 0,
+        output_tokens: 300,
+      }) +
+      '\n',
+    'utf8'
+  );
+
+  const scratchDir = path.join(fx.artDir, 'scratch');
+  fs.mkdirSync(scratchDir, { recursive: true });
+  const staleConv = 'conv-stale-lock';
+  const staleLockPath = path.join(scratchDir, `.token-governor-${staleConv}.lock`);
+  fs.writeFileSync(staleLockPath, 'abandoned-lock', 'utf8');
+  const staleEpochSec = (Date.now() - 5000) / 1000;
+  fs.utimesSync(staleLockPath, staleEpochSec, staleEpochSec);
+
+  const recoveredInv = tg.runHook(['--pre-invocation'], {
+    conversationId: staleConv,
+    workspacePaths: [fx.ws],
+    transcriptPath: highTranscript,
+    artifactDirectoryPath: fx.artDir,
+    invocationNum: 0,
+  });
+  assertValidPreInvocationOutput(recoveredInv);
+  assert.match(recoveredInv.injectSteps[0].systemMessage.systemMessage, /delegation threshold: 80K/);
+  assert.equal(fs.existsSync(staleLockPath), false);
+  const recoveredState = JSON.parse(
+    fs.readFileSync(path.join(scratchDir, `.token-governor-${staleConv}.json`), 'utf8')
+  );
+  assert.equal(recoveredState.buckets.coord_80k, true);
+
+  const renameFailConv = 'conv-rename-fail';
+  const fsRenameFail = {
+    ...fs,
+    renameSync() {
+      const err = new Error('rename blocked');
+      err.code = 'EXDEV';
+      throw err;
+    },
+  };
+  const suppressedInv = tg.runHook(
+    ['--pre-invocation'],
+    {
+      conversationId: renameFailConv,
+      workspacePaths: [fx.ws],
+      transcriptPath: highTranscript,
+      artifactDirectoryPath: fx.artDir,
+      invocationNum: 0,
+    },
+    { fs: fsRenameFail }
+  );
+  assert.deepEqual(suppressedInv, {});
+  assert.equal(
+    fs.existsSync(path.join(scratchDir, `.token-governor-${renameFailConv}.json`)),
+    false
+  );
+  const leftoverRenameFiles = fs
+    .readdirSync(scratchDir)
+    .filter(name => name.includes(renameFailConv));
+  assert.deepEqual(leftoverRenameFiles, []);
+
+  // 19d. > 2 MB syntactically valid JSON stdin fails open to {}
+  const oversizedStdin = JSON.stringify({
+    conversationId: 'conv-oversized-stdin',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 1,
+    padding: 'x'.repeat(2 * 1024 * 1024 + 4096),
+    toolCall: { id: 'ov_1', name: 'read_file', args: { Path: fbFile } },
+  });
+  assert.equal(Buffer.byteLength(oversizedStdin, 'utf8') > 2 * 1024 * 1024, true);
+  const oversizedOut = runCliSync('--pre-read', oversizedStdin);
+  assert.deepEqual(oversizedOut, {});
+});
+
