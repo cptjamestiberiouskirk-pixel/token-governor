@@ -299,7 +299,8 @@ function Sync-InstalledPluginInPlace {
         [string]$SourceDir,
         [string]$PluginsRoot,
         [string]$ReportedTargetDir,
-        [ref]$BundleConsistent
+        [ref]$BundleConsistent,
+        [string]$BackupRoot = ([System.IO.Path]::GetTempPath())
     )
     Assert-NonReparseDirectory -LiteralDir $SourceDir
     Assert-NonReparseDirectory -LiteralDir $PluginsRoot
@@ -334,7 +335,8 @@ function Sync-InstalledPluginInPlace {
 
     $origRelDirs = [System.Collections.Generic.HashSet[string]]::new($keyComparer)
     $origRelFiles = [System.Collections.Generic.HashSet[string]]::new($keyComparer)
-    $backupDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tg-sync-backup-$PID-" + [guid]::NewGuid().ToString('N'))
+    $backupDir = Join-Path $BackupRoot ("tg-sync-backup-$PID-" + [guid]::NewGuid().ToString('N'))
+    $deleteBackup = $true
     New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
 
     try {
@@ -359,6 +361,7 @@ function Sync-InstalledPluginInPlace {
         $stagedPairs = [System.Collections.Generic.List[hashtable]]::new()
         $tmpSuffix = ".tg-sync-$PID.tmp"
 
+        $deleteBackup = $false
         if ($null -ne $BundleConsistent) {
             $BundleConsistent.Value = $false
         }
@@ -408,6 +411,7 @@ function Sync-InstalledPluginInPlace {
                 }
             }
 
+            $deleteBackup = $true
             if ($null -ne $BundleConsistent) {
                 $BundleConsistent.Value = $true
             }
@@ -450,17 +454,18 @@ function Sync-InstalledPluginInPlace {
                         Remove-Item -LiteralPath $extraDir.FullName -Recurse -Force -ErrorAction Stop
                     }
                 }
+                $deleteBackup = $true
                 if ($null -ne $BundleConsistent) {
                     $BundleConsistent.Value = $true
                 }
             } catch {
                 $rbErr = $_
-                throw "In-place plugin sync failed ($($syncErr.Exception.Message)) and rollback also failed ($($rbErr.Exception.Message))."
+                throw "In-place plugin sync failed ($($syncErr.Exception.Message)) and rollback also failed ($($rbErr.Exception.Message)). Previous bundle backup preserved at '$backupDir'."
             }
             throw $syncErr
         }
     } finally {
-        if (Test-Path -LiteralPath $backupDir) {
+        if ($deleteBackup -and (Test-Path -LiteralPath $backupDir)) {
             Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }

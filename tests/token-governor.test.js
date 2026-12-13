@@ -1997,7 +1997,7 @@ test('21. install.ps1 owned .install-* staging cleanup and transactional in-plac
     '$consistent = $true',
     '$threw = $false',
     'try {',
-    '  Sync-InstalledPluginInPlace -SourceDir $env:TG_SRC_FAIL -PluginsRoot $env:TG_PLUGINS -ReportedTargetDir $env:TG_TARGET -BundleConsistent ([ref]$consistent)',
+    '  Sync-InstalledPluginInPlace -SourceDir $env:TG_SRC_FAIL -PluginsRoot $env:TG_PLUGINS -ReportedTargetDir $env:TG_TARGET -BundleConsistent ([ref]$consistent) -BackupRoot $env:TG_BAK_CLEAN',
     '} catch {',
     '  $threw = $true',
     '}',
@@ -2007,11 +2007,32 @@ test('21. install.ps1 owned .install-* staging cleanup and transactional in-plac
     'if ($afterRbManifest.Trim() -ne \'{"version":"0.1.0"}\') { throw "Manifest was not rolled back: $afterRbManifest" }',
     'if (Test-Path -LiteralPath (Join-Path $env:TG_TARGET "extra-new.txt")) { throw "Newly added file was not removed on rollback" }',
     'if (-not (Test-Path -LiteralPath (Join-Path $env:TG_TARGET "zzz-conflict/keep.txt"))) { throw "Original directory child missing after rollback" }',
+    '& {',
+    '  $origJoin = ${function:Join-RelativeSubPath}',
+    '  $consistent3 = $true',
+    '  function Join-RelativeSubPath { param([string]$BaseDir, [string]$RelKey)',
+    '    if ((-not $consistent3) -and $BaseDir.StartsWith($env:TG_BAK_KEEP)) { throw "simulated restore I/O error" }',
+    '    return (& $origJoin -BaseDir $BaseDir -RelKey $RelKey)',
+    '  }',
+    '  $rbFailMsg = ""',
+    '  try {',
+    '    Sync-InstalledPluginInPlace -SourceDir $env:TG_SRC_FAIL -PluginsRoot $env:TG_PLUGINS -ReportedTargetDir $env:TG_TARGET -BundleConsistent ([ref]$consistent3) -BackupRoot $env:TG_BAK_KEEP',
+    '  } catch {',
+    '    $rbFailMsg = $_.Exception.Message',
+    '  }',
+    '  if ($consistent3) { throw "Expected consistent3=false when both sync and rollback fail" }',
+    '  if ($rbFailMsg -notmatch "Previous bundle backup preserved at") { throw "Missing preserved backup path in error: $rbFailMsg" }',
+    '}',
     '$consistent2 = $true',
-    'Sync-InstalledPluginInPlace -SourceDir $env:TG_SRC_OK -PluginsRoot $env:TG_PLUGINS -ReportedTargetDir $env:TG_TARGET -BundleConsistent ([ref]$consistent2)',
+    'Sync-InstalledPluginInPlace -SourceDir $env:TG_SRC_OK -PluginsRoot $env:TG_PLUGINS -ReportedTargetDir $env:TG_TARGET -BundleConsistent ([ref]$consistent2) -BackupRoot $env:TG_BAK_CLEAN',
     'if (-not $consistent2) { throw "Expected clean sync to set consistent2=true" }',
     'Write-Output "OK_PS_HELPERS"',
   ].join('\n');
+
+  const bakCleanRoot = path.join(fx.root, 'bak-clean');
+  const bakKeepRoot = path.join(fx.root, 'bak-keep');
+  fs.mkdirSync(bakCleanRoot, { recursive: true });
+  fs.mkdirSync(bakKeepRoot, { recursive: true });
 
   const res = spawnSync('pwsh', ['-NoProfile', '-Command', psDriver], {
     encoding: 'utf8',
@@ -2022,10 +2043,21 @@ test('21. install.ps1 owned .install-* staging cleanup and transactional in-plac
       TG_TARGET: targetDir,
       TG_SRC_FAIL: srcFailMidway,
       TG_SRC_OK: srcSuccess,
+      TG_BAK_CLEAN: bakCleanRoot,
+      TG_BAK_KEEP: bakKeepRoot,
     },
   });
   assert.equal(res.status, 0, `pwsh helper test failed (${res.status}): ${res.stdout}\n${res.stderr}`);
   assert.match(res.stdout, /OK_PS_HELPERS/);
+
+  // Backup removed after clean rollback and clean sync, but preserved when rollback itself failed!
+  assert.deepEqual(fs.readdirSync(bakCleanRoot), []);
+  const preservedBackups = fs.readdirSync(bakKeepRoot);
+  assert.equal(preservedBackups.length, 1);
+  assert.equal(
+    fs.readFileSync(path.join(bakKeepRoot, preservedBackups[0], 'aaa-manifest.json'), 'utf8').trim(),
+    '{"version":"0.1.0"}'
+  );
 
   // Owned .install-101 removed; concurrent .install-202 and foreign-manifest .install-303 preserved!
   assert.equal(fs.existsSync(ownedStage), false);
