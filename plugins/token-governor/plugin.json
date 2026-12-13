@@ -1,10 +1,17 @@
 {
   "name": "token-governor",
   "displayName": "Token Governor",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Cuts Antigravity cumulative input tokens by 60-80% via role-aware file-read guards, two-phase SHA-256 duplicate-read prevention, debounced context governance, and lean subagents.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Jim Burke"
-  }
+  },
+  "homepage": "https://github.com/cptjamestiberiouskirk-pixel/token-governor#readme",
+  "repository": "https://github.com/cptjamestiberiouskirk-pixel/token-governor",
+  "suggestedPrompts": [
+    "Audit this repository for security and edge-case bugs using lean-auditor",
+    "Implement and verify multi-file changes in this workspace using lean-worker",
+    "Inspect large source files in bounded line ranges and summarize key findings"
+  ]
 }

@@ -1,6 +1,6 @@
 # Token Governor for Antigravity
 
-Token Governor is a standalone, zero-dependency Antigravity plugin that cuts cumulative input tokens by 60-80% across Windows 11 workspaces (ReFS Dev Drive and NTFS, PowerShell 7 `pwsh`, Node.js 22+) without downgrading models, weakening permission prompts, or interfering with `trailmark-antigravity`.
+Token Governor is a standalone, zero-dependency Antigravity plugin that cuts cumulative input tokens by 60-80% across Windows, macOS, and Linux workspaces (Node.js 22+, with ReFS Dev Drive / NTFS and PowerShell 7 `pwsh` installer support on Windows 11) without downgrading models, weakening permission prompts, or interfering with `trailmark-antigravity`.
 
 ## Architecture
 
@@ -14,6 +14,7 @@ token-governor/
 |       +-- tests.yml                        # Secret-free Ubuntu/Windows Node 22/24/26 CI
 |-- .gitattributes                           # Enforces CRLF checkout on install.ps1
 |-- .gitignore
+|-- LICENSE                                  # MIT License
 |-- README.md
 |-- install.ps1                              # PowerShell 7 verifier & installer (CRLF)
 |-- tests/
@@ -62,30 +63,47 @@ token-governor/
    - Enforces Single-Owner Delegation: once `lean-auditor` or `lean-worker` returns tool-verified `file:line` evidence, the Coordinator does not re-read the audited or edited files (at most 1 bounded spot-check if an ambiguity or contradiction exists).
    - Sheds MCP server schemas and orchestration catalogs on child tasks (`~14.7K-16.8K` Turn-1 header vs `~25.8K+` on `self`) while preserving `Model: "inherit"` and `send_message` reporting.
 
-## Usage (PowerShell 7 `pwsh`)
+## Installation & Verification
 
-Run read-only tests and strict `agy plugin validate` checks (default mode):
+### Cross-Platform (`agy` CLI on Windows, macOS, and Linux, Node.js 22+)
 
-```powershell
-pwsh -NoProfile -File "E:\Code\token-governor\install.ps1" -Check
+Clone the repository and install the runtime plugin bundle from `./plugins/token-governor`:
+
+```sh
+git clone https://github.com/cptjamestiberiouskirk-pixel/token-governor.git
+cd token-governor
+agy plugin validate ./plugins/token-governor --strict
+agy plugin install ./plugins/token-governor
 ```
+
+### Windows PowerShell 7 (`pwsh`) Verifier & Lock-Resilient Installer
+
+From the repository root on Windows:
 
 Validate and install (or update after editing repo files) globally into `~/.gemini/config/plugins/token-governor`:
 
 ```powershell
-pwsh -NoProfile -File "E:\Code\token-governor\install.ps1" -Install
+pwsh -NoProfile -File ./install.ps1 -Install
+```
+
+Run read-only tests and strict `agy plugin validate` checks (default mode):
+
+```powershell
+pwsh -NoProfile -File ./install.ps1 -Check
 ```
 
 Uninstall the global plugin:
 
 ```powershell
-pwsh -NoProfile -File "E:\Code\token-governor\install.ps1" -Uninstall
+pwsh -NoProfile -File ./install.ps1 -Uninstall
 ```
 
-Run the unit and integration test suite directly:
+### Automated Test Suite
 
-```powershell
-node --test "E:\Code\token-governor\tests\token-governor.test.js"
+Run the zero-dependency unit and integration test suite directly on any platform:
+
+```sh
+node --test ./tests/token-governor.test.js
 ```
 
 On GitHub, `.github/workflows/tests.yml` runs on `pull_request` and `push` to `main` across `ubuntu-latest` and `windows-latest` on Node.js 22, 24, and 26 (`permissions: contents: read`, SHA-pinned Actions, no secrets), verifying pure ASCII (`<= 0x7F`) across all tracked files, strict `CRLF` line endings on `install.ps1`, and the `node --test` suite.
@@ -94,18 +112,20 @@ On GitHub, `.github/workflows/tests.yml` runs on `pull_request` and `push` to `m
 
 Send changes through pull requests. When the ChatGPT Codex connector has access to this repository, it runs its code review and security review on each PR; request a new round with a PR comment `@codex review` or `@codex security review`.
 
-The repository has no GitHub Actions security scan. An earlier `codex-security.yml` workflow (`@openai/codex-security` on hosted runners) was removed: all three of its runs on 2026-12-12 stopped with exit code 2 after OpenAI's cyber classifier refused the scan at standard access, and it stored a ChatGPT `auth.json` login in a GitHub secret, which OpenAI's CI auth guide (https://learn.chatgpt.com/docs/auth/ci-cd-auth) limits to trusted private runners that keep the refreshed file and that no other machine shares.
-
 ## Troubleshooting
 
 - **Windows directory-watcher lock & `.install-*` staging during `agy plugin install`**:
   While Antigravity IDE (`language_server.exe`) is open, its `ReadDirectoryChangesW` watcher can block `agy plugin install` from renaming `~/.gemini/config/plugins/token-governor`. `install.ps1 -Install` handles this automatically: after passing `agy plugin validate --strict --json`, it temporarily disables `token-governor`, falls back to an atomic in-place file sync when `token-governor` is already registered at non-reparse `~/.gemini/config/plugins/token-governor`, cleans up any leftover `.install-*` staging folders, re-enables the plugin in `finally`, and verifies the active version via `agy plugin list --json`. If a manual `agy plugin install` call ever leaves a stale staging folder behind:
   ```powershell
   Remove-Item -Path "$HOME\.gemini\config\plugins\.install-*" -Recurse -Force
-  pwsh -NoProfile -File "E:\Code\token-governor\install.ps1" -Install
+  pwsh -NoProfile -File ./install.ps1 -Install
   ```
 - **`NoDefaultCurrentDirectoryInExePath` hardening**:
   `token-governor.js` sets `process.env.NoDefaultCurrentDirectoryInExePath = '1'` on startup. To enforce the same protection across Windows `cmd /c` parent shells at user scope:
   ```powershell
   [Environment]::SetEnvironmentVariable('NoDefaultCurrentDirectoryInExePath', '1', 'User')
   ```
+
+## License
+
+Released under the [MIT License](LICENSE). Copyright (c) 2026 Jim Burke.

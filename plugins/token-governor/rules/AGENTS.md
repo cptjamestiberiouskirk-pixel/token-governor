@@ -24,4 +24,4 @@
 - Go directly to `BypassSandbox: true` (avoiding guaranteed fail-then-retry double turns) **only** for commands deterministically blocked by the Windows sandbox:
   1. `agy` CLI invocations (`agy plugin ...`).
   2. Package-mutating `pnpm` subcommands (`install`, `add`, `remove`, `update`, `dlx`, `create`).
-  3. `node` invocations of scripts located under `C:\Users\willi\.gemini\`.
+  3. `node` invocations of scripts located under `~/.gemini/` (`%USERPROFILE%\.gemini\` on Windows).
