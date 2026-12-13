@@ -1,33 +1,33 @@
 # Token Governor Plugin Reference
 
-Token Governor is a zero-dependency Antigravity plugin that reduces cumulative input token consumption by 60-80% across Windows, macOS, and Linux workspaces while preserving `Model: "inherit"`, native permission prompts, terminal sandbox boundaries, and coexistence with `trailmark-antigravity`.
+Token Governor is a plugin for the Antigravity code editor (`agy`) that cuts AI token usage by 60 to 80% on Windows, macOS, and Linux. It uses only built-in Node.js modules (no extra `npm` packages, background servers, or internet calls), keeps your chosen AI model (`Model: "inherit"`), keeps Antigravity's normal permission prompts and terminal sandbox settings, and works side by side with `trailmark-antigravity`.
 
-## Bundled Components
+## Files Included in This Plugin
 
-- `hooks.json` + `scripts/token-governor.js`:
-  - **`PreToolUse` (`read_file`, `view_file`)**:
-    - Preserves native permission prompts (`"allow"` only for plain single-hardlink regular files strictly inside `workspacePaths` with zero symlink or directory-junction ancestors; `"ask"` for external, missing, symlinked, or multi-hardlink paths).
-    - Blocks duplicate unchanged reads (`<= 5 MB`) via a two-phase SHA-256 content and range ledger (`(normRealpath, StartLine, EndLine, ByteOffset, sha256)`).
-    - Enforces bounded `[StartLine, EndLine]` spans on large text files (`> 32,000` bytes / max `600` lines in Coordinator sessions; `> 36,000` bytes / max `800` lines in Subagent sessions), exempting non-rangeable binary and media formats while keeping `.svg` range-gated as XML text.
-  - **`PostToolUse` (`read_file`, `view_file`)**:
-    - Always emits `{}` (never sets `overwriteResult`).
-    - Promotes pending read reservations to `confirmed` when `error` is empty, and deletes pending reservations when `error` is non-empty so declined or failed reads never block retries.
-  - **`PreInvocation`**:
-    - Monitors live context size from `transcript_full.jsonl` and injects one debounced system notice per threshold bucket using strict Write-Before-Inject persistence (`80K` soft delegation notice and `135K` hard orchestrator firewall in Coordinator sessions; `135K` stage-split notice in Subagent sessions).
-    - Automatically resets duplicate-read and threshold state once after each `# Resuming from a compaction` `CHECKPOINT` record.
-- `agents/lean-worker.md`: MCP-free implementation, editing, and verification worker subagent (`read_file`, `edit_file`, `write_file`, `run_command`, `manage_task`, `send_message`).
-- `agents/lean-auditor.md`: MCP-free read-only code, diff, and documentation review subagent (`read_file`, `run_command`, `send_message`).
-- `rules/AGENTS.md`: Concise (`< 3 KB`) always-on routing, Single-Owner Delegation (inline `<= 5` turns and `< 45K` tokens when Coordinator context is `< 60K`; no duplicate Coordinator re-reads after subagent `file:line` verification), and Windows sandbox discipline rule.
+- `hooks.json` and `scripts/token-governor.js`:
+  - **Before opening a file (`PreToolUse` on `read_file` and `view_file`, `--pre-read`):**
+    - Keeps Antigravity's normal permission prompts intact: returns `"allow"` only for plain single-link files sitting directly inside your open project folders (`workspacePaths`) with no shortcut links or folder junctions in their path, and returns `"ask"` for files outside your project, missing files, or linked paths.
+    - Stops repeat reads of unchanged files (`<= 5 MB`) by computing a SHA-256 fingerprint of the file bytes and combining it with the file path, `StartLine`, `EndLine`, and `ByteOffset`. Places a 15-second `pending` hold while a read runs.
+    - Requires large text files to be read in smaller pieces (`StartLine` and `EndLine` covering at most `600` lines on text files over `32,000` bytes in your main chat, and at most `800` lines on text files over `36,000` bytes in helper agents). Images, PDFs, audio/video, archives, and binary files open normally; `.svg` files are plain XML text and still use line ranges when large.
+  - **After opening a file (`PostToolUse` on `read_file` and `view_file`, `--post-read`):**
+    - Always outputs `{}` and never alters the file text returned to the agent.
+    - Marks the `pending` hold as `confirmed` when the read succeeds with no error, or deletes the `pending` hold right away if the read failed or was declined so trying again is never blocked.
+  - **Before each model step (`PreInvocation`, `--pre-invocation`):**
+    - Reads the end of the session's chat log (`transcript_full.jsonl`) to check how many tokens the chat has used so far, saves the warning flag to the session's scratch `.json` file first so a reminder never repeats in a loop, and adds one reminder at `80,000` tokens and `135,000` tokens in the main chat (or `135,000` tokens in a helper agent).
+    - Clears the saved read list and warning flags automatically once after Antigravity summarizes a long chat (`# Resuming from a compaction`).
+- `agents/lean-worker.md`: Helper agent for editing files, running commands, and checking tests, loaded with only 6 built-in tools (`read_file`, `edit_file`, `write_file`, `run_command`, `manage_task`, `send_message`) and no extra plug-in (MCP) tool lists.
+- `agents/lean-auditor.md`: Read-only helper agent for searching code, reviewing diffs, and checking docs, loaded with only 3 built-in tools (`read_file`, `run_command`, `send_message`) and no extra plug-in (MCP) tool lists.
+- `rules/AGENTS.md`: Short (`< 3 KB`) guide telling the main chat when to handle quick tasks directly (`<= 5` steps and `< 45,000` tokens while the main chat is under `60,000` tokens), when to hand larger tasks to `lean-worker` or `lean-auditor` without re-reading files the helper already checked (`file:line` summary `<= 650` tokens), and which commands need host terminal access on Windows.
 
-## Installing or Syncing Edits From Source
+## Installing or Updating From the Repository
 
-`agy plugin install` copies `plugins/token-governor/` into `~/.gemini/config/plugins/token-governor/`. From the repository root, install or update the global plugin on Windows, macOS, or Linux:
+From the top of the `token-governor` repository, `agy plugin install` copies `plugins/token-governor/` into `~/.gemini/config/plugins/token-governor/` on Windows, macOS, or Linux:
 
 ```sh
 agy plugin install ./plugins/token-governor
 ```
 
-On Windows with PowerShell 7 (`pwsh`), `install.ps1 -Install` runs the full ASCII/CRLF, `node --test`, and `agy plugin validate --strict` suite first and automatically handles active IDE directory-watcher locks:
+On Windows with PowerShell 7 (`pwsh`), `install.ps1 -Install` runs the ASCII, `CRLF`, `node --test`, and `agy plugin validate --strict` checks first and updates the files in place even while Antigravity is open:
 
 ```powershell
 pwsh -NoProfile -File ./install.ps1 -Install

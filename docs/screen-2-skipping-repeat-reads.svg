@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="427" viewBox="0 0 880 427" role="img" aria-labelledby="s2Title s2Desc">
+  <title id="s2Title">2 / 4 Skipping Repeat Reads of Unchanged Files</title>
+  <desc id="s2Desc">Saves a SHA-256 fingerprint of lines already read so identical text is not read twice. Files over 5 MB skip fingerprinting so hashing stays fast. Images and PDFs up to 5 MB also skip repeat reads across turns.</desc>
+  <defs>
+    <linearGradient id="s2Bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#080d19"/>
+      <stop offset="55%" stop-color="#0a1222"/>
+      <stop offset="100%" stop-color="#0d172a"/>
+    </linearGradient>
+    <radialGradient id="s2GlowA" cx="12%" cy="10%" r="45%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="s2GlowB" cx="88%" cy="88%" r="48%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    
+  </defs>
+  <style>
+    @keyframes s2Prog {
+      0% { transform: scaleX(0); opacity: 0.75; }
+      96% { transform: scaleX(1); opacity: 0.75; }
+      100% { transform: scaleX(1); opacity: 0.15; }
+    }
+    .s2-prog {
+      transform-origin: 18px 421px;
+      animation: s2Prog 12s linear infinite;
+    }
+    
+    @keyframes s2St1 { 0%, 100% { opacity: 0.86; } 5%, 24% { opacity: 1; } }
+    @keyframes s2St2 { 0%, 100% { opacity: 0.86; } 26%, 48% { opacity: 1; } }
+    @keyframes s2St3 { 0%, 100% { opacity: 0.86; } 50%, 74% { opacity: 1; } }
+    @keyframes s2St4 { 0%, 100% { opacity: 0.86; } 76%, 96% { opacity: 1; } }
+    @keyframes s2Dup { 0%, 100% { opacity: 0.84; } 50%, 74% { opacity: 1; } }
+    .s2-st-1 { animation: s2St1 10s ease-in-out infinite; }
+    .s2-st-2 { animation: s2St2 10s ease-in-out infinite; }
+    .s2-st-3 { animation: s2St3 10s ease-in-out infinite; }
+    .s2-st-4 { animation: s2St4 10s ease-in-out infinite; }
+    .s2-dup-pulse { animation: s2Dup 10s ease-in-out infinite; }
+    @media (prefers-reduced-motion: reduce) {
+      .s2-st-1, .s2-st-2, .s2-st-3, .s2-st-4, .s2-dup-pulse, .s2-prog {
+        animation: none !important;
+        opacity: 1 !important;
+      }
+      .s2-prog-wrap { display: none !important; }
+    }
+  
+  </style>
+
+  <!-- Outer Canvas -->
+  <rect x="0.5" y="0.5" width="879" height="426" rx="12" fill="url(#s2Bg)" stroke="#1e293b"/>
+  <rect x="1" y="1" width="878" height="425" rx="11.5" fill="url(#s2GlowA)"/>
+  <rect x="1" y="1" width="878" height="425" rx="11.5" fill="url(#s2GlowB)"/>
+
+  <!-- Top Header -->
+  <rect x="18" y="14" width="46" height="20" rx="10" fill="#0c2a44" stroke="#0284c7" stroke-width="1"/>
+  <text x="41" y="27.5" text-anchor="middle" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="9.5" font-weight="700">2 / 4</text>
+  <text x="74" y="28.5" fill="#f8fafc" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="13.8" font-weight="800">Skipping Repeat Reads of Unchanged Files</text>
+  <text x="862" y="28" text-anchor="end" fill="#94a3b8" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.1">Saves a SHA-256 fingerprint of lines already read so identical text is not read twice</text>
+  <line x1="18" y1="42" x2="862" y2="42" stroke="#1e293b" stroke-width="1"/>
+
+  
+  <g class="s2-st-1" transform="translate(18, 52)">
+      <rect width="196" height="92" rx="9" fill="#0d1424" stroke="#0284c7" stroke-width="1.3"/>
+      <rect width="196" height="3.5" rx="1.7" fill="#38bdf8"/>
+      <text x="10" y="19" fill="#38bdf8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0" font-weight="700">1. BEFORE READ</text>
+      <text x="10" y="37" fill="#f8fafc" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="10.8" font-weight="700">Save 15-Second Hold</text>
+      <text x="10" y="56" fill="#cbd5e1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">Computes SHA-256 (files &lt;= 5 MB)</text>
+      <text x="10" y="71" fill="#94a3b8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">Marks range pending for 15 seconds</text>
+    </g>
+  <line x1="216" y1="98" x2="230" y2="98" stroke="#334155" stroke-width="1.8"/><polygon points="227,94 233,98 227,102" fill="#60a5fa"/>
+  <g class="s2-st-2" transform="translate(234, 52)">
+      <rect width="196" height="92" rx="9" fill="#0d1424" stroke="#10b981" stroke-width="1.3"/>
+      <rect width="196" height="3.5" rx="1.7" fill="#34d399"/>
+      <text x="10" y="19" fill="#34d399" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0" font-weight="700">2. AFTER READ</text>
+      <text x="10" y="37" fill="#f8fafc" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="10.8" font-weight="700">Confirm or Undo</text>
+      <text x="10" y="56" fill="#cbd5e1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">Read worked -&gt; marks confirmed</text>
+      <text x="10" y="71" fill="#94a3b8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">Read failed -&gt; removes 15s hold</text>
+    </g>
+  <line x1="432" y1="98" x2="446" y2="98" stroke="#334155" stroke-width="1.8"/><polygon points="443,94 449,98 443,102" fill="#60a5fa"/>
+  <g class="s2-st-3" transform="translate(450, 52)">
+      <rect width="196" height="92" rx="9" fill="#0d1424" stroke="#ef4444" stroke-width="1.3"/>
+      <rect width="196" height="3.5" rx="1.7" fill="#f87171"/>
+      <text x="10" y="19" fill="#f87171" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0" font-weight="700">3. REPEAT REQUEST</text>
+      <text x="10" y="37" fill="#f8fafc" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="10.8" font-weight="700">Skip Unchanged Copy</text>
+      <text x="10" y="56" fill="#cbd5e1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">Same SHA-256 fingerprint on disk</text>
+      <text x="10" y="71" fill="#94a3b8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">Points agent to step that read it</text>
+    </g>
+  <line x1="648" y1="98" x2="662" y2="98" stroke="#334155" stroke-width="1.8"/><polygon points="659,94 665,98 659,102" fill="#60a5fa"/>
+  <g class="s2-st-4" transform="translate(666, 52)">
+      <rect width="196" height="92" rx="9" fill="#0d1424" stroke="#f59e0b" stroke-width="1.3"/>
+      <rect width="196" height="3.5" rx="1.7" fill="#fbbf24"/>
+      <text x="10" y="19" fill="#fbbf24" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0" font-weight="700">4. FILE EDITED</text>
+      <text x="10" y="37" fill="#f8fafc" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="10.8" font-weight="700">Allow Right Away</text>
+      <text x="10" y="56" fill="#cbd5e1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">1-byte edit changes SHA-256 code</text>
+      <text x="10" y="71" fill="#94a3b8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">Clears older entries for that file</text>
+    </g>
+
+  <!-- Bottom Left: Step-by-Step Read Example -->
+  <rect x="18" y="156" width="416" height="239" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
+  <g class="card-hdr">
+    <text class="card-hdr-title" x="29" y="176.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700" xml:space="preserve"><tspan fill="#f1f5f9">What Happens Across Steps</tspan></text>
+    <g class="card-chip">
+    <rect x="340" y="165" width="83" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
+    <circle cx="348" cy="172.8" r="2.5" fill="#34d399"/>
+    <text x="354" y="175.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">safe on errors</text>
+  </g>
+    <g class="card-chip">
+    <rect x="257" y="165" width="78" height="15.5" rx="7.7" fill="#0c2a44" stroke="#0284c7" stroke-width="0.9"/>
+    <circle cx="265" cy="172.8" r="2.5" fill="#38bdf8"/>
+    <text x="271" y="175.6" fill="#e0f2fe" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">files &lt;= 5 MB</text>
+  </g>
+    <line x1="29" y1="185" x2="423" y2="185" stroke="#1e293b" stroke-width="1"/>
+  </g>
+  <rect x="29" y="189" width="394" height="171" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
+  <text x="39.0" y="205.8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8" xml:space="preserve"><tspan fill="#7c8aa5"># Step 14: first read of lines 1..600 places a hold, then confirms</tspan></text>
+  <text x="39.0" y="217.9" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8" xml:space="preserve"><tspan fill="#38bdf8">PreToolUse  </tspan><tspan fill="#f8fafc" font-weight="700">src/engine.ts (1..600)</tspan><tspan fill="#7c8aa5"> -&gt; pending (call_a1, 15s hold)</tspan></text>
+  <text x="39.0" y="230.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8" xml:space="preserve"><tspan fill="#34d399">PostToolUse </tspan><tspan fill="#f8fafc" font-weight="700">call_a1 (no error)    </tspan><tspan fill="#7c8aa5"> -&gt; confirmed SHA-256 9f3c2a1b</tspan></text>
+  <text x="39.0" y="249.1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8" xml:space="preserve"><tspan fill="#7c8aa5"># Step 19: asking for the exact same unchanged lines is blocked</tspan></text>
+  <g class="s2-dup-pulse"><rect x="37.0" y="252.9" width="370.0" height="11.1" rx="3" fill="#451219" stroke="#b91c1c" stroke-width="0.7"/><text x="39.0" y="261.2" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8" xml:space="preserve"><tspan fill="#fecaca" font-weight="700">deny: Identical content (src/engine.ts, SHA-256 9f3c2a1b, unchanged on disk)</tspan></text></g>
+  <g class="s2-dup-pulse"><rect x="47.6" y="265.0" width="348.8" height="11.1" rx="3" fill="#451219" stroke="#b91c1c" stroke-width="0.7"/><text y="273.3" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8" xml:space="preserve"><tspan x="39.0" textLength="9.6" fill="#cbd5e1">  </tspan><tspan x="48.6" textLength="346.8" fill="#fecaca" font-weight="700">is already in active context from step 14. Reuse it directly instead of </tspan></text></g>
+  <g class="s2-dup-pulse"><rect x="47.6" y="277.1" width="55.0" height="11.1" rx="3" fill="#451219" stroke="#b91c1c" stroke-width="0.7"/><text y="285.4" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8" xml:space="preserve"><tspan x="39.0" textLength="9.6" fill="#cbd5e1">  </tspan><tspan x="48.6" textLength="53.0" fill="#fecaca" font-weight="700">re-reading.</tspan></text></g>
+  <text x="39.0" y="304.5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8" xml:space="preserve"><tspan fill="#7c8aa5"># If a read fails or you click Deny, the hold is removed cleanly</tspan></text>
+  <text x="39.0" y="316.6" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8" xml:space="preserve"><tspan fill="#fbbf24">PostToolUse </tspan><tspan fill="#f8fafc" font-weight="700">call_b2 (had error)   </tspan><tspan fill="#7c8aa5"> -&gt; pending removed (retry works)</tspan></text>
+  <text x="39.0" y="335.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8" xml:space="preserve"><tspan fill="#7c8aa5"># Step 22: 1 character edited on disk -&gt; new fingerprint allowed</tspan></text>
+  <text x="39.0" y="347.8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8" xml:space="preserve"><tspan fill="#34d399">PreToolUse  </tspan><tspan fill="#f8fafc" font-weight="700">src/engine.ts (1..600)</tspan><tspan fill="#34d399"> -&gt; allow (SHA-256 d41e88c0)</tspan></text>
+
+  <!-- Bottom Right: Scratch JSON File -->
+  <rect x="446" y="156" width="416" height="239" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
+  <g class="card-hdr">
+    <text class="card-hdr-title" x="457" y="176.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700" xml:space="preserve"><tspan fill="#f1f5f9">Saved Record in Session Scratch Folder</tspan></text>
+    <g class="card-chip">
+    <rect x="781" y="165" width="70" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
+    <circle cx="789" cy="172.8" r="2.5" fill="#34d399"/>
+    <text x="795" y="175.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">under 64 KB</text>
+  </g>
+    <g class="card-chip">
+    <rect x="698" y="165" width="78" height="15.5" rx="7.7" fill="#0c2a44" stroke="#0284c7" stroke-width="0.9"/>
+    <circle cx="706" cy="172.8" r="2.5" fill="#38bdf8"/>
+    <text x="712" y="175.6" fill="#e0f2fe" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">max 512 reads</text>
+  </g>
+    <line x1="457" y1="185" x2="851" y2="185" stroke="#1e293b" stroke-width="1"/>
+  </g>
+  <rect x="457" y="189" width="394" height="196" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
+  <text x="467.0" y="205.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#7c8aa5">// Saved in &lt;artifactDir&gt;/scratch/.token-governor-7c4a91e0.json</tspan></text>
+  <text x="467.0" y="217.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#7c8aa5">// Uses a .lock file so parallel reads wait their turn safely</tspan></text>
+  <text x="467.0" y="229.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#7c8aa5">// Writes a temp .tmp file first, then renames it into place</tspan></text>
+  <text x="467.0" y="241.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#f8fafc" font-weight="700">{</tspan></text>
+  <text x="467.0" y="253.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#38bdf8">  &quot;version&quot;</tspan><tspan fill="#f8fafc" font-weight="700">: 1,</tspan></text>
+  <text x="467.0" y="265.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#38bdf8">  &quot;lastCompactionStepIdx&quot;</tspan><tspan fill="#f8fafc" font-weight="700">: -1,</tspan></text>
+  <text x="467.0" y="277.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#38bdf8">  &quot;buckets&quot;</tspan><tspan fill="#f8fafc" font-weight="700">: { &quot;coord_80k&quot;: true },</tspan></text>
+  <text x="467.0" y="289.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#38bdf8">  &quot;reads&quot;</tspan><tspan fill="#f8fafc" font-weight="700">: [</tspan></text>
+  <text x="467.0" y="301.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#7c8aa5">    // 40-char key combines file path, SHA-256, and line range</tspan></text>
+  <text x="467.0" y="313.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#34d399">    { &quot;key&quot;: &quot;4b19e0c2a8f19f3c2a1b77d4e1820c93f51a08b2&quot;,</tspan></text>
+  <text x="467.0" y="325.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#34d399">      &quot;callId&quot;: &quot;call_a1&quot;, &quot;status&quot;: &quot;confirmed&quot;,</tspan></text>
+  <text x="467.0" y="337.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#34d399">      &quot;stepIdx&quot;: 14, &quot;tsMs&quot;: 1765662912040 }</tspan></text>
+  <text x="467.0" y="349.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#f8fafc" font-weight="700">  ]</tspan></text>
+  <text x="467.0" y="361.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#f8fafc" font-weight="700">}</tspan></text>
+  <text x="467.0" y="373.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#7c8aa5">// Kept small: at most 512 entries and always under 64 KB</tspan></text>
+  
+
+  <!-- Footer -->
+  <text class="foot-left" x="18" y="413" fill="#7c8aa5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="7.6">Files over 5 MB skip fingerprinting so hashing stays fast. Images and PDFs up to 5 MB also skip repeat reads across turns.</text>
+  <text class="foot-right" x="862" y="413" text-anchor="end" fill="#64748b" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="7.5">scripts/token-governor.js (--pre-read and --post-read)</text>
+  <g class="s2-prog-wrap">
+    <rect x="18" y="420" width="844" height="2" rx="1" fill="#131e33"/>
+    <rect class="s2-prog" x="18" y="420" width="844" height="2" rx="1" fill="#34d399"/>
+  </g>
+</svg>
