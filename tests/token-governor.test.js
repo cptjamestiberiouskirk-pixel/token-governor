@@ -278,17 +278,19 @@ test('3. Symlinks, directory junctions, junc/.. traversals, multi-hardlink files
   }
 
   // 3b. Real built-in Windows NTFS junction check (works even inside AppContainer sandbox).
-  if (process.platform === 'win32' && fs.existsSync('C:\\Users\\Default User')) {
+  const sysUsersRoot = path.join(process.env.SystemDrive || 'C:', 'Users');
+  const defaultUserDir = path.join(sysUsersRoot, 'Default User');
+  if (process.platform === 'win32' && fs.existsSync(defaultUserDir)) {
     const outWinJunc = tg.runHook(['--pre-read'], {
       conversationId: 'conv-win-default-user',
-      workspacePaths: ['C:\\Users'],
+      workspacePaths: [sysUsersRoot],
       transcriptPath: fx.coordTranscript,
       artifactDirectoryPath: fx.artDir,
       stepIdx: 1,
       toolCall: {
         id: 'c_win_junc',
         name: 'read_file',
-        args: { Path: 'C:\\Users\\Default User\\NTUSER.DAT' },
+        args: { Path: path.join(defaultUserDir, 'NTUSER.DAT') },
       },
     });
     assertValidPreToolOutput(outWinJunc);
@@ -1892,11 +1894,26 @@ test('19. Post-read fallback key promotion/rollback, post-compaction PreInvocati
   assert.deepEqual(oversizedOut, {});
 });
 
-test('20. Plugin v0.1.1 metadata, AGENTS.md < 3 KB routing invariants, and exact 32000/32001 Coordinator byte boundary', t => {
+test('20. Plugin v0.1.2 metadata, AGENTS.md < 3 KB routing invariants, and exact 32000/32001 Coordinator byte boundary', t => {
   const pluginManifest = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_DIR, 'plugin.json'), 'utf8')
   );
-  assert.equal(pluginManifest.version, '0.1.1');
+  assert.equal(pluginManifest.version, '0.1.2');
+  assert.equal(
+    pluginManifest.repository,
+    'https://github.com/cptjamestiberiouskirk-pixel/token-governor'
+  );
+  assert.equal(
+    pluginManifest.homepage,
+    'https://github.com/cptjamestiberiouskirk-pixel/token-governor#readme'
+  );
+  assert.equal(Array.isArray(pluginManifest.suggestedPrompts), true);
+  assert.equal(pluginManifest.suggestedPrompts.length, 3);
+  assert.equal(new Set(pluginManifest.suggestedPrompts).size, 3);
+  for (const prompt of pluginManifest.suggestedPrompts) {
+    assert.equal(typeof prompt, 'string');
+    assert.equal(prompt.trim().length > 10, true);
+  }
 
   const agentsBuf = fs.readFileSync(path.join(PLUGIN_DIR, 'rules', 'AGENTS.md'));
   assert.equal(agentsBuf.length < 3072, true, `AGENTS.md must stay < 3 KB (got ${agentsBuf.length} bytes)`);
@@ -2069,4 +2086,103 @@ test('21. install.ps1 owned .install-* staging cleanup and transactional in-plac
   assert.equal(fs.readFileSync(path.join(targetDir, 'rules', 'AGENTS.md'), 'utf8'), '# Clean v0.1.1\n');
   assert.equal(fs.existsSync(path.join(targetDir, 'zzz-conflict')), false);
 });
+
+test('22. Public release hygiene: MIT LICENSE, portable paths, and zero personal user-profile or local-drive workspace paths in tracked files', () => {
+  const licensePath = path.join(REPO_ROOT, 'LICENSE');
+  assert.equal(fs.existsSync(licensePath), true, 'Expected root LICENSE file');
+  const licenseText = fs.readFileSync(licensePath, 'utf8');
+  assert.match(licenseText, /^MIT License\r?\n/);
+  assert.match(licenseText, /Copyright \(c\) 2026 Jim Burke/);
+
+  const rootReadme = fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
+  assert.match(rootReadme, /git clone https:\/\/github\.com\/cptjamestiberiouskirk-pixel\/token-governor\.git/);
+  assert.match(rootReadme, /agy plugin install \.\/plugins\/token-governor/);
+  assert.match(rootReadme, /pwsh -NoProfile -File \.\/install\.ps1 -Install/);
+  assert.equal(rootReadme.includes('codex-security.yml'), false);
+
+  const pluginReadme = fs.readFileSync(path.join(PLUGIN_DIR, 'README.md'), 'utf8');
+  assert.match(pluginReadme, /agy plugin install \.\/plugins\/token-governor/);
+  assert.match(pluginReadme, /pwsh -NoProfile -File \.\/install\.ps1 -Install/);
+
+  const rulesAgents = fs.readFileSync(path.join(PLUGIN_DIR, 'rules', 'AGENTS.md'), 'utf8');
+  assert.match(rulesAgents, /~\/\.gemini\//);
+  assert.match(rulesAgents, /%USERPROFILE%\\\.gemini\\/);
+
+  const leanWorker = fs.readFileSync(path.join(PLUGIN_DIR, 'agents', 'lean-worker.md'), 'utf8');
+  assert.match(leanWorker, /~\/\.gemini\//);
+  assert.match(leanWorker, /%USERPROFILE%\\\.gemini\\/);
+
+  const personalUsersRx = /[A-Za-z]:(?:\\+|\/)Users(?:\\+|\/)/i;
+  const hardcodedCodeDriveRx = /\bE:(?:\\+|\/)Code(?:\\+|\/|$)/i;
+  const detectHardcodedPaths = text => {
+    const hits = [];
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      if (personalUsersRx.test(lines[i]) || hardcodedCodeDriveRx.test(lines[i])) {
+        hits.push(`L${i + 1}: ${lines[i].trim()}`);
+      }
+    }
+    return hits;
+  };
+
+  // Self-verify detector catches single-backslash, escaped double-backslash, and forward-slash forms
+  const positiveSamples = [
+    ['C:', 'Users', 'alice', '.gemini'].join('\\'),
+    ['C:', 'Users', 'alice', '.gemini'].join('\\\\'),
+    ['C:', 'Users', 'alice', '.gemini'].join('/'),
+    ['E:', 'Code', 'token-governor', 'install.ps1'].join('\\'),
+    ['E:', 'Code', 'token-governor', 'install.ps1'].join('\\\\'),
+    ['e:', 'code', 'token-governor'].join('/'),
+  ];
+  for (const sample of positiveSamples) {
+    assert.equal(
+      detectHardcodedPaths(sample).length,
+      1,
+      `Expected detector to flag sample path: ${sample}`
+    );
+  }
+
+  let repoFiles = [];
+  const gitLs = spawnSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z'], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+  });
+  if (!gitLs.error && gitLs.status === 0 && gitLs.stdout) {
+    repoFiles = Array.from(new Set(gitLs.stdout.split('\0').filter(Boolean)));
+  } else {
+    const walk = dir => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (
+          entry.name === '.git' ||
+          entry.name === 'node_modules' ||
+          entry.name === 'scratch' ||
+          entry.name === '.scratch'
+        ) {
+          continue;
+        }
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (!entry.name.endsWith('.tmp') && !entry.name.endsWith('.log')) {
+          repoFiles.push(path.relative(REPO_ROOT, full));
+        }
+      }
+    };
+    walk(REPO_ROOT);
+  }
+
+  assert.equal(repoFiles.length >= 14, true, `Expected >= 14 repo files, found ${repoFiles.length}`);
+  const violations = [];
+  for (const rel of repoFiles) {
+    const full = path.join(REPO_ROOT, rel);
+    if (!fs.existsSync(full)) continue;
+    const text = fs.readFileSync(full, 'utf8');
+    const fileHits = detectHardcodedPaths(text);
+    for (const hit of fileHits) {
+      violations.push(`${rel}:${hit}`);
+    }
+  }
+  assert.deepEqual(violations, []);
+});
+
 

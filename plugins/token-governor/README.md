@@ -1,6 +1,6 @@
 # Token Governor Plugin Reference
 
-Token Governor is a zero-dependency Antigravity plugin that reduces cumulative input token consumption by 60-80% across Windows 11 workspaces while preserving `Model: "inherit"`, native permission prompts, terminal sandbox boundaries, and coexistence with `trailmark-antigravity`.
+Token Governor is a zero-dependency Antigravity plugin that reduces cumulative input token consumption by 60-80% across Windows, macOS, and Linux workspaces while preserving `Model: "inherit"`, native permission prompts, terminal sandbox boundaries, and coexistence with `trailmark-antigravity`.
 
 ## Bundled Components
 
@@ -19,10 +19,16 @@ Token Governor is a zero-dependency Antigravity plugin that reduces cumulative i
 - `agents/lean-auditor.md`: MCP-free read-only code, diff, and documentation review subagent (`read_file`, `run_command`, `send_message`).
 - `rules/AGENTS.md`: Concise (`< 3 KB`) always-on routing, Single-Owner Delegation (inline `<= 5` turns and `< 45K` tokens when Coordinator context is `< 60K`; no duplicate Coordinator re-reads after subagent `file:line` verification), and Windows sandbox discipline rule.
 
-## Syncing Edits From Source
+## Installing or Syncing Edits From Source
 
-`agy plugin install` copies `plugins/token-governor/` into `~/.gemini/config/plugins/token-governor/`. After editing any file in the source repository, re-run the installer from PowerShell 7 (`pwsh`) so your global installation picks up the update:
+`agy plugin install` copies `plugins/token-governor/` into `~/.gemini/config/plugins/token-governor/`. From the repository root, install or update the global plugin on Windows, macOS, or Linux:
+
+```sh
+agy plugin install ./plugins/token-governor
+```
+
+On Windows with PowerShell 7 (`pwsh`), `install.ps1 -Install` runs the full ASCII/CRLF, `node --test`, and `agy plugin validate --strict` suite first and automatically handles active IDE directory-watcher locks:
 
 ```powershell
-pwsh -NoProfile -File "E:\Code\token-governor\install.ps1" -Install
+pwsh -NoProfile -File ./install.ps1 -Install
 ```
