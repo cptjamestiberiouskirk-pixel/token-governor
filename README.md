@@ -8,6 +8,10 @@ The repository separates development and verification tooling at the root from t
 
 ```text
 token-governor/
+|-- .github/
+|   +-- workflows/
+|       +-- tests.yml                        # Secret-free Ubuntu/Windows Node 22/24/26 CI
+|-- .gitattributes                           # Enforces CRLF checkout on install.ps1
 |-- .gitignore
 |-- README.md
 |-- install.ps1                              # PowerShell 7 verifier & installer (CRLF)
@@ -80,6 +84,8 @@ Run the unit and integration test suite directly:
 ```powershell
 node --test "E:\Code\token-governor\tests\token-governor.test.js"
 ```
+
+On GitHub, `.github/workflows/tests.yml` runs on `pull_request` and `push` to `main` across `ubuntu-latest` and `windows-latest` on Node.js 22, 24, and 26 (`permissions: contents: read`, SHA-pinned Actions, no secrets), verifying pure ASCII (`<= 0x7F`) across all tracked files, strict `CRLF` line endings on `install.ps1`, and the `node --test` suite.
 
 ## Security review
 
