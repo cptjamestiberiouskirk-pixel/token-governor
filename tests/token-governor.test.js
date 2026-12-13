@@ -479,7 +479,7 @@ test('4. Workspace membership: allow strictly inside workspace, ask outside, on 
 
 test('5. Numeric-string StartLine/EndLine/ByteOffset normalize identically to integer numbers', t => {
   const fx = makeFixture(t);
-  const big = buildLinesText(30000);
+  const big = buildLinesText(34000);
   const file = path.join(fx.ws, 'norm.txt');
   fs.writeFileSync(file, big.content, 'utf8');
 
@@ -530,9 +530,26 @@ test('5. Numeric-string StartLine/EndLine/ByteOffset normalize identically to in
   assert.match(pre2.reason, /already in active context from step 7/);
 });
 
-test('6. Coordinator large-file (> 24 KB) range gate blocks unbounded, single-ended, and > 400-line spans', t => {
+test('6. Coordinator large-file (> 32 KB) range gate allows <= 32 KB unbounded and blocks > 32 KB unbounded, single-ended, and > 600-line spans', t => {
   const fx = makeFixture(t);
-  const big = buildLinesText(30000);
+  const medium = buildLinesText(30000);
+  const mediumFile = path.join(fx.ws, 'medium-coord.ts');
+  fs.writeFileSync(mediumFile, medium.content, 'utf8');
+  assert.equal(medium.byteLength <= 32000, true);
+
+  assert.equal(
+    tg.runHook(['--pre-read'], {
+      conversationId: 'conv-coord-range',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 2,
+      toolCall: { id: 'r0', name: 'read_file', args: { Path: mediumFile } },
+    }).decision,
+    'allow'
+  );
+
+  const big = buildLinesText(34000);
   const file = path.join(fx.ws, 'large-coord.ts');
   fs.writeFileSync(file, big.content, 'utf8');
 
@@ -553,7 +570,7 @@ test('6. Coordinator large-file (> 24 KB) range gate blocks unbounded, single-en
     rUnbounded.reason.includes(`large-coord.ts is ${big.byteLength} bytes (${big.lineCount} lines).`),
     true
   );
-  assert.match(rUnbounded.reason, /max 400-line span/);
+  assert.match(rUnbounded.reason, /max 600-line span/);
 
   // Open-ended StartLine: 1 without EndLine -> denied
   assert.equal(callPre('r2', { StartLine: 1 }).decision, 'deny');
@@ -565,14 +582,14 @@ test('6. Coordinator large-file (> 24 KB) range gate blocks unbounded, single-en
   assert.equal(callPre('r4', { StartLine: 0, EndLine: 50 }).decision, 'deny');
   assert.equal(callPre('r5', { StartLine: 60, EndLine: 50 }).decision, 'deny');
 
-  // 401-line span -> denied
-  assert.equal(callPre('r6', { StartLine: 1, EndLine: 401 }).decision, 'deny');
+  // 601-line span -> denied
+  assert.equal(callPre('r6', { StartLine: 1, EndLine: 601 }).decision, 'deny');
 
   // Negative ByteOffset -> denied
   assert.equal(callPre('r7', { StartLine: 1, EndLine: 50, ByteOffset: -1 }).decision, 'deny');
 
-  // Exact 400-line span -> allowed
-  assert.equal(callPre('r8', { StartLine: 1, EndLine: 400 }).decision, 'allow');
+  // Exact 600-line span -> allowed
+  assert.equal(callPre('r8', { StartLine: 1, EndLine: 600 }).decision, 'allow');
 
   // Valid ByteOffset continuation within bounded span -> allowed
   assert.equal(callPre('r9', { StartLine: 1, EndLine: 50, ByteOffset: 46080 }).decision, 'allow');
@@ -580,21 +597,32 @@ test('6. Coordinator large-file (> 24 KB) range gate blocks unbounded, single-en
 
 test('7. Subagent role detection (36 KB / 800-line thresholds) and Trailmark SessionStart header resilience', t => {
   const fx = makeFixture(t);
-  const file30k = path.join(fx.ws, 'sub-30k.js');
+  const file34k = path.join(fx.ws, 'sub-34k.js');
   const file40k = path.join(fx.ws, 'sub-40k.js');
-  fs.writeFileSync(file30k, buildLinesText(30000).content, 'utf8');
+  fs.writeFileSync(file34k, buildLinesText(34000).content, 'utf8');
   fs.writeFileSync(file40k, buildLinesText(40000).content, 'utf8');
 
-  // Subagent: 30 KB (<= 36 KB) passes unbounded
-  const s30 = tg.runHook(['--pre-read'], {
+  // Coordinator denies 34 KB (> 32 KB) unbounded, while Subagent (<= 36 KB) allows it unbounded
+  const c34 = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-coord-34k',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 1,
+    toolCall: { id: 'c34_1', name: 'read_file', args: { Path: file34k } },
+  });
+  assert.equal(c34.decision, 'deny');
+  assert.match(c34.reason, /max 600-line span/);
+
+  const s34 = tg.runHook(['--pre-read'], {
     conversationId: 'conv-sub-1',
     workspacePaths: [fx.ws],
     transcriptPath: fx.subTranscript,
     artifactDirectoryPath: fx.artDir,
     stepIdx: 1,
-    toolCall: { id: 's1', name: 'read_file', args: { Path: file30k } },
+    toolCall: { id: 's1', name: 'read_file', args: { Path: file34k } },
   });
-  assert.equal(s30.decision, 'allow');
+  assert.equal(s34.decision, 'allow');
 
   // Subagent: 40 KB (> 36 KB) denied unbounded with max 800-line span message
   const s40Unb = tg.runHook(['--pre-read'], {
@@ -680,7 +708,7 @@ test('8. Binary (.png and NUL-byte) files bypass line-range gate while still enf
   const pngFile = path.join(fx.ws, 'diagram.png');
   const nulFile = path.join(fx.ws, 'blob.dat');
 
-  // 40 KB PNG (> 24 KB Coordinator cap, no NUL bytes needed to test extension check)
+  // 40 KB PNG (> 32 KB Coordinator cap, no NUL bytes needed to test extension check)
   fs.writeFileSync(pngFile, Buffer.alloc(40000, 0x41));
   // 40 KB unknown-extension binary containing 0x00 NUL byte in first 8 KB
   const nulBuf = Buffer.alloc(40000, 0x42);
@@ -722,9 +750,9 @@ test('8. Binary (.png and NUL-byte) files bypass line-range gate while still enf
   }
 });
 
-test('9. .svg is treated as rangeable XML text (denied unbounded > 24 KB, allowed with bounded range)', t => {
+test('9. .svg is treated as rangeable XML text (denied unbounded > 32 KB, allowed with bounded range)', t => {
   const fx = makeFixture(t);
-  const svgBody = '<svg xmlns="http://www.w3.org/2000/svg">\n' + buildLinesText(28000, '  <g id="row-').content + '</svg>\n';
+  const svgBody = '<svg xmlns="http://www.w3.org/2000/svg">\n' + buildLinesText(34000, '  <g id="row-').content + '</svg>\n';
   const svgFile = path.join(fx.ws, 'hero.svg');
   fs.writeFileSync(svgFile, svgBody, 'utf8');
 
@@ -1167,7 +1195,7 @@ test('13. Strict Write-Before-Inject safety when artifactDirectoryPath is missin
 
   // Stateless --pre-read range guard still works even when artifactDirectoryPath is missing
   const bigFile = path.join(fx.ws, 'stateless-big.txt');
-  fs.writeFileSync(bigFile, buildLinesText(28000).content, 'utf8');
+  fs.writeFileSync(bigFile, buildLinesText(34000).content, 'utf8');
   const preStateless = tg.runHook(['--pre-read'], {
     conversationId: 'conv-wbi',
     workspacePaths: [fx.ws],
@@ -1862,5 +1890,183 @@ test('19. Post-read fallback key promotion/rollback, post-compaction PreInvocati
   assert.equal(Buffer.byteLength(oversizedStdin, 'utf8') > 2 * 1024 * 1024, true);
   const oversizedOut = runCliSync('--pre-read', oversizedStdin);
   assert.deepEqual(oversizedOut, {});
+});
+
+test('20. Plugin v0.1.1 metadata, AGENTS.md < 3 KB routing invariants, and exact 32000/32001 Coordinator byte boundary', t => {
+  const pluginManifest = JSON.parse(
+    fs.readFileSync(path.join(PLUGIN_DIR, 'plugin.json'), 'utf8')
+  );
+  assert.equal(pluginManifest.version, '0.1.1');
+
+  const agentsBuf = fs.readFileSync(path.join(PLUGIN_DIR, 'rules', 'AGENTS.md'));
+  assert.equal(agentsBuf.length < 3072, true, `AGENTS.md must stay < 3 KB (got ${agentsBuf.length} bytes)`);
+  const agentsText = agentsBuf.toString('utf8');
+  assert.match(agentsText, /< 60K/);
+  assert.match(agentsText, /<= 5/);
+  assert.match(agentsText, /< 45K/);
+  assert.match(agentsText, /~160 KB/);
+  assert.match(agentsText, /<= 600/);
+  assert.match(agentsText, /Single-Owner Delegation/);
+  assert.match(agentsText, /file:line/);
+
+  const fx = makeFixture(t);
+  const exact32000 = path.join(fx.ws, 'exact-32000.txt');
+  const over32001 = path.join(fx.ws, 'over-32001.txt');
+  const row80 = 'x'.repeat(79) + '\n'; // 80 bytes * 400 lines = 32,000 bytes
+  fs.writeFileSync(exact32000, row80.repeat(400), 'utf8');
+  fs.writeFileSync(over32001, row80.repeat(400) + 'y', 'utf8');
+  assert.equal(fs.statSync(exact32000).size, 32000);
+  assert.equal(fs.statSync(over32001).size, 32001);
+
+  assert.equal(
+    tg.runHook(['--pre-read'], {
+      conversationId: 'conv-32k-edge',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 1,
+      toolCall: { id: 'e_32000', name: 'read_file', args: { Path: exact32000 } },
+    }).decision,
+    'allow'
+  );
+
+  const denied32001 = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-32k-edge',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 2,
+    toolCall: { id: 'e_32001', name: 'read_file', args: { Path: over32001 } },
+  });
+  assert.equal(denied32001.decision, 'deny');
+  assert.match(denied32001.reason, /over-32001\.txt is 32001 bytes/);
+  assert.match(denied32001.reason, /max 600-line span, e\.g\. StartLine: 1, EndLine: 600/);
+});
+
+test('21. install.ps1 owned .install-* staging cleanup and transactional in-place sync rollback', t => {
+  const pwshCheck = spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], {
+    encoding: 'utf8',
+  });
+  if (pwshCheck.error || pwshCheck.status !== 0) {
+    t.skip('pwsh not available on PATH');
+    return;
+  }
+
+  const fx = makeFixture(t);
+  const installScript = path.join(REPO_ROOT, 'install.ps1');
+  const pluginsRoot = path.join(fx.root, 'plugins-root');
+  const targetDir = path.join(pluginsRoot, 'token-governor');
+  const srcSuccess = path.join(fx.root, 'src-success');
+  const srcFailMidway = path.join(fx.root, 'src-fail-midway');
+  fs.mkdirSync(targetDir, { recursive: true });
+  fs.mkdirSync(srcSuccess, { recursive: true });
+  fs.mkdirSync(srcFailMidway, { recursive: true });
+
+  // 21a. Owned staging cleanup deletes only the cited token-governor .install-* dir,
+  // preserving concurrent .install-* dirs and refusing foreign-plugin .install-* dirs.
+  const ownedStage = path.join(pluginsRoot, '.install-101');
+  const concurrentStage = path.join(pluginsRoot, '.install-202');
+  const foreignStage = path.join(pluginsRoot, '.install-303');
+  fs.mkdirSync(ownedStage, { recursive: true });
+  fs.mkdirSync(concurrentStage, { recursive: true });
+  fs.mkdirSync(foreignStage, { recursive: true });
+  fs.writeFileSync(path.join(ownedStage, 'plugin.json'), JSON.stringify({ name: 'token-governor' }), 'utf8');
+  fs.writeFileSync(path.join(concurrentStage, 'plugin.json'), JSON.stringify({ name: 'other-plugin-a' }), 'utf8');
+  fs.writeFileSync(path.join(foreignStage, 'plugin.json'), JSON.stringify({ name: 'other-plugin-b' }), 'utf8');
+
+  // Seed initial installed target v0.1.0 with a subdirectory 'zzz-conflict' that will collide with a file in srcFailMidway
+  fs.writeFileSync(path.join(targetDir, 'aaa-manifest.json'), '{"version":"0.1.0"}\n', 'utf8');
+  fs.mkdirSync(path.join(targetDir, 'zzz-conflict'), { recursive: true });
+  fs.writeFileSync(path.join(targetDir, 'zzz-conflict', 'keep.txt'), 'original-child\n', 'utf8');
+
+  // srcFailMidway updates aaa-manifest.json first, adds extra-new.txt, and then collides on zzz-conflict (file vs dir)
+  fs.writeFileSync(path.join(srcFailMidway, 'aaa-manifest.json'), '{"version":"0.1.1"}\n', 'utf8');
+  fs.writeFileSync(path.join(srcFailMidway, 'extra-new.txt'), 'should-be-rolled-back\n', 'utf8');
+  fs.writeFileSync(path.join(srcFailMidway, 'zzz-conflict'), 'collides-with-existing-dir\n', 'utf8');
+
+  // srcSuccess cleanly updates aaa-manifest.json, adds rules/AGENTS.md, and removes stale zzz-conflict/
+  fs.mkdirSync(path.join(srcSuccess, 'rules'), { recursive: true });
+  fs.writeFileSync(path.join(srcSuccess, 'aaa-manifest.json'), '{"version":"0.1.1"}\n', 'utf8');
+  fs.writeFileSync(path.join(srcSuccess, 'rules', 'AGENTS.md'), '# Clean v0.1.1\n', 'utf8');
+
+  const psDriver = [
+    '$ErrorActionPreference = "Stop"',
+    '. $env:TG_INSTALL_PS1',
+    '$errText = "Error: rename " + $env:TG_TARGET + " " + (Join-Path $env:TG_PLUGINS ".install-101/previous") + " and " + (Join-Path $env:TG_PLUGINS ".install-303/previous") + ": Access is denied."',
+    'Remove-OwnedInstallStagingDir -PluginsRoot $env:TG_PLUGINS -InstallOutput $errText',
+    '$consistent = $true',
+    '$threw = $false',
+    'try {',
+    '  Sync-InstalledPluginInPlace -SourceDir $env:TG_SRC_FAIL -PluginsRoot $env:TG_PLUGINS -ReportedTargetDir $env:TG_TARGET -BundleConsistent ([ref]$consistent) -BackupRoot $env:TG_BAK_CLEAN',
+    '} catch {',
+    '  $threw = $true',
+    '}',
+    'if (-not $threw) { throw "Expected mid-sync collision to throw" }',
+    'if (-not $consistent) { throw "Expected rollback to restore consistent=true" }',
+    '$afterRbManifest = Get-Content -LiteralPath (Join-Path $env:TG_TARGET "aaa-manifest.json") -Raw',
+    'if ($afterRbManifest.Trim() -ne \'{"version":"0.1.0"}\') { throw "Manifest was not rolled back: $afterRbManifest" }',
+    'if (Test-Path -LiteralPath (Join-Path $env:TG_TARGET "extra-new.txt")) { throw "Newly added file was not removed on rollback" }',
+    'if (-not (Test-Path -LiteralPath (Join-Path $env:TG_TARGET "zzz-conflict/keep.txt"))) { throw "Original directory child missing after rollback" }',
+    '& {',
+    '  $origJoin = ${function:Join-RelativeSubPath}',
+    '  $consistent3 = $true',
+    '  function Join-RelativeSubPath { param([string]$BaseDir, [string]$RelKey)',
+    '    if ((-not $consistent3) -and $BaseDir.StartsWith($env:TG_BAK_KEEP)) { throw "simulated restore I/O error" }',
+    '    return (& $origJoin -BaseDir $BaseDir -RelKey $RelKey)',
+    '  }',
+    '  $rbFailMsg = ""',
+    '  try {',
+    '    Sync-InstalledPluginInPlace -SourceDir $env:TG_SRC_FAIL -PluginsRoot $env:TG_PLUGINS -ReportedTargetDir $env:TG_TARGET -BundleConsistent ([ref]$consistent3) -BackupRoot $env:TG_BAK_KEEP',
+    '  } catch {',
+    '    $rbFailMsg = $_.Exception.Message',
+    '  }',
+    '  if ($consistent3) { throw "Expected consistent3=false when both sync and rollback fail" }',
+    '  if ($rbFailMsg -notmatch "Previous bundle backup preserved at") { throw "Missing preserved backup path in error: $rbFailMsg" }',
+    '}',
+    '$consistent2 = $true',
+    'Sync-InstalledPluginInPlace -SourceDir $env:TG_SRC_OK -PluginsRoot $env:TG_PLUGINS -ReportedTargetDir $env:TG_TARGET -BundleConsistent ([ref]$consistent2) -BackupRoot $env:TG_BAK_CLEAN',
+    'if (-not $consistent2) { throw "Expected clean sync to set consistent2=true" }',
+    'Write-Output "OK_PS_HELPERS"',
+  ].join('\n');
+
+  const bakCleanRoot = path.join(fx.root, 'bak-clean');
+  const bakKeepRoot = path.join(fx.root, 'bak-keep');
+  fs.mkdirSync(bakCleanRoot, { recursive: true });
+  fs.mkdirSync(bakKeepRoot, { recursive: true });
+
+  const res = spawnSync('pwsh', ['-NoProfile', '-Command', psDriver], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      TG_INSTALL_PS1: installScript,
+      TG_PLUGINS: pluginsRoot,
+      TG_TARGET: targetDir,
+      TG_SRC_FAIL: srcFailMidway,
+      TG_SRC_OK: srcSuccess,
+      TG_BAK_CLEAN: bakCleanRoot,
+      TG_BAK_KEEP: bakKeepRoot,
+    },
+  });
+  assert.equal(res.status, 0, `pwsh helper test failed (${res.status}): ${res.stdout}\n${res.stderr}`);
+  assert.match(res.stdout, /OK_PS_HELPERS/);
+
+  // Backup removed after clean rollback and clean sync, but preserved when rollback itself failed!
+  assert.deepEqual(fs.readdirSync(bakCleanRoot), []);
+  const preservedBackups = fs.readdirSync(bakKeepRoot);
+  assert.equal(preservedBackups.length, 1);
+  assert.equal(
+    fs.readFileSync(path.join(bakKeepRoot, preservedBackups[0], 'aaa-manifest.json'), 'utf8').trim(),
+    '{"version":"0.1.0"}'
+  );
+
+  // Owned .install-101 removed; concurrent .install-202 and foreign-manifest .install-303 preserved!
+  assert.equal(fs.existsSync(ownedStage), false);
+  assert.equal(fs.existsSync(concurrentStage), true);
+  assert.equal(fs.existsSync(foreignStage), true);
+
+  // Clean sync applied v0.1.1 and pruned stale zzz-conflict directory
+  assert.equal(fs.readFileSync(path.join(targetDir, 'aaa-manifest.json'), 'utf8').trim(), '{"version":"0.1.1"}');
+  assert.equal(fs.readFileSync(path.join(targetDir, 'rules', 'AGENTS.md'), 'utf8'), '# Clean v0.1.1\n');
+  assert.equal(fs.existsSync(path.join(targetDir, 'zzz-conflict')), false);
 });
 

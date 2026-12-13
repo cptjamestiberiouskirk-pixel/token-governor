@@ -1,7 +1,7 @@
 {
   "name": "token-governor",
   "displayName": "Token Governor",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Cuts Antigravity cumulative input tokens by 60-80% via role-aware file-read guards, two-phase SHA-256 duplicate-read prevention, debounced context governance, and lean subagents.",
   "logo": "assets/logo.svg",
   "author": {
