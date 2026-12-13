@@ -42,7 +42,7 @@ token-governor/
    - `--post-read` promotes `pending` entries to `confirmed` only when `!payload.error`, and rolls back `pending` entries on any error or user denial so retries are never poisoned. Modifying even 1 byte on disk changes the SHA-256 digest and immediately permits re-reading.
 
 3. **Role-Aware Large-File Range Gate (`--pre-read`)**:
-   - Identifies Coordinator vs Subagent sessions by scanning top-level JSONL records in the opening `64 KB` of `transcript_full.jsonl` for `"source": "USER_EXPLICIT"` (sizing the header window above `SessionStart` handoff injections while ignoring escaped text inside prompt bodies).
+   - Identifies Coordinator vs Subagent sessions by scanning top-level JSONL records in the opening `512 KB` (`64 KB` streaming chunks) of `transcript_full.jsonl` for `"source": "USER_EXPLICIT"` before the first `"type": "PLANNER_RESPONSE"` (sizing the header window above `SessionStart` handoff injections while ignoring escaped text inside prompt bodies).
    - **Coordinator**: text files `<= 24,000` bytes pass unbounded; text files `> 24,000` bytes require explicit `StartLine` and `EndLine` with `1 <= StartLine <= EndLine` and span `<= 400` lines.
    - **Subagents**: text files `<= 36,000` bytes pass unbounded; text files `> 36,000` bytes require explicit `StartLine` and `EndLine` with span `<= 800` lines.
    - Non-rangeable binary and media formats (`.png`, `.webp`, `.pdf`, `.zip`, or files with a `0x00` byte in the first `8 KB`) are exempt from line-range requirements while `.svg` remains range-gated as XML text.

@@ -69,6 +69,7 @@ function Test-PureAsciiAndCrlf {
         $rel = $_.FullName.Substring($RepoRoot.Length).TrimStart('\', '/')
         $rel -notlike '.git\*' -and
         $rel -notlike '.scratch*' -and
+        $rel -notlike 'scratch\*' -and
         $rel -notlike 'node_modules\*' -and
         $_.Extension -notin @('.tmp', '.log')
     }

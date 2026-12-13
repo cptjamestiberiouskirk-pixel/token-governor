@@ -11,10 +11,12 @@ const { performance } = require('perf_hooks');
 const MAX_STDIN_BYTES = 2 * 1024 * 1024;
 const MAX_PATH_CHARS = 4096;
 const MAX_HASH_BYTES = 5 * 1024 * 1024;
-const HEAD_ROLE_BYTES = 65536;
+const HEAD_CHUNK_BYTES = 65536;
+const HEAD_MAX_BYTES = 512 * 1024;
 const NUL_SNIFF_BYTES = 8192;
 const PENDING_TTL_MS = 15000;
 const MAX_LEDGER_READS = 512;
+const MIN_SETTLED_PLANNER_CALLS = 3;
 
 const COORD_MAX_BYTES = 24000;
 const COORD_MAX_SPAN = 400;
@@ -438,6 +440,24 @@ function topLevelStringField(line, wantedKey) {
   return undefined;
 }
 
+function inspectRoleLine(rawLine) {
+  const line = rawLine.trim();
+  if (!line) return { saw: false, verdict: null };
+  let parsed;
+  try { parsed = JSON.parse(line); } catch { parsed = null; }
+  if (isObj(parsed)) {
+    if (parsed.source === 'USER_EXPLICIT') return { saw: true, verdict: false };
+    if (parsed.type === 'PLANNER_RESPONSE') return { saw: true, verdict: true };
+    return { saw: true, verdict: null };
+  }
+  const src = topLevelStringField(line, 'source');
+  const typ = topLevelStringField(line, 'type');
+  const saw = src !== undefined || typ !== undefined;
+  if (src === 'USER_EXPLICIT') return { saw: true, verdict: false };
+  if (typ === 'PLANNER_RESPONSE') return { saw: true, verdict: true };
+  return { saw, verdict: null };
+}
+
 function detectIsSubagent(transcriptPath, fsImpl = fs, platform = process.platform) {
   const cleaned = stripOuterQuotes(transcriptPath);
   if (!isSafeLocalPath(cleaned, platform)) return false;
@@ -446,42 +466,55 @@ function detectIsSubagent(transcriptPath, fsImpl = fs, platform = process.platfo
   const opened = openRegularSingleLink({ ok: true, absPath }, fsImpl, platform);
   if (!opened.ok) return false;
 
-  let text = '';
   try {
     if (opened.size === 0) return false;
-    const toRead = Math.min(HEAD_ROLE_BYTES, opened.size);
-    const buf = Buffer.allocUnsafe(toRead);
-    const got = fsImpl.readSync(opened.fd, buf, 0, toRead, 0);
-    if (got <= 0) return false;
-    text = buf.subarray(0, got).toString('utf8').replace(/^\uFEFF/, '');
+    const maxScan = Math.min(HEAD_MAX_BYTES, opened.size);
+    const chunkLen = Math.min(HEAD_CHUNK_BYTES, maxScan);
+    const buf = Buffer.allocUnsafe(chunkLen);
+    let pos = 0;
+    let carry = '';
+    let firstPass = true;
+    let sawRecord = false;
+
+    while (pos < maxScan) {
+      const toRead = Math.min(chunkLen, maxScan - pos);
+      const got = fsImpl.readSync(opened.fd, buf, 0, toRead, pos);
+      if (got <= 0) break;
+      pos += got;
+      let chunkStr = buf.subarray(0, got).toString('utf8');
+      if (firstPass) {
+        chunkStr = chunkStr.replace(/^\uFEFF/, '');
+        firstPass = false;
+      }
+      const combined = carry + chunkStr;
+      const lines = combined.split('\n');
+      carry = pos < opened.size ? lines.pop() : '';
+
+      for (const rawLine of lines) {
+        const res = inspectRoleLine(rawLine);
+        if (res.saw) sawRecord = true;
+        if (res.verdict !== null) return res.verdict;
+      }
+      if (carry.length >= HEAD_CHUNK_BYTES) {
+        const res = inspectRoleLine(carry);
+        if (res.saw) sawRecord = true;
+        if (res.verdict !== null) return res.verdict;
+      }
+    }
+
+    if (carry) {
+      const res = inspectRoleLine(carry);
+      if (res.saw) sawRecord = true;
+      if (res.verdict !== null) return res.verdict;
+    }
+    // If we reached actual EOF of a non-empty transcript without USER_EXPLICIT, it is a Subagent;
+    // if we hit the 512 KB scan ceiling before reaching USER_EXPLICIT or PLANNER_RESPONSE, default conservatively to Coordinator.
+    return pos >= opened.size ? sawRecord : false;
   } catch {
     return false;
   } finally {
     try { fsImpl.closeSync(opened.fd); } catch { /* ignore */ }
   }
-
-  const lines = text.split('\n');
-  let sawRecord = false;
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    let parsed;
-    try { parsed = JSON.parse(line); } catch { parsed = null; }
-    if (isObj(parsed)) {
-      sawRecord = true;
-      if (parsed.source === 'USER_EXPLICIT') return false;
-      if (parsed.type === 'PLANNER_RESPONSE') return true;
-      continue;
-    }
-    const src = topLevelStringField(line, 'source');
-    const typ = topLevelStringField(line, 'type');
-    if (src !== undefined || typ !== undefined) {
-      sawRecord = true;
-      if (src === 'USER_EXPLICIT') return false;
-      if (typ === 'PLANNER_RESPONSE') return true;
-    }
-  }
-  return sawRecord;
 }
 
 function safeTokenCount(v) {
@@ -501,6 +534,7 @@ function rowTokens(o) {
 
 function scanLinesNewestFirst(lines, lim) {
   let lastCall = null;
+  let plannerCalls = 0;
   let newestCompactionStepIdx = -1;
   let compactBaseTokens = 0;
   let freshAfterCompaction = false;
@@ -511,13 +545,13 @@ function scanLinesNewestFirst(lines, lim) {
     const line = lines[i];
     if (!line) continue;
 
-    const maybePlanner = !lastCall && line.includes('"type":"PLANNER_RESPONSE"');
+    const maybePlanner = line.includes('"type":"PLANNER_RESPONSE"');
     const maybeCompact =
       newestCompactionStepIdx < 0 &&
       line.includes('"type":"CHECKPOINT"') &&
       line.includes('Resuming from a compaction');
 
-    if (lastCall && !maybeCompact) {
+    if (lastCall && !maybePlanner && !maybeCompact) {
       if (newestCompactionStepIdx >= 0) {
         return {
           lastCall,
@@ -558,8 +592,19 @@ function scanLinesNewestFirst(lines, lim) {
           done: true,
         };
       }
+      plannerCalls++;
       if (!lastCall) {
         lastCall = t;
+      }
+      if (plannerCalls >= MIN_SETTLED_PLANNER_CALLS) {
+        return {
+          lastCall,
+          newestCompactionStepIdx,
+          compactBaseTokens,
+          freshAfterCompaction,
+          extraTokens,
+          done: true,
+        };
       }
       continue;
     }
@@ -606,7 +651,9 @@ function scanLinesNewestFirst(lines, lim) {
     compactBaseTokens,
     freshAfterCompaction,
     extraTokens,
-    done: Boolean(lastCall && newestCompactionStepIdx >= 0),
+    done: Boolean(
+      (lastCall && newestCompactionStepIdx >= 0) || plannerCalls >= MIN_SETTLED_PLANNER_CALLS
+    ),
   };
 }
 
@@ -638,7 +685,7 @@ function scanTranscriptTail(transcriptPath, fsImpl = fs, platform = process.plat
       lim.bad = 0;
       scanOut = scanLinesNewestFirst(lines, lim);
       if (scanOut.cut) return null;
-      if (scanOut.done || len >= opened.size || (scanOut.lastCall && want >= TAIL_SIZES[0])) break;
+      if (scanOut.done || len >= opened.size) break;
     }
   } catch {
     return null;
@@ -821,14 +868,16 @@ function mutateStateAtomic(stateInfo, mutatorFn, fsImpl = fs) {
       lockFd = fsImpl.openSync(stateInfo.lockPath, 'wx');
       break;
     } catch (e) {
-      if (e && e.code === 'EEXIST') {
-        try {
-          const lst = fsImpl.lstatSync(stateInfo.lockPath);
-          if (Date.now() - lst.mtimeMs > 2500) {
-            fsImpl.unlinkSync(stateInfo.lockPath);
-            continue;
-          }
-        } catch { /* lock already released */ }
+      if (e && (e.code === 'EEXIST' || e.code === 'EPERM' || e.code === 'EACCES' || e.code === 'EBUSY')) {
+        if (e.code === 'EEXIST') {
+          try {
+            const lst = fsImpl.lstatSync(stateInfo.lockPath);
+            if (Date.now() - lst.mtimeMs > 2500) {
+              fsImpl.unlinkSync(stateInfo.lockPath);
+              continue;
+            }
+          } catch { /* lock already released */ }
+        }
         sleepMs(4 + Math.floor(Math.random() * 8));
         continue;
       }
@@ -840,7 +889,10 @@ function mutateStateAtomic(stateInfo, mutatorFn, fsImpl = fs) {
     const state = loadStateUnlocked(stateInfo, fsImpl);
     const decision = mutatorFn(state);
     if (!decision || !decision.shouldSave) {
-      return { saved: true, output: decision ? decision.output : null };
+      return { saved: lockFd !== null, output: decision ? decision.output : null };
+    }
+    if (lockFd === null) {
+      return { saved: false, output: decision.output };
     }
     const saved = saveStateUnlocked(stateInfo, state, fsImpl);
     return { saved, output: decision.output };
@@ -914,16 +966,32 @@ function countLinesFast(fd, fileSize, fsImpl = fs) {
   return lines;
 }
 
+// Composite 40-hex read key: <fileId:12><shaId:12><tupleId:16> (160 bits total).
+// Encoding fileId and shaId prefixes directly inside `key` allows evicting superseded
+// generations when a file changes on disk (fixing A -> B -> A revert false-denies)
+// without adding extra JSON fields or exceeding the 64 KB ledger cap at 512 entries.
 function buildReadKey(realTarget, start, end, byteOff, sha256, platform = process.platform) {
   const normReal = normalizeComparePath(realTarget, platform);
   const sKey = start.present ? (start.valid ? String(start.value) : 'invalid') : '';
   const eKey = end.present ? (end.valid ? String(end.value) : 'invalid') : '';
   const bKey = byteOff.present ? (byteOff.valid ? String(byteOff.value) : 'invalid') : '0';
-  return crypto
+  const fileId = crypto.createHash('sha256').update(normReal).digest('hex').slice(0, 12);
+  const shaId = sha256.slice(0, 12);
+  const tupleId = crypto
     .createHash('sha256')
     .update(`${normReal}\0${sKey}\0${eKey}\0${bKey}\0${sha256}`)
     .digest('hex')
-    .slice(0, 32);
+    .slice(0, 16);
+  return `${fileId}${shaId}${tupleId}`;
+}
+
+function evictSupersededGenerations(reads, activeKey) {
+  if (typeof activeKey !== 'string' || activeKey.length !== 40) return reads;
+  const fileId = activeKey.slice(0, 12);
+  const shaId = activeKey.slice(12, 24);
+  return reads.filter(
+    r => !(typeof r.key === 'string' && r.key.length === 40 && r.key.slice(0, 12) === fileId && r.key.slice(12, 24) !== shaId)
+  );
 }
 
 function pruneReads(reads, nowMs) {
@@ -1030,6 +1098,10 @@ function handlePreRead(payload, deps = {}) {
         if (state.reads.length !== beforeLen) shouldSave = true;
 
         if (canHash) {
+          const beforeGenLen = state.reads.length;
+          state.reads = evictSupersededGenerations(state.reads, readKey);
+          if (state.reads.length !== beforeGenLen) shouldSave = true;
+
           for (let i = state.reads.length - 1; i >= 0; i--) {
             const entry = state.reads[i];
             if (entry.key !== readKey) continue;
@@ -1183,7 +1255,8 @@ function handlePostRead(payload, deps = {}) {
         promotedKey = key;
       }
 
-      // Deduplicate any older confirmed entry with the identical key while keeping earliest confirmed stepIdx.
+      // Evict stale confirmed/pending generations of this file and deduplicate identical confirmed keys.
+      state.reads = evictSupersededGenerations(state.reads, promotedKey);
       let seenConfirmed = false;
       const deduped = [];
       for (let i = state.reads.length - 1; i >= 0; i--) {
