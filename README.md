@@ -8,9 +8,14 @@ The repository separates development and verification tooling at the root from t
 
 ```text
 token-governor/
+|-- .github/
+|   +-- workflows/
+|       +-- codex-security.yml               # Hardened Codex / Daybreak security scan
 |-- .gitignore
 |-- README.md
 |-- install.ps1                              # PowerShell 7 verifier & installer (CRLF)
+|-- scripts/
+|   +-- codex-security-gh.ps1                # GitHub Environment setup & scan watcher (CRLF)
 |-- tests/
 |   +-- token-governor.test.js               # Zero-dependency node --test suite
 +-- plugins/
@@ -79,6 +84,26 @@ Run the unit and integration test suite directly:
 
 ```powershell
 node --test "E:\Code\token-governor\tests\token-governor.test.js"
+```
+
+## Codex & Daybreak Security Scanning (GitHub Actions)
+
+`.github/workflows/codex-security.yml` runs `@openai/codex-security@0.13.0` on `ubuntu-24.04` using the same supply-chain and secret-isolation pattern as Trailmark's Claude Code `auto-review.yml` workflow:
+
+- **Branch-locked GitHub Environment (`codex-security`)**: Credentials live inside the `codex-security` environment, which is restricted to `main` **before** any secret is uploaded so branch/PR edits cannot exfiltrate credentials.
+- **Subscription OAuth or API Key**: Supports either `CODEX_AUTH_JSON_B64` (base64-encoded `~/.codex/auth.json` from a ChatGPT/Codex login, matching Claude Code's subscription OAuth token workflow) or `CODEX_SECURITY_API_KEY` (an OpenAI API key).
+- **Daybreak selection**: `cyber_access_program: auto` (default) checks your credentials' catalog and automatically prefers `daybreak_blue` when available (falling back to `standard`), or you can explicitly select `daybreak_blue`, `standard`, or `daybreak_red` on dispatch.
+
+Check current GitHub Environment and scan status (read-only default):
+
+```powershell
+pwsh -NoProfile -File "E:\Code\token-governor\scripts\codex-security-gh.ps1"
+```
+
+Create/lock the `codex-security` environment to `main`, upload your local `~/.codex/auth.json` as `CODEX_AUTH_JSON_B64`, trigger a scan, and watch results:
+
+```powershell
+pwsh -NoProfile -File "E:\Code\token-governor\scripts\codex-security-gh.ps1" -ConfigureEnvironment -RunAndWatch
 ```
 
 ## Troubleshooting
