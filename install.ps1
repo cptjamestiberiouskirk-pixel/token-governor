@@ -207,6 +207,269 @@ function Invoke-Checks {
     Write-Host "[OK] agy plugin list --json succeeded (installed=$($status.Installed), totalPlugins=$($status.TotalCount))."
 }
 
+function Assert-NonReparseDirectory {
+    param([string]$LiteralDir)
+    if (-not (Test-Path -LiteralPath $LiteralDir -PathType Container)) {
+        throw "Expected existing directory at $LiteralDir."
+    }
+    $item = Get-Item -LiteralPath $LiteralDir -Force
+    if (-not $item.PSIsContainer) {
+        throw "Path is not a directory: $LiteralDir"
+    }
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing operation on reparse-point directory: $LiteralDir"
+    }
+}
+
+function Remove-OwnedInstallStagingDir {
+    param(
+        [string]$PluginsRoot,
+        [string]$InstallOutput
+    )
+    if ([string]::IsNullOrWhiteSpace($InstallOutput) -or -not (Test-Path -LiteralPath $PluginsRoot -PathType Container)) {
+        return
+    }
+    Assert-NonReparseDirectory -LiteralDir $PluginsRoot
+    $rootFull = [System.IO.Path]::GetFullPath($PluginsRoot).TrimEnd('\', '/')
+
+    $ownedNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $rxMatches = [regex]::Matches($InstallOutput, '(?:^|[\\/''"\s])(\.install-[A-Za-z0-9._-]+)(?:[\\/''"\s:]|$)')
+    foreach ($m in $rxMatches) {
+        $name = $m.Groups[1].Value
+        if ($name -match '^\.install-[A-Za-z0-9._-]+$' -and $name -notmatch '\.\.') {
+            [void]$ownedNames.Add($name)
+        }
+    }
+
+    foreach ($stageName in $ownedNames) {
+        $candidateDir = [System.IO.Path]::GetFullPath((Join-Path $rootFull $stageName))
+        $parentFull = (Split-Path -Path $candidateDir -Parent).TrimEnd('\', '/')
+        $leafName = Split-Path -Path $candidateDir -Leaf
+        if ($parentFull -ine $rootFull -or $leafName -cne $stageName) {
+            continue
+        }
+        if (-not (Test-Path -LiteralPath $candidateDir -PathType Container)) {
+            continue
+        }
+        Assert-NonReparseDirectory -LiteralDir $candidateDir
+        $nestedEntries = @(Get-ChildItem -LiteralPath $candidateDir -Recurse -Force -ErrorAction Stop)
+        foreach ($nested in $nestedEntries) {
+            if (($nested.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Refusing to remove staging folder containing nested reparse point: $($nested.FullName)"
+            }
+        }
+        $foreignManifest = $false
+        foreach ($manifestFile in @($nestedEntries | Where-Object { -not $_.PSIsContainer -and $_.Name -ieq 'plugin.json' })) {
+            try {
+                $mObj = Get-Content -LiteralPath $manifestFile.FullName -Raw | ConvertFrom-Json
+                if ($null -ne $mObj -and $null -ne $mObj.PSObject.Properties['name'] -and [string]$mObj.name -cne 'token-governor') {
+                    $foreignManifest = $true
+                    break
+                }
+            } catch {
+                $foreignManifest = $true
+                break
+            }
+        }
+        if ($foreignManifest) {
+            continue
+        }
+        Remove-Item -LiteralPath $candidateDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function ConvertTo-NormalizedRelKey {
+    param([string]$FullPath, [int]$RootPrefixLength)
+    return $FullPath.Substring($RootPrefixLength).Replace('\', '/')
+}
+
+function Join-RelativeSubPath {
+    param([string]$BaseDir, [string]$RelKey)
+    $result = $BaseDir
+    foreach ($part in ($RelKey -split '/')) {
+        if ($part) {
+            $result = Join-Path $result $part
+        }
+    }
+    return $result
+}
+
+function Sync-InstalledPluginInPlace {
+    param(
+        [string]$SourceDir,
+        [string]$PluginsRoot,
+        [string]$ReportedTargetDir,
+        [ref]$BundleConsistent
+    )
+    Assert-NonReparseDirectory -LiteralDir $SourceDir
+    Assert-NonReparseDirectory -LiteralDir $PluginsRoot
+
+    $expectedTarget = [System.IO.Path]::GetFullPath((Join-Path $PluginsRoot 'token-governor'))
+    $resolvedCandidate = if ([string]::IsNullOrWhiteSpace($ReportedTargetDir)) {
+        ''
+    } else {
+        [System.IO.Path]::GetFullPath($ReportedTargetDir)
+    }
+    $leaf = Split-Path -Path $expectedTarget -Leaf
+    $strCmp = if ($IsWindows) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+    if ($leaf -cne 'token-governor' -or [string]::IsNullOrWhiteSpace($resolvedCandidate) -or -not [string]::Equals($resolvedCandidate, $expectedTarget, $strCmp)) {
+        throw "Refusing in-place sync: target '$ReportedTargetDir' did not match expected '$expectedTarget'."
+    }
+    Assert-NonReparseDirectory -LiteralDir $expectedTarget
+
+    foreach ($entry in @(Get-ChildItem -LiteralPath $SourceDir -Recurse -Force)) {
+        if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing in-place sync: reparse point detected in source bundle at $($entry.FullName)"
+        }
+    }
+    foreach ($entry in @(Get-ChildItem -LiteralPath $expectedTarget -Recurse -Force)) {
+        if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing in-place sync: reparse point detected in installed target at $($entry.FullName)"
+        }
+    }
+
+    $keyComparer = if ($IsWindows) { [System.StringComparer]::OrdinalIgnoreCase } else { [System.StringComparer]::Ordinal }
+    $srcPrefixLen = ([System.IO.Path]::GetFullPath($SourceDir).TrimEnd('\', '/')).Length + 1
+    $dstPrefixLen = ($expectedTarget.TrimEnd('\', '/')).Length + 1
+
+    $origRelDirs = [System.Collections.Generic.HashSet[string]]::new($keyComparer)
+    $origRelFiles = [System.Collections.Generic.HashSet[string]]::new($keyComparer)
+    $backupDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tg-sync-backup-$PID-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+
+    try {
+        foreach ($origDir in @(Get-ChildItem -LiteralPath $expectedTarget -Recurse -Force -Directory)) {
+            $relKey = ConvertTo-NormalizedRelKey -FullPath $origDir.FullName -RootPrefixLength $dstPrefixLen
+            [void]$origRelDirs.Add($relKey)
+            New-Item -ItemType Directory -Path (Join-RelativeSubPath -BaseDir $backupDir -RelKey $relKey) -Force | Out-Null
+        }
+        foreach ($origFile in @(Get-ChildItem -LiteralPath $expectedTarget -Recurse -Force -File)) {
+            $relKey = ConvertTo-NormalizedRelKey -FullPath $origFile.FullName -RootPrefixLength $dstPrefixLen
+            [void]$origRelFiles.Add($relKey)
+            $bakFile = Join-RelativeSubPath -BaseDir $backupDir -RelKey $relKey
+            $bakParent = Split-Path -Path $bakFile -Parent
+            if (-not (Test-Path -LiteralPath $bakParent)) {
+                New-Item -ItemType Directory -Path $bakParent -Force | Out-Null
+            }
+            [System.IO.File]::Copy($origFile.FullName, $bakFile, $true)
+        }
+
+        $expectedRelFiles = [System.Collections.Generic.HashSet[string]]::new($keyComparer)
+        $expectedRelDirs = [System.Collections.Generic.HashSet[string]]::new($keyComparer)
+        $stagedPairs = [System.Collections.Generic.List[hashtable]]::new()
+        $tmpSuffix = ".tg-sync-$PID.tmp"
+
+        if ($null -ne $BundleConsistent) {
+            $BundleConsistent.Value = $false
+        }
+
+        try {
+            foreach ($srcDir in @(Get-ChildItem -LiteralPath $SourceDir -Recurse -Force -Directory)) {
+                $relDir = ConvertTo-NormalizedRelKey -FullPath $srcDir.FullName -RootPrefixLength $srcPrefixLen
+                [void]$expectedRelDirs.Add($relDir)
+                $dstSubDir = Join-RelativeSubPath -BaseDir $expectedTarget -RelKey $relDir
+                if (-not (Test-Path -LiteralPath $dstSubDir)) {
+                    New-Item -ItemType Directory -Path $dstSubDir -Force | Out-Null
+                }
+                Assert-NonReparseDirectory -LiteralDir $dstSubDir
+            }
+
+            foreach ($srcFile in @(Get-ChildItem -LiteralPath $SourceDir -Recurse -Force -File)) {
+                $relFile = ConvertTo-NormalizedRelKey -FullPath $srcFile.FullName -RootPrefixLength $srcPrefixLen
+                [void]$expectedRelFiles.Add($relFile)
+                $dstFile = Join-RelativeSubPath -BaseDir $expectedTarget -RelKey $relFile
+                $dstParent = Split-Path -Path $dstFile -Parent
+                if (-not (Test-Path -LiteralPath $dstParent)) {
+                    New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+                }
+                Assert-NonReparseDirectory -LiteralDir $dstParent
+                $tmpFile = "$dstFile$tmpSuffix"
+                [System.IO.File]::Copy($srcFile.FullName, $tmpFile, $true)
+                $stagedPairs.Add(@{ Tmp = $tmpFile; Dst = $dstFile })
+            }
+
+            foreach ($pair in $stagedPairs) {
+                [System.IO.File]::Move($pair.Tmp, $pair.Dst, $true)
+            }
+
+            foreach ($dstFile in @(Get-ChildItem -LiteralPath $expectedTarget -Recurse -Force -File)) {
+                $relDst = ConvertTo-NormalizedRelKey -FullPath $dstFile.FullName -RootPrefixLength $dstPrefixLen
+                if (-not $expectedRelFiles.Contains($relDst)) {
+                    Remove-Item -LiteralPath $dstFile.FullName -Force -ErrorAction Stop
+                }
+            }
+
+            $dstDirsDesc = @(Get-ChildItem -LiteralPath $expectedTarget -Recurse -Force -Directory | Sort-Object { $_.FullName.Length } -Descending)
+            foreach ($dstDir in $dstDirsDesc) {
+                $relDstDir = ConvertTo-NormalizedRelKey -FullPath $dstDir.FullName -RootPrefixLength $dstPrefixLen
+                if (-not $expectedRelDirs.Contains($relDstDir)) {
+                    Assert-NonReparseDirectory -LiteralDir $dstDir.FullName
+                    Remove-Item -LiteralPath $dstDir.FullName -Recurse -Force -ErrorAction Stop
+                }
+            }
+
+            if ($null -ne $BundleConsistent) {
+                $BundleConsistent.Value = $true
+            }
+        } catch {
+            $syncErr = $_
+            try {
+                foreach ($pair in $stagedPairs) {
+                    if (Test-Path -LiteralPath $pair.Tmp) {
+                        Remove-Item -LiteralPath $pair.Tmp -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                foreach ($curFile in @(Get-ChildItem -LiteralPath $expectedTarget -Recurse -Force -File)) {
+                    $relCur = ConvertTo-NormalizedRelKey -FullPath $curFile.FullName -RootPrefixLength $dstPrefixLen
+                    if ($curFile.Name.EndsWith($tmpSuffix, [System.StringComparison]::OrdinalIgnoreCase) -or -not $origRelFiles.Contains($relCur)) {
+                        Remove-Item -LiteralPath $curFile.FullName -Force -ErrorAction Stop
+                    }
+                }
+                foreach ($relOrigDir in @($origRelDirs | Sort-Object { $_.Length })) {
+                    $restoreDir = Join-RelativeSubPath -BaseDir $expectedTarget -RelKey $relOrigDir
+                    if (-not (Test-Path -LiteralPath $restoreDir)) {
+                        New-Item -ItemType Directory -Path $restoreDir -Force -ErrorAction Stop | Out-Null
+                    }
+                    Assert-NonReparseDirectory -LiteralDir $restoreDir
+                }
+                foreach ($relOrigFile in $origRelFiles) {
+                    $bakFile = Join-RelativeSubPath -BaseDir $backupDir -RelKey $relOrigFile
+                    $restoreFile = Join-RelativeSubPath -BaseDir $expectedTarget -RelKey $relOrigFile
+                    $restoreParent = Split-Path -Path $restoreFile -Parent
+                    if (-not (Test-Path -LiteralPath $restoreParent)) {
+                        New-Item -ItemType Directory -Path $restoreParent -Force -ErrorAction Stop | Out-Null
+                    }
+                    Assert-NonReparseDirectory -LiteralDir $restoreParent
+                    [System.IO.File]::Copy($bakFile, $restoreFile, $true)
+                }
+                $extraDirsDesc = @(Get-ChildItem -LiteralPath $expectedTarget -Recurse -Force -Directory | Sort-Object { $_.FullName.Length } -Descending)
+                foreach ($extraDir in $extraDirsDesc) {
+                    $relExtraDir = ConvertTo-NormalizedRelKey -FullPath $extraDir.FullName -RootPrefixLength $dstPrefixLen
+                    if (-not $origRelDirs.Contains($relExtraDir)) {
+                        Assert-NonReparseDirectory -LiteralDir $extraDir.FullName
+                        Remove-Item -LiteralPath $extraDir.FullName -Recurse -Force -ErrorAction Stop
+                    }
+                }
+                if ($null -ne $BundleConsistent) {
+                    $BundleConsistent.Value = $true
+                }
+            } catch {
+                $rbErr = $_
+                throw "In-place plugin sync failed ($($syncErr.Exception.Message)) and rollback also failed ($($rbErr.Exception.Message))."
+            }
+            throw $syncErr
+        }
+    } finally {
+        if (Test-Path -LiteralPath $backupDir) {
+            Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+if ($MyInvocation.InvocationName -eq '.') {
+    return
+}
+
 $nodeInfo = Resolve-NodePath
 $agyExe = Resolve-AgyPath
 
@@ -226,130 +489,6 @@ if ($Uninstall) {
 
 Invoke-Checks -AgyExe $agyExe -NodeInfo $nodeInfo
 
-function Assert-NonReparseDirectory {
-    param([string]$LiteralDir)
-    if (-not (Test-Path -LiteralPath $LiteralDir -PathType Container)) {
-        throw "Expected existing directory at $LiteralDir."
-    }
-    $item = Get-Item -LiteralPath $LiteralDir -Force
-    if (-not $item.PSIsContainer) {
-        throw "Path is not a directory: $LiteralDir"
-    }
-    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "Refusing operation on reparse-point directory: $LiteralDir"
-    }
-}
-
-function Remove-NewInstallStagingDirs {
-    param(
-        [string]$PluginsRoot,
-        [System.Collections.Generic.HashSet[string]]$PreExistingNames
-    )
-    if (-not (Test-Path -LiteralPath $PluginsRoot -PathType Container)) {
-        return
-    }
-    Assert-NonReparseDirectory -LiteralDir $PluginsRoot
-    $stagingDirs = @(Get-ChildItem -LiteralPath $PluginsRoot -Force -Directory -Filter '.install-*' -ErrorAction SilentlyContinue)
-    foreach ($dir in $stagingDirs) {
-        if ($null -ne $PreExistingNames -and $PreExistingNames.Contains($dir.Name)) {
-            continue
-        }
-        if (($dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw "Refusing to remove reparse-point staging folder: $($dir.FullName)"
-        }
-        foreach ($nested in @(Get-ChildItem -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue)) {
-            if (($nested.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                throw "Refusing to remove staging folder containing nested reparse point: $($nested.FullName)"
-            }
-        }
-        Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
-    }
-}
-
-function Sync-InstalledPluginInPlace {
-    param(
-        [string]$SourceDir,
-        [string]$PluginsRoot,
-        [string]$ReportedTargetDir
-    )
-    Assert-NonReparseDirectory -LiteralDir $SourceDir
-    Assert-NonReparseDirectory -LiteralDir $PluginsRoot
-
-    $expectedTarget = [System.IO.Path]::GetFullPath((Join-Path $PluginsRoot 'token-governor'))
-    $resolvedCandidate = if ([string]::IsNullOrWhiteSpace($ReportedTargetDir)) {
-        ''
-    } else {
-        [System.IO.Path]::GetFullPath($ReportedTargetDir)
-    }
-    $leaf = Split-Path -Path $expectedTarget -Leaf
-    if ($leaf -cne 'token-governor' -or [string]::IsNullOrWhiteSpace($resolvedCandidate) -or $resolvedCandidate -ine $expectedTarget) {
-        throw "Refusing in-place sync: target '$ReportedTargetDir' did not match expected '$expectedTarget'."
-    }
-    Assert-NonReparseDirectory -LiteralDir $expectedTarget
-
-    foreach ($entry in @(Get-ChildItem -LiteralPath $SourceDir -Recurse -Force)) {
-        if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw "Refusing in-place sync: reparse point detected in source bundle at $($entry.FullName)"
-        }
-    }
-    foreach ($entry in @(Get-ChildItem -LiteralPath $expectedTarget -Recurse -Force)) {
-        if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw "Refusing in-place sync: reparse point detected in installed target at $($entry.FullName)"
-        }
-    }
-
-    $srcPrefixLen = ([System.IO.Path]::GetFullPath($SourceDir).TrimEnd('\', '/')).Length + 1
-    $dstRootNorm = $expectedTarget.TrimEnd('\', '/')
-    $expectedRelFiles = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    $expectedRelDirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-
-    foreach ($srcDir in @(Get-ChildItem -LiteralPath $SourceDir -Recurse -Force -Directory)) {
-        $relDir = $srcDir.FullName.Substring($srcPrefixLen).Replace('/', '\')
-        [void]$expectedRelDirs.Add($relDir)
-        $dstSubDir = Join-Path $expectedTarget $relDir
-        if (-not (Test-Path -LiteralPath $dstSubDir)) {
-            New-Item -ItemType Directory -Path $dstSubDir -Force | Out-Null
-        }
-        Assert-NonReparseDirectory -LiteralDir $dstSubDir
-    }
-
-    foreach ($srcFile in @(Get-ChildItem -LiteralPath $SourceDir -Recurse -Force -File)) {
-        $relFile = $srcFile.FullName.Substring($srcPrefixLen).Replace('/', '\')
-        [void]$expectedRelFiles.Add($relFile)
-        $dstFile = Join-Path $expectedTarget $relFile
-        $dstParent = Split-Path -Path $dstFile -Parent
-        if (-not (Test-Path -LiteralPath $dstParent)) {
-            New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
-        }
-        Assert-NonReparseDirectory -LiteralDir $dstParent
-        $tmpFile = "$dstFile.tg-sync-$PID.tmp"
-        try {
-            [System.IO.File]::Copy($srcFile.FullName, $tmpFile, $true)
-            [System.IO.File]::Move($tmpFile, $dstFile, $true)
-        } finally {
-            if (Test-Path -LiteralPath $tmpFile) {
-                Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
-            }
-        }
-    }
-
-    foreach ($dstFile in @(Get-ChildItem -LiteralPath $expectedTarget -Recurse -Force -File)) {
-        $relDst = $dstFile.FullName.Substring($dstRootNorm.Length + 1).Replace('/', '\')
-        if (-not $expectedRelFiles.Contains($relDst)) {
-            Remove-Item -LiteralPath $dstFile.FullName -Force
-        }
-    }
-
-    $dstDirsDesc = @(Get-ChildItem -LiteralPath $expectedTarget -Recurse -Force -Directory | Sort-Object { $_.FullName.Length } -Descending)
-    foreach ($dstDir in $dstDirsDesc) {
-        $relDstDir = $dstDir.FullName.Substring($dstRootNorm.Length + 1).Replace('/', '\')
-        if (-not $expectedRelDirs.Contains($relDstDir)) {
-            Assert-NonReparseDirectory -LiteralDir $dstDir.FullName
-            Remove-Item -LiteralPath $dstDir.FullName -Recurse -Force
-        }
-    }
-}
-
 if ($Install) {
     $manifestObj = Get-Content -LiteralPath (Join-Path $PluginDir 'plugin.json') -Raw | ConvertFrom-Json
     $expectedVersion = [string]$manifestObj.version
@@ -359,12 +498,9 @@ if ($Install) {
         $wasEnabled = [bool]$preStatus.Entry.enabled
     }
 
-    $preStagingNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    if (Test-Path -LiteralPath $GlobalPluginsDir -PathType Container) {
-        foreach ($d in @(Get-ChildItem -LiteralPath $GlobalPluginsDir -Force -Directory -Filter '.install-*' -ErrorAction SilentlyContinue)) {
-            [void]$preStagingNames.Add($d.Name)
-        }
-    }
+    $instOut = ''
+    $instExit = 0
+    $bundleConsistent = $true
 
     Write-Host "[INFO] Installing plugin bundle (v$expectedVersion) from $PluginDir"
     if ($wasEnabled) {
@@ -389,25 +525,31 @@ if ($Install) {
             } else {
                 ''
             }
-            Sync-InstalledPluginInPlace -SourceDir $PluginDir -PluginsRoot $GlobalPluginsDir -ReportedTargetDir $entryPath
-            Remove-NewInstallStagingDirs -PluginsRoot $GlobalPluginsDir -PreExistingNames $preStagingNames
-            Write-Host '[OK] In-place validated plugin file sync completed and .install-* staging folders cleaned.'
+            Sync-InstalledPluginInPlace -SourceDir $PluginDir -PluginsRoot $GlobalPluginsDir -ReportedTargetDir $entryPath -BundleConsistent ([ref]$bundleConsistent)
+            Remove-OwnedInstallStagingDir -PluginsRoot $GlobalPluginsDir -InstallOutput $instOut
+            Write-Host '[OK] In-place validated plugin file sync completed and owned .install-* staging folder cleaned.'
         } else {
             Write-Warning "If Windows encountered a transient folder-rename lock, run: Remove-Item -Path `"$HOME\.gemini\config\plugins\.install-*`" -Recurse -Force"
             throw "agy plugin install failed (exit $instExit): $instOut"
         }
     } finally {
-        try {
-            Remove-NewInstallStagingDirs -PluginsRoot $GlobalPluginsDir -PreExistingNames $preStagingNames
-        } catch {
-            Write-Warning "Failed to clean up new .install-* staging folder: $($_.Exception.Message)"
+        if ($instExit -ne 0 -and $instOut) {
+            try {
+                Remove-OwnedInstallStagingDir -PluginsRoot $GlobalPluginsDir -InstallOutput $instOut
+            } catch {
+                Write-Warning "Failed to clean up owned .install-* staging folder: $($_.Exception.Message)"
+            }
         }
         if ($wasEnabled) {
-            $enOut = (& $agyExe plugin enable token-governor 2>&1 | Out-String).Trim()
-            if ($LASTEXITCODE -ne 0) {
-                throw "agy plugin enable token-governor failed in finally block (exit $LASTEXITCODE): $enOut"
+            if ($bundleConsistent) {
+                $enOut = (& $agyExe plugin enable token-governor 2>&1 | Out-String).Trim()
+                if ($LASTEXITCODE -ne 0) {
+                    throw "agy plugin enable token-governor failed in finally block (exit $LASTEXITCODE): $enOut"
+                }
+                Write-Host '[OK] token-governor re-enabled.'
+            } else {
+                Write-Warning 'Skipping automatic re-enable of token-governor because both in-place sync and rollback failed; repair the installation before re-enabling.'
             }
-            Write-Host '[OK] token-governor re-enabled.'
         }
     }
     $post = Get-InstalledPluginStatus -AgyExe $agyExe

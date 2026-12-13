@@ -1943,3 +1943,98 @@ test('20. Plugin v0.1.1 metadata, AGENTS.md < 3 KB routing invariants, and exact
   assert.match(denied32001.reason, /max 600-line span, e\.g\. StartLine: 1, EndLine: 600/);
 });
 
+test('21. install.ps1 owned .install-* staging cleanup and transactional in-place sync rollback', t => {
+  const pwshCheck = spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], {
+    encoding: 'utf8',
+  });
+  if (pwshCheck.error || pwshCheck.status !== 0) {
+    t.skip('pwsh not available on PATH');
+    return;
+  }
+
+  const fx = makeFixture(t);
+  const installScript = path.join(REPO_ROOT, 'install.ps1');
+  const pluginsRoot = path.join(fx.root, 'plugins-root');
+  const targetDir = path.join(pluginsRoot, 'token-governor');
+  const srcSuccess = path.join(fx.root, 'src-success');
+  const srcFailMidway = path.join(fx.root, 'src-fail-midway');
+  fs.mkdirSync(targetDir, { recursive: true });
+  fs.mkdirSync(srcSuccess, { recursive: true });
+  fs.mkdirSync(srcFailMidway, { recursive: true });
+
+  // 21a. Owned staging cleanup deletes only the cited token-governor .install-* dir,
+  // preserving concurrent .install-* dirs and refusing foreign-plugin .install-* dirs.
+  const ownedStage = path.join(pluginsRoot, '.install-101');
+  const concurrentStage = path.join(pluginsRoot, '.install-202');
+  const foreignStage = path.join(pluginsRoot, '.install-303');
+  fs.mkdirSync(ownedStage, { recursive: true });
+  fs.mkdirSync(concurrentStage, { recursive: true });
+  fs.mkdirSync(foreignStage, { recursive: true });
+  fs.writeFileSync(path.join(ownedStage, 'plugin.json'), JSON.stringify({ name: 'token-governor' }), 'utf8');
+  fs.writeFileSync(path.join(concurrentStage, 'plugin.json'), JSON.stringify({ name: 'other-plugin-a' }), 'utf8');
+  fs.writeFileSync(path.join(foreignStage, 'plugin.json'), JSON.stringify({ name: 'other-plugin-b' }), 'utf8');
+
+  // Seed initial installed target v0.1.0 with a subdirectory 'zzz-conflict' that will collide with a file in srcFailMidway
+  fs.writeFileSync(path.join(targetDir, 'aaa-manifest.json'), '{"version":"0.1.0"}\n', 'utf8');
+  fs.mkdirSync(path.join(targetDir, 'zzz-conflict'), { recursive: true });
+  fs.writeFileSync(path.join(targetDir, 'zzz-conflict', 'keep.txt'), 'original-child\n', 'utf8');
+
+  // srcFailMidway updates aaa-manifest.json first, adds extra-new.txt, and then collides on zzz-conflict (file vs dir)
+  fs.writeFileSync(path.join(srcFailMidway, 'aaa-manifest.json'), '{"version":"0.1.1"}\n', 'utf8');
+  fs.writeFileSync(path.join(srcFailMidway, 'extra-new.txt'), 'should-be-rolled-back\n', 'utf8');
+  fs.writeFileSync(path.join(srcFailMidway, 'zzz-conflict'), 'collides-with-existing-dir\n', 'utf8');
+
+  // srcSuccess cleanly updates aaa-manifest.json, adds rules/AGENTS.md, and removes stale zzz-conflict/
+  fs.mkdirSync(path.join(srcSuccess, 'rules'), { recursive: true });
+  fs.writeFileSync(path.join(srcSuccess, 'aaa-manifest.json'), '{"version":"0.1.1"}\n', 'utf8');
+  fs.writeFileSync(path.join(srcSuccess, 'rules', 'AGENTS.md'), '# Clean v0.1.1\n', 'utf8');
+
+  const psDriver = [
+    '$ErrorActionPreference = "Stop"',
+    '. $env:TG_INSTALL_PS1',
+    '$errText = "Error: rename " + $env:TG_TARGET + " " + (Join-Path $env:TG_PLUGINS ".install-101/previous") + " and " + (Join-Path $env:TG_PLUGINS ".install-303/previous") + ": Access is denied."',
+    'Remove-OwnedInstallStagingDir -PluginsRoot $env:TG_PLUGINS -InstallOutput $errText',
+    '$consistent = $true',
+    '$threw = $false',
+    'try {',
+    '  Sync-InstalledPluginInPlace -SourceDir $env:TG_SRC_FAIL -PluginsRoot $env:TG_PLUGINS -ReportedTargetDir $env:TG_TARGET -BundleConsistent ([ref]$consistent)',
+    '} catch {',
+    '  $threw = $true',
+    '}',
+    'if (-not $threw) { throw "Expected mid-sync collision to throw" }',
+    'if (-not $consistent) { throw "Expected rollback to restore consistent=true" }',
+    '$afterRbManifest = Get-Content -LiteralPath (Join-Path $env:TG_TARGET "aaa-manifest.json") -Raw',
+    'if ($afterRbManifest.Trim() -ne \'{"version":"0.1.0"}\') { throw "Manifest was not rolled back: $afterRbManifest" }',
+    'if (Test-Path -LiteralPath (Join-Path $env:TG_TARGET "extra-new.txt")) { throw "Newly added file was not removed on rollback" }',
+    'if (-not (Test-Path -LiteralPath (Join-Path $env:TG_TARGET "zzz-conflict/keep.txt"))) { throw "Original directory child missing after rollback" }',
+    '$consistent2 = $true',
+    'Sync-InstalledPluginInPlace -SourceDir $env:TG_SRC_OK -PluginsRoot $env:TG_PLUGINS -ReportedTargetDir $env:TG_TARGET -BundleConsistent ([ref]$consistent2)',
+    'if (-not $consistent2) { throw "Expected clean sync to set consistent2=true" }',
+    'Write-Output "OK_PS_HELPERS"',
+  ].join('\n');
+
+  const res = spawnSync('pwsh', ['-NoProfile', '-Command', psDriver], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      TG_INSTALL_PS1: installScript,
+      TG_PLUGINS: pluginsRoot,
+      TG_TARGET: targetDir,
+      TG_SRC_FAIL: srcFailMidway,
+      TG_SRC_OK: srcSuccess,
+    },
+  });
+  assert.equal(res.status, 0, `pwsh helper test failed (${res.status}): ${res.stdout}\n${res.stderr}`);
+  assert.match(res.stdout, /OK_PS_HELPERS/);
+
+  // Owned .install-101 removed; concurrent .install-202 and foreign-manifest .install-303 preserved!
+  assert.equal(fs.existsSync(ownedStage), false);
+  assert.equal(fs.existsSync(concurrentStage), true);
+  assert.equal(fs.existsSync(foreignStage), true);
+
+  // Clean sync applied v0.1.1 and pruned stale zzz-conflict directory
+  assert.equal(fs.readFileSync(path.join(targetDir, 'aaa-manifest.json'), 'utf8').trim(), '{"version":"0.1.1"}');
+  assert.equal(fs.readFileSync(path.join(targetDir, 'rules', 'AGENTS.md'), 'utf8'), '# Clean v0.1.1\n');
+  assert.equal(fs.existsSync(path.join(targetDir, 'zzz-conflict')), false);
+});
+
