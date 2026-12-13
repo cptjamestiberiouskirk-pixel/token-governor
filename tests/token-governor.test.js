@@ -1,0 +1,1329 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawn, spawnSync } = require('node:child_process');
+const { performance } = require('node:perf_hooks');
+
+const REPO_ROOT = path.resolve(__dirname, '..');
+const PLUGIN_DIR = path.join(REPO_ROOT, 'plugins', 'token-governor');
+const SCRIPT_PATH = path.join(PLUGIN_DIR, 'scripts', 'token-governor.js');
+
+const tg = require(SCRIPT_PATH);
+
+const ALLOWED_PRE_TOOL_KEYS = new Set(['decision', 'reason', 'permissionOverrides', 'overwrite']);
+const ALLOWED_PRE_INVOCATION_KEYS = new Set(['injectSteps', 'terminationBehavior']);
+
+function assertValidPreToolOutput(out) {
+  assert.equal(typeof out, 'object');
+  assert.notEqual(out, null);
+  assert.equal(Array.isArray(out), false);
+  for (const k of Object.keys(out)) {
+    assert.equal(ALLOWED_PRE_TOOL_KEYS.has(k), true, `Unexpected PreToolUse key: ${k}`);
+  }
+  assert.equal(['allow', 'deny', 'ask', 'force_ask'].includes(out.decision), true);
+  if (out.reason !== undefined) assert.equal(typeof out.reason, 'string');
+}
+
+function assertValidPostToolOutput(out) {
+  assert.deepEqual(out, {}, 'PostToolUse must always emit {} and never overwriteResult');
+  assert.equal(Object.prototype.hasOwnProperty.call(out, 'overwriteResult'), false);
+}
+
+function assertValidPreInvocationOutput(out) {
+  assert.equal(typeof out, 'object');
+  assert.notEqual(out, null);
+  assert.equal(Array.isArray(out), false);
+  const keys = Object.keys(out);
+  if (keys.length === 0) return;
+  for (const k of keys) {
+    assert.equal(ALLOWED_PRE_INVOCATION_KEYS.has(k), true, `Unexpected PreInvocation key: ${k}`);
+  }
+  assert.equal(Array.isArray(out.injectSteps), true);
+  assert.equal(out.injectSteps.length, 1);
+  assert.equal(typeof out.injectSteps[0].systemMessage, 'object');
+  assert.equal(typeof out.injectSteps[0].systemMessage.systemMessage, 'string');
+  assert.equal(out.injectSteps[0].systemMessage.systemMessage.length > 0, true);
+  assert.equal(out.terminationBehavior, '');
+}
+
+function makeFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-'));
+  const ws = path.join(root, 'ws');
+  const wsSibling = path.join(root, 'ws-other');
+  const outside = path.join(root, 'outside');
+  const artDir = path.join(root, 'artifacts');
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(wsSibling, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  fs.mkdirSync(artDir, { recursive: true });
+
+  const coordTranscript = path.join(root, 'coord_transcript.jsonl');
+  fs.writeFileSync(
+    coordTranscript,
+    JSON.stringify({
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      content: 'Audit workspace files',
+    }) + '\n',
+    'utf8'
+  );
+
+  const subTranscript = path.join(root, 'sub_transcript.jsonl');
+  fs.writeFileSync(
+    subTranscript,
+    JSON.stringify({
+      step_index: 0,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      content: 'Subagent task instructions',
+    }) + '\n',
+    'utf8'
+  );
+
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  return { root, ws, wsSibling, outside, artDir, coordTranscript, subTranscript };
+}
+
+function buildLinesText(minBytes, linePrefix = 'line-content-') {
+  const lines = [];
+  let bytes = 0;
+  let idx = 1;
+  while (bytes < minBytes) {
+    const line = `${linePrefix}${String(idx).padStart(5, '0')}-${'x'.repeat(42)}\n`;
+    lines.push(line);
+    bytes += Buffer.byteLength(line);
+    idx++;
+  }
+  const content = lines.join('');
+  return { content, byteLength: Buffer.byteLength(content), lineCount: lines.length };
+}
+
+function runCliSync(flag, payloadObj, cwd = PLUGIN_DIR) {
+  const input = typeof payloadObj === 'string' ? payloadObj : JSON.stringify(payloadObj);
+  const res = spawnSync(process.execPath, ['./scripts/token-governor.js', flag], {
+    cwd,
+    input,
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.equal(res.status, 0, `CLI exited ${res.status}: ${res.stderr}`);
+  return JSON.parse(res.stdout.trim());
+}
+
+test('1. Windows cmd.exe /c plugin-relative invocation exits 0 in < 150 ms', t => {
+  const fx = makeFixture(t);
+  const smallFile = path.join(fx.ws, 'hello.txt');
+  fs.writeFileSync(smallFile, 'hello world\n', 'utf8');
+
+  const payload = JSON.stringify({
+    conversationId: 'conv-cmd-001',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    hookEventName: 'PreToolUse',
+    stepIdx: 1,
+    toolCall: { id: 'call_cmd_1', name: 'read_file', args: { Path: smallFile } },
+  });
+
+  if (process.platform === 'win32') {
+    // Warm OS page cache once, then measure timed invocation under cmd.exe /c.
+    spawnSync('cmd.exe', ['/d', '/s', '/c', 'node ./scripts/token-governor.js --pre-read'], {
+      cwd: PLUGIN_DIR,
+      input: payload,
+      encoding: 'utf8',
+    });
+
+    const payload2 = JSON.stringify({
+      ...JSON.parse(payload),
+      conversationId: 'conv-cmd-002',
+    });
+    const t0 = performance.now();
+    const res = spawnSync('cmd.exe', ['/d', '/s', '/c', 'node ./scripts/token-governor.js --pre-read'], {
+      cwd: PLUGIN_DIR,
+      input: payload2,
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    const elapsedMs = performance.now() - t0;
+
+    assert.equal(res.status, 0, `cmd.exe /c failed: ${res.stderr}`);
+    const out = JSON.parse(res.stdout.trim());
+    assertValidPreToolOutput(out);
+    assert.equal(out.decision, 'allow');
+    assert.equal(elapsedMs < 150, true, `Expected < 150 ms under cmd.exe /c, got ${elapsedMs.toFixed(1)} ms`);
+  } else {
+    const out = runCliSync('--pre-read', JSON.parse(payload));
+    assertValidPreToolOutput(out);
+    assert.equal(out.decision, 'allow');
+  }
+});
+
+test('2. Hostile UNC, NT-device, drive-relative, DOS-device, ADS, and oversized paths never auto-allow', t => {
+  const fx = makeFixture(t);
+  const hostilePaths = [
+    '\\\\evil-server\\share\\secret.txt',
+    '//evil-server/share/secret.txt',
+    '\\??\\C:\\Windows\\win.ini',
+    '/??/C:/Windows/win.ini',
+    '\\\\.\\NUL',
+    '\\\\?\\C:\\Windows\\win.ini',
+    'C:drive-relative.txt',
+    '\\root-relative.txt',
+    '/root-relative.txt',
+    path.join(fx.ws, 'CON'),
+    path.join(fx.ws, 'NUL.txt'),
+    path.join(fx.ws, 'COM1.log'),
+    path.join(fx.ws, 'LPT9'),
+    `${path.join(fx.ws, 'file.txt')}:hidden_ads`,
+    `${path.join(fx.ws, 'trailingdot.')}`,
+    `${path.join(fx.ws, 'trailingspace ')}`,
+    `${path.join(fx.ws, 'bad\x00nul.txt')}`,
+    path.join(fx.ws, 'a'.repeat(4100)),
+  ];
+
+  for (const badPath of hostilePaths) {
+    const out = tg.runHook(
+      ['--pre-read'],
+      {
+        conversationId: 'conv-hostile',
+        workspacePaths: [fx.ws],
+        transcriptPath: fx.coordTranscript,
+        artifactDirectoryPath: fx.artDir,
+        stepIdx: 2,
+        toolCall: { id: 'call_h', name: 'read_file', args: { Path: badPath } },
+      },
+      { platform: 'win32' }
+    );
+    assertValidPreToolOutput(out);
+    assert.equal(out.decision, 'ask', `Expected "ask" for hostile path: ${badPath}`);
+  }
+});
+
+test('3. Symlinks, directory junctions, junc/.. traversals, multi-hardlink files, and inode swaps fall back to ask', t => {
+  const fx = makeFixture(t);
+  const targetFile = path.join(fx.ws, 'plain.txt');
+  fs.writeFileSync(targetFile, 'plain content\n', 'utf8');
+
+  // 3a. Real filesystem hardlink & junction when OS privileges permit (e.g., outside AppContainer sandbox).
+  let testedRealHardlink = false;
+  try {
+    const hlPath = path.join(fx.ws, 'hardlinked.txt');
+    fs.linkSync(targetFile, hlPath);
+    testedRealHardlink = true;
+    const outHl = tg.runHook(['--pre-read'], {
+      conversationId: 'conv-hl-real',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 1,
+      toolCall: { id: 'c_hl1', name: 'read_file', args: { Path: hlPath } },
+    });
+    assertValidPreToolOutput(outHl);
+    assert.equal(outHl.decision, 'ask');
+    fs.unlinkSync(hlPath);
+  } catch (e) {
+    assert.equal(e.code === 'EPERM' || e.code === 'EACCES', true);
+  }
+
+  try {
+    const subDir = path.join(fx.ws, 'real-sub');
+    fs.mkdirSync(subDir);
+    const subFile = path.join(subDir, 'inside.txt');
+    fs.writeFileSync(subFile, 'inside\n', 'utf8');
+    const juncDir = path.join(fx.ws, 'junc-sub');
+    fs.symlinkSync(subDir, juncDir, 'junction');
+    const outJunc = tg.runHook(['--pre-read'], {
+      conversationId: 'conv-junc-real',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 1,
+      toolCall: { id: 'c_jc1', name: 'read_file', args: { Path: path.join(juncDir, 'inside.txt') } },
+    });
+    assertValidPreToolOutput(outJunc);
+    assert.equal(outJunc.decision, 'ask');
+  } catch (e) {
+    assert.equal(e.code === 'EPERM' || e.code === 'EACCES', true);
+  }
+
+  // 3b. Real built-in Windows NTFS junction check (works even inside AppContainer sandbox).
+  if (process.platform === 'win32' && fs.existsSync('C:\\Users\\Default User')) {
+    const outWinJunc = tg.runHook(['--pre-read'], {
+      conversationId: 'conv-win-default-user',
+      workspacePaths: ['C:\\Users'],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 1,
+      toolCall: {
+        id: 'c_win_junc',
+        name: 'read_file',
+        args: { Path: 'C:\\Users\\Default User\\NTUSER.DAT' },
+      },
+    });
+    assertValidPreToolOutput(outWinJunc);
+    assert.equal(outWinJunc.decision, 'ask');
+  }
+
+  // 3c. Deterministic fs mock verification for file symlink, intermediate symlink/.. traversal, nlink=2n, and TOCTOU inode swap.
+  const symTarget = path.join(fx.ws, 'sym-file.txt');
+  fs.writeFileSync(symTarget, 'sym\n', 'utf8');
+
+  const fsSymlinkFile = {
+    ...fs,
+    lstatSync(p, opts) {
+      const st = fs.lstatSync(p, opts);
+      if (path.resolve(p).toLowerCase() === path.resolve(symTarget).toLowerCase()) {
+        return Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
+          isSymbolicLink: () => true,
+        });
+      }
+      return st;
+    },
+  };
+  const outSymFile = tg.runHook(
+    ['--pre-read'],
+    {
+      conversationId: 'conv-sym-mock',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 1,
+      toolCall: { id: 'c_sym', name: 'read_file', args: { Path: symTarget } },
+    },
+    { fs: fsSymlinkFile }
+  );
+  assert.equal(outSymFile.decision, 'ask');
+
+  // Intermediate directory symlink traversed via junc\..\plain.txt
+  const fakeJuncDir = path.join(fx.ws, 'fake-junc');
+  fs.mkdirSync(fakeJuncDir, { recursive: true });
+  const fsTraverseJunc = {
+    ...fs,
+    lstatSync(p, opts) {
+      const st = fs.lstatSync(p, opts);
+      if (path.resolve(p).toLowerCase() === path.resolve(fakeJuncDir).toLowerCase()) {
+        return Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
+          isSymbolicLink: () => true,
+        });
+      }
+      return st;
+    },
+  };
+  const outTraverse = tg.runHook(
+    ['--pre-read'],
+    {
+      conversationId: 'conv-traverse-junc',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 1,
+      toolCall: {
+        id: 'c_trav',
+        name: 'read_file',
+        args: { Path: `${fakeJuncDir}${path.sep}..${path.sep}plain.txt` },
+      },
+    },
+    { fs: fsTraverseJunc }
+  );
+  assert.equal(outTraverse.decision, 'ask');
+
+  // Hardlink nlink = 2n
+  const fsMultiHardlink = {
+    ...fs,
+    fstatSync(fd, opts) {
+      const st = fs.fstatSync(fd, opts);
+      return Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
+        nlink: opts && opts.bigint ? 2n : 2,
+      });
+    },
+  };
+  const outHardlinkMock = tg.runHook(
+    ['--pre-read'],
+    {
+      conversationId: 'conv-hl-mock',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 1,
+      toolCall: { id: 'c_hlm', name: 'read_file', args: { Path: targetFile } },
+    },
+    { fs: fsMultiHardlink }
+  );
+  assert.equal(outHardlinkMock.decision, 'ask');
+
+  // TOCTOU inode swap between lstatSync and fstatSync
+  const fsInodeSwap = {
+    ...fs,
+    fstatSync(fd, opts) {
+      const st = fs.fstatSync(fd, opts);
+      return Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
+        ino: opts && opts.bigint ? st.ino + 999n : st.ino + 999,
+      });
+    },
+  };
+  const outSwap = tg.runHook(
+    ['--pre-read'],
+    {
+      conversationId: 'conv-swap-mock',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 1,
+      toolCall: { id: 'c_swap', name: 'read_file', args: { Path: targetFile } },
+    },
+    { fs: fsInodeSwap }
+  );
+  assert.equal(outSwap.decision, 'ask');
+  assert.equal(typeof testedRealHardlink, 'boolean');
+});
+
+test('4. Workspace membership: allow strictly inside workspace, ask outside, on sibling prefix collision, and on missing file', t => {
+  const fx = makeFixture(t);
+  const inWs = path.join(fx.ws, 'inside.txt');
+  const inSibling = path.join(fx.wsSibling, 'prefix-trap.txt');
+  const outFile = path.join(fx.outside, 'external.txt');
+  const missingFile = path.join(fx.ws, 'does-not-exist.txt');
+
+  fs.writeFileSync(inWs, 'inside ws\n', 'utf8');
+  fs.writeFileSync(inSibling, 'sibling prefix trap\n', 'utf8');
+  fs.writeFileSync(outFile, 'outside ws\n', 'utf8');
+
+  // Quoted path inside workspace
+  const resIn = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-ws-1',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 1,
+    toolCall: { id: 'w1', name: 'read_file', args: { Path: `"${inWs}"` } },
+  });
+  assert.equal(resIn.decision, 'allow');
+
+  // Relative path resolved against workspacePaths[0] (also testing view_file AbsolutePath alias)
+  const relIn = path.join(fx.ws, 'rel.txt');
+  fs.writeFileSync(relIn, 'relative file\n', 'utf8');
+  const resRel = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-ws-1',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 2,
+    toolCall: { id: 'w2', name: 'view_file', args: { AbsolutePath: 'rel.txt' } },
+  });
+  assert.equal(resRel.decision, 'allow');
+
+  // Sibling prefix collision (ws-other vs ws) -> ask
+  const resSibling = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-ws-1',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 3,
+    toolCall: { id: 'w3', name: 'read_file', args: { Path: inSibling } },
+  });
+  assert.equal(resSibling.decision, 'ask');
+
+  // Outside workspace -> ask
+  const resOut = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-ws-1',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 4,
+    toolCall: { id: 'w4', name: 'read_file', args: { Path: outFile } },
+  });
+  assert.equal(resOut.decision, 'ask');
+
+  // Missing file -> ask
+  const resMissing = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-ws-1',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 5,
+    toolCall: { id: 'w5', name: 'read_file', args: { Path: missingFile } },
+  });
+  assert.equal(resMissing.decision, 'ask');
+});
+
+test('5. Numeric-string StartLine/EndLine/ByteOffset normalize identically to integer numbers', t => {
+  const fx = makeFixture(t);
+  const big = buildLinesText(30000);
+  const file = path.join(fx.ws, 'norm.txt');
+  fs.writeFileSync(file, big.content, 'utf8');
+
+  // First read passes numeric strings
+  const pre1 = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-norm',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 7,
+    toolCall: {
+      id: 'n1',
+      name: 'read_file',
+      args: { Path: file, StartLine: '1', EndLine: '250', ByteOffset: '0' },
+    },
+  });
+  assert.equal(pre1.decision, 'allow');
+
+  const post1 = tg.runHook(['--post-read'], {
+    conversationId: 'conv-norm',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 7,
+    error: '',
+    toolCall: {
+      id: 'n1',
+      name: 'read_file',
+      args: { Path: file, StartLine: '1', EndLine: '250', ByteOffset: '0' },
+    },
+  });
+  assertValidPostToolOutput(post1);
+
+  // Second read passes JS integers (and omits ByteOffset, which defaults to 0) -> denied as identical duplicate!
+  const pre2 = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-norm',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 8,
+    toolCall: {
+      id: 'n2',
+      name: 'read_file',
+      args: { Path: file, StartLine: 1, EndLine: 250 },
+    },
+  });
+  assert.equal(pre2.decision, 'deny');
+  assert.match(pre2.reason, /already in active context from step 7/);
+});
+
+test('6. Coordinator large-file (> 24 KB) range gate blocks unbounded, single-ended, and > 400-line spans', t => {
+  const fx = makeFixture(t);
+  const big = buildLinesText(30000);
+  const file = path.join(fx.ws, 'large-coord.ts');
+  fs.writeFileSync(file, big.content, 'utf8');
+
+  const callPre = (id, extraArgs) =>
+    tg.runHook(['--pre-read'], {
+      conversationId: 'conv-coord-range',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 3,
+      toolCall: { id, name: 'read_file', args: { Path: file, ...extraArgs } },
+    });
+
+  // Unbounded denied with exact byte & line counts
+  const rUnbounded = callPre('r1', {});
+  assert.equal(rUnbounded.decision, 'deny');
+  assert.equal(
+    rUnbounded.reason.includes(`large-coord.ts is ${big.byteLength} bytes (${big.lineCount} lines).`),
+    true
+  );
+  assert.match(rUnbounded.reason, /max 400-line span/);
+
+  // Open-ended StartLine: 1 without EndLine -> denied
+  assert.equal(callPre('r2', { StartLine: 1 }).decision, 'deny');
+
+  // Open-ended EndLine: 100 without StartLine -> denied
+  assert.equal(callPre('r3', { EndLine: 100 }).decision, 'deny');
+
+  // Reversed or <= 0 bounds -> denied
+  assert.equal(callPre('r4', { StartLine: 0, EndLine: 50 }).decision, 'deny');
+  assert.equal(callPre('r5', { StartLine: 60, EndLine: 50 }).decision, 'deny');
+
+  // 401-line span -> denied
+  assert.equal(callPre('r6', { StartLine: 1, EndLine: 401 }).decision, 'deny');
+
+  // Negative ByteOffset -> denied
+  assert.equal(callPre('r7', { StartLine: 1, EndLine: 50, ByteOffset: -1 }).decision, 'deny');
+
+  // Exact 400-line span -> allowed
+  assert.equal(callPre('r8', { StartLine: 1, EndLine: 400 }).decision, 'allow');
+
+  // Valid ByteOffset continuation within bounded span -> allowed
+  assert.equal(callPre('r9', { StartLine: 1, EndLine: 50, ByteOffset: 46080 }).decision, 'allow');
+});
+
+test('7. Subagent role detection (36 KB / 800-line thresholds) and Trailmark SessionStart header resilience', t => {
+  const fx = makeFixture(t);
+  const file30k = path.join(fx.ws, 'sub-30k.js');
+  const file40k = path.join(fx.ws, 'sub-40k.js');
+  fs.writeFileSync(file30k, buildLinesText(30000).content, 'utf8');
+  fs.writeFileSync(file40k, buildLinesText(40000).content, 'utf8');
+
+  // Subagent: 30 KB (<= 36 KB) passes unbounded
+  const s30 = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-sub-1',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.subTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 1,
+    toolCall: { id: 's1', name: 'read_file', args: { Path: file30k } },
+  });
+  assert.equal(s30.decision, 'allow');
+
+  // Subagent: 40 KB (> 36 KB) denied unbounded with max 800-line span message
+  const s40Unb = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-sub-1',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.subTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 2,
+    toolCall: { id: 's2', name: 'read_file', args: { Path: file40k } },
+  });
+  assert.equal(s40Unb.decision, 'deny');
+  assert.match(s40Unb.reason, /max 800-line span/);
+
+  // Subagent: 40 KB with 801-line span denied, 800-line span allowed
+  const s40Over = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-sub-1',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.subTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 3,
+    toolCall: { id: 's3', name: 'read_file', args: { Path: file40k, StartLine: 1, EndLine: 801 } },
+  });
+  assert.equal(s40Over.decision, 'deny');
+
+  const s40Ok = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-sub-1',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.subTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 4,
+    toolCall: { id: 's4', name: 'read_file', args: { Path: file40k, StartLine: 1, EndLine: 800 } },
+  });
+  assert.equal(s40Ok.decision, 'allow');
+
+  // Coordinator with a 7 KB SessionStart row 0 (pushing USER_EXPLICIT past 4 KB) stays Coordinator!
+  const coordWithHandoff = path.join(fx.root, 'coord_with_7kb_handoff.jsonl');
+  fs.writeFileSync(
+    coordWithHandoff,
+    JSON.stringify({
+      step_index: 0,
+      source: 'SYSTEM_SDK',
+      type: 'SYSTEM_MESSAGE',
+      content: 'H'.repeat(7200),
+    }) +
+      '\n' +
+      JSON.stringify({
+        step_index: 1,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: 'Run check',
+      }) +
+      '\n',
+    'utf8'
+  );
+  assert.equal(tg.detectIsSubagent(coordWithHandoff), false);
+
+  // Subagent whose task prompt quotes '"source":"USER_EXPLICIT"' inside content stays Subagent!
+  const subQuotingExplicit = path.join(fx.root, 'sub_quoting_explicit.jsonl');
+  fs.writeFileSync(
+    subQuotingExplicit,
+    JSON.stringify({
+      step_index: 0,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      content: 'Check whether "source":"USER_EXPLICIT" appears in transcript rows.',
+    }) +
+      '\n' +
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        input_tokens: 16200,
+        output_tokens: 150,
+      }) +
+      '\n',
+    'utf8'
+  );
+  assert.equal(tg.detectIsSubagent(subQuotingExplicit), true);
+});
+
+test('8. Binary (.png and NUL-byte) files bypass line-range gate while still enforcing SHA-256 duplicate guard', t => {
+  const fx = makeFixture(t);
+  const pngFile = path.join(fx.ws, 'diagram.png');
+  const nulFile = path.join(fx.ws, 'blob.dat');
+
+  // 40 KB PNG (> 24 KB Coordinator cap, no NUL bytes needed to test extension check)
+  fs.writeFileSync(pngFile, Buffer.alloc(40000, 0x41));
+  // 40 KB unknown-extension binary containing 0x00 NUL byte in first 8 KB
+  const nulBuf = Buffer.alloc(40000, 0x42);
+  nulBuf[128] = 0x00;
+  fs.writeFileSync(nulFile, nulBuf);
+
+  for (const [idx, binPath] of [pngFile, nulFile].entries()) {
+    const pre1 = tg.runHook(['--pre-read'], {
+      conversationId: 'conv-bin',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 10 + idx,
+      toolCall: { id: `bin_${idx}_1`, name: 'read_file', args: { Path: binPath } },
+    });
+    assert.equal(pre1.decision, 'allow');
+
+    const post1 = tg.runHook(['--post-read'], {
+      conversationId: 'conv-bin',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 10 + idx,
+      error: '',
+      toolCall: { id: `bin_${idx}_1`, name: 'read_file', args: { Path: binPath } },
+    });
+    assertValidPostToolOutput(post1);
+
+    const pre2 = tg.runHook(['--pre-read'], {
+      conversationId: 'conv-bin',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 20 + idx,
+      toolCall: { id: `bin_${idx}_2`, name: 'read_file', args: { Path: binPath } },
+    });
+    assert.equal(pre2.decision, 'deny');
+    assert.match(pre2.reason, /Identical content/);
+  }
+});
+
+test('9. .svg is treated as rangeable XML text (denied unbounded > 24 KB, allowed with bounded range)', t => {
+  const fx = makeFixture(t);
+  const svgBody = '<svg xmlns="http://www.w3.org/2000/svg">\n' + buildLinesText(28000, '  <g id="row-').content + '</svg>\n';
+  const svgFile = path.join(fx.ws, 'hero.svg');
+  fs.writeFileSync(svgFile, svgBody, 'utf8');
+
+  const preUnb = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-svg',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 1,
+    toolCall: { id: 'svg1', name: 'read_file', args: { Path: svgFile } },
+  });
+  assert.equal(preUnb.decision, 'deny');
+  assert.match(preUnb.reason, /hero\.svg is \d+ bytes/);
+
+  const preBounded = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-svg',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 2,
+    toolCall: { id: 'svg2', name: 'read_file', args: { Path: svgFile, StartLine: 1, EndLine: 120 } },
+  });
+  assert.equal(preBounded.decision, 'allow');
+});
+
+test('10. Two-phase pending -> post-read confirmation, error rollback, TTL expiry, and 1-byte disk edit re-allow', t => {
+  const fx = makeFixture(t);
+  const file = path.join(fx.ws, 'stateful.txt');
+  fs.writeFileSync(file, 'version-A\n', 'utf8');
+
+  // 10a. Call 1 creates pending reservation at t=1000
+  const p1 = tg.runHook(
+    ['--pre-read'],
+    {
+      conversationId: 'conv-2p',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 4,
+      toolCall: { id: 'call_A', name: 'read_file', args: { Path: file } },
+    },
+    { nowMs: 1000 }
+  );
+  assert.equal(p1.decision, 'allow');
+
+  // 10b. Parallel in-flight duplicate (t=1200 < 15000ms, different toolCall.id) -> denied immediately
+  const pParallel = tg.runHook(
+    ['--pre-read'],
+    {
+      conversationId: 'conv-2p',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 4,
+      toolCall: { id: 'call_B', name: 'read_file', args: { Path: file } },
+    },
+    { nowMs: 1200 }
+  );
+  assert.equal(pParallel.decision, 'deny');
+
+  // 10c. PostToolUse reports user denial / tool error -> rolls back pending entry, emits {}
+  const postErr = tg.runHook(
+    ['--post-read'],
+    {
+      conversationId: 'conv-2p',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 4,
+      error: 'permission denied by user',
+      toolCall: { id: 'call_A', name: 'read_file', args: { Path: file } },
+    },
+    { nowMs: 1300 }
+  );
+  assertValidPostToolOutput(postErr);
+
+  // 10d. Immediate retry after error rollback is allowed (zero declined-read poisoning!)
+  const pRetry = tg.runHook(
+    ['--pre-read'],
+    {
+      conversationId: 'conv-2p',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 5,
+      toolCall: { id: 'call_C', name: 'read_file', args: { Path: file } },
+    },
+    { nowMs: 1400 }
+  );
+  assert.equal(pRetry.decision, 'allow');
+
+  // 10e. Expired pending entry (>= 15,000 ms without post-read) is pruned and re-allowed
+  const pAfterTtl = tg.runHook(
+    ['--pre-read'],
+    {
+      conversationId: 'conv-2p',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 6,
+      toolCall: { id: 'call_D', name: 'read_file', args: { Path: file } },
+    },
+    { nowMs: 17000 }
+  );
+  assert.equal(pAfterTtl.decision, 'allow');
+
+  // 10f. PostToolUse with error: "" promotes pending to confirmed
+  const postOk = tg.runHook(
+    ['--post-read'],
+    {
+      conversationId: 'conv-2p',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 6,
+      error: '',
+      toolCall: { id: 'call_D', name: 'read_file', args: { Path: file } },
+    },
+    { nowMs: 17100 }
+  );
+  assertValidPostToolOutput(postOk);
+
+  // 10g. Subsequent read (even hours later) is denied citing step 6
+  const pConfirmedDup = tg.runHook(
+    ['--pre-read'],
+    {
+      conversationId: 'conv-2p',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 9,
+      toolCall: { id: 'call_E', name: 'read_file', args: { Path: file } },
+    },
+    { nowMs: 999000 }
+  );
+  assert.equal(pConfirmedDup.decision, 'deny');
+  assert.match(pConfirmedDup.reason, /step 6/);
+
+  // 10h. Modifying 1 byte on disk changes SHA-256 and immediately re-allows the exact same read!
+  fs.writeFileSync(file, 'version-B\n', 'utf8');
+  const pEdited = tg.runHook(
+    ['--pre-read'],
+    {
+      conversationId: 'conv-2p',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 10,
+      toolCall: { id: 'call_F', name: 'read_file', args: { Path: file } },
+    },
+    { nowMs: 999500 }
+  );
+  assert.equal(pEdited.decision, 'allow');
+});
+
+test('11. Compaction reset: Browser Session Checkpoint ignored; Resuming from a compaction resets once per step_index', t => {
+  const fx = makeFixture(t);
+  const file = path.join(fx.ws, 'compact.txt');
+  fs.writeFileSync(file, 'before compaction\n', 'utf8');
+
+  // Confirm initial read
+  assert.equal(
+    tg.runHook(['--pre-read'], {
+      conversationId: 'conv-cmp',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      stepIdx: 2,
+      toolCall: { id: 'cmp_1', name: 'read_file', args: { Path: file } },
+    }).decision,
+    'allow'
+  );
+  tg.runHook(['--post-read'], {
+    conversationId: 'conv-cmp',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 2,
+    error: '',
+    toolCall: { id: 'cmp_1', name: 'read_file', args: { Path: file } },
+  });
+
+  // Append a "# Browser Session Checkpoint" row -> MUST NOT reset confirmed read
+  fs.appendFileSync(
+    fx.coordTranscript,
+    JSON.stringify({
+      step_index: 10,
+      source: 'SYSTEM',
+      type: 'CHECKPOINT',
+      content: '# Browser Session Checkpoint\nSaved tab state.',
+    }) + '\n',
+    'utf8'
+  );
+
+  const afterBrowserCp = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-cmp',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 11,
+    toolCall: { id: 'cmp_2', name: 'read_file', args: { Path: file } },
+  });
+  assert.equal(afterBrowserCp.decision, 'deny');
+
+  // Append a real "# Resuming from a compaction" CHECKPOINT row at step_index: 15 -> resets ledger ONCE
+  fs.appendFileSync(
+    fx.coordTranscript,
+    JSON.stringify({
+      step_index: 15,
+      source: 'SYSTEM',
+      type: 'CHECKPOINT',
+      content: '# Resuming from a compaction\nSummary of prior turns.',
+    }) + '\n',
+    'utf8'
+  );
+
+  const afterRealCp = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-cmp',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 16,
+    toolCall: { id: 'cmp_3', name: 'read_file', args: { Path: file } },
+  });
+  assert.equal(afterRealCp.decision, 'allow');
+
+  tg.runHook(['--post-read'], {
+    conversationId: 'conv-cmp',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 16,
+    error: '',
+    toolCall: { id: 'cmp_3', name: 'read_file', args: { Path: file } },
+  });
+
+  // Subsequent turn with the SAME compaction step_index: 15 MUST NOT re-wipe post-compaction reads!
+  const postCpDup = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-cmp',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 17,
+    toolCall: { id: 'cmp_4', name: 'read_file', args: { Path: file } },
+  });
+  assert.equal(postCpDup.decision, 'deny');
+  assert.match(postCpDup.reason, /step 16/);
+});
+
+test('12. PreInvocation thresholds (80K / 135K Coordinator, 135K Subagent), debouncing, and < 65K bucket reset', t => {
+  const fx = makeFixture(t);
+
+  const appendPlanner = (transcript, stepIdx, inputTokens) => {
+    fs.appendFileSync(
+      transcript,
+      JSON.stringify({
+        step_index: stepIdx,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        input_tokens: inputTokens,
+        cache_read_tokens: 0,
+        output_tokens: 500,
+      }) + '\n',
+      'utf8'
+    );
+  };
+
+  // Coordinator at 50.5K (< 80K) -> {}
+  appendPlanner(fx.coordTranscript, 1, 50000);
+  const c50 = tg.runHook(['--pre-invocation'], {
+    conversationId: 'conv-inv-coord',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    invocationNum: 0,
+  });
+  assert.deepEqual(c50, {});
+
+  // Coordinator crosses 80K (85.5K) -> injects coord_80k once, then {} on follow-up invocations
+  appendPlanner(fx.coordTranscript, 2, 85000);
+  const c85First = tg.runHook(['--pre-invocation'], {
+    conversationId: 'conv-inv-coord',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    invocationNum: 0,
+  });
+  assertValidPreInvocationOutput(c85First);
+  assert.match(c85First.injectSteps[0].systemMessage.systemMessage, /delegation threshold: 80K/);
+
+  const c85Repeat = tg.runHook(['--pre-invocation'], {
+    conversationId: 'conv-inv-coord',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    invocationNum: 1,
+  });
+  assert.deepEqual(c85Repeat, {});
+
+  // Coordinator crosses 135K (140.5K) -> injects coord_135k once, then {}
+  appendPlanner(fx.coordTranscript, 3, 140000);
+  const c140First = tg.runHook(['--pre-invocation'], {
+    conversationId: 'conv-inv-coord',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    invocationNum: 0,
+  });
+  assertValidPreInvocationOutput(c140First);
+  assert.match(c140First.injectSteps[0].systemMessage.systemMessage, /hard orchestrator threshold: 135K/);
+
+  const c140Repeat = tg.runHook(['--pre-invocation'], {
+    conversationId: 'conv-inv-coord',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    invocationNum: 2,
+  });
+  assert.deepEqual(c140Repeat, {});
+
+  // Dropping < 65K resets buckets so re-crossing 80K notifies again
+  appendPlanner(fx.coordTranscript, 4, 40000);
+  assert.deepEqual(
+    tg.runHook(['--pre-invocation'], {
+      conversationId: 'conv-inv-coord',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+      invocationNum: 0,
+    }),
+    {}
+  );
+  appendPlanner(fx.coordTranscript, 5, 88000);
+  const c88Again = tg.runHook(['--pre-invocation'], {
+    conversationId: 'conv-inv-coord',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    invocationNum: 0,
+  });
+  assertValidPreInvocationOutput(c88Again);
+  assert.match(c88Again.injectSteps[0].systemMessage.systemMessage, /delegation threshold: 80K/);
+
+  // Subagent: silent at 90K, injects worker_135k once at 140K
+  appendPlanner(fx.subTranscript, 1, 90000);
+  assert.deepEqual(
+    tg.runHook(['--pre-invocation'], {
+      conversationId: 'conv-inv-sub',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.subTranscript,
+      artifactDirectoryPath: fx.artDir,
+      invocationNum: 0,
+    }),
+    {}
+  );
+
+  appendPlanner(fx.subTranscript, 2, 140000);
+  const s140First = tg.runHook(['--pre-invocation'], {
+    conversationId: 'conv-inv-sub',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.subTranscript,
+    artifactDirectoryPath: fx.artDir,
+    invocationNum: 0,
+  });
+  assertValidPreInvocationOutput(s140First);
+  assert.match(s140First.injectSteps[0].systemMessage.systemMessage, /stage-split threshold: 135K/);
+
+  assert.deepEqual(
+    tg.runHook(['--pre-invocation'], {
+      conversationId: 'conv-inv-sub',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.subTranscript,
+      artifactDirectoryPath: fx.artDir,
+      invocationNum: 1,
+    }),
+    {}
+  );
+});
+
+test('13. Strict Write-Before-Inject safety when artifactDirectoryPath is missing, unsafe, or blocked by a file', t => {
+  const fx = makeFixture(t);
+  fs.appendFileSync(
+    fx.coordTranscript,
+    JSON.stringify({
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      input_tokens: 145000,
+      cache_read_tokens: 0,
+      output_tokens: 500,
+    }) + '\n',
+    'utf8'
+  );
+
+  // Regular file placed where artifactDirectoryPath points, blocking scratch/ creation
+  const blockerFile = path.join(fx.root, 'not-a-directory');
+  fs.writeFileSync(blockerFile, 'blocker', 'utf8');
+
+  for (const badArt of [undefined, '', '\\\\evil\\share\\art', blockerFile]) {
+    const out = tg.runHook(['--pre-invocation'], {
+      conversationId: 'conv-wbi',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: badArt,
+      invocationNum: 0,
+    });
+    assert.deepEqual(out, {}, `Expected {} when state persistence is impossible (${String(badArt)})`);
+  }
+
+  // Stateless --pre-read range guard still works even when artifactDirectoryPath is missing
+  const bigFile = path.join(fx.ws, 'stateless-big.txt');
+  fs.writeFileSync(bigFile, buildLinesText(28000).content, 'utf8');
+  const preStateless = tg.runHook(['--pre-read'], {
+    conversationId: 'conv-wbi',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    toolCall: { id: 'sl1', name: 'read_file', args: { Path: bigFile } },
+  });
+  assert.equal(preStateless.decision, 'deny');
+});
+
+test('14. Parallel atomic state writes across 8 concurrent child processes preserve all 8 entries with zero corruption', async t => {
+  const fx = makeFixture(t);
+  const convId = 'conv-parallel-8';
+  const files = [];
+  for (let i = 0; i < 8; i++) {
+    const fp = path.join(fx.ws, `parallel-${i}.txt`);
+    fs.writeFileSync(fp, `unique-file-content-${i}\n`, 'utf8');
+    files.push(fp);
+  }
+
+  const runChild = (flag, payload) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [SCRIPT_PATH, flag], {
+        cwd: PLUGIN_DIR,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', d => { stdout += d.toString('utf8'); });
+      child.stderr.on('data', d => { stderr += d.toString('utf8'); });
+      child.on('error', reject);
+      child.on('close', code => resolve({ code, stdout, stderr }));
+      child.stdin.end(JSON.stringify(payload));
+    });
+
+  // Launch 8 concurrent --pre-read processes simultaneously
+  const preResults = await Promise.all(
+    files.map((fp, i) =>
+      runChild('--pre-read', {
+        conversationId: convId,
+        workspacePaths: [fx.ws],
+        transcriptPath: fx.coordTranscript,
+        artifactDirectoryPath: fx.artDir,
+        stepIdx: 30 + i,
+        toolCall: { id: `pcall_${i}`, name: 'read_file', args: { Path: fp } },
+      })
+    )
+  );
+
+  for (const r of preResults) {
+    assert.equal(r.code, 0, `Child stderr: ${r.stderr}`);
+    const parsed = JSON.parse(r.stdout.trim());
+    assertValidPreToolOutput(parsed);
+    assert.equal(parsed.decision, 'allow');
+  }
+
+  // Launch 8 concurrent --post-read processes simultaneously
+  const postResults = await Promise.all(
+    files.map((fp, i) =>
+      runChild('--post-read', {
+        conversationId: convId,
+        workspacePaths: [fx.ws],
+        transcriptPath: fx.coordTranscript,
+        artifactDirectoryPath: fx.artDir,
+        stepIdx: 30 + i,
+        error: '',
+        toolCall: { id: `pcall_${i}`, name: 'read_file', args: { Path: fp } },
+      })
+    )
+  );
+
+  for (const r of postResults) {
+    assert.equal(r.code, 0, `Child stderr: ${r.stderr}`);
+    assertValidPostToolOutput(JSON.parse(r.stdout.trim()));
+  }
+
+  const statePath = path.join(fx.artDir, 'scratch', `.token-governor-${convId}.json`);
+  const savedState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  assert.equal(savedState.version, 1);
+  assert.equal(savedState.reads.length, 8);
+  assert.equal(savedState.reads.every(r => r.status === 'confirmed'), true);
+});
+
+test('15. Malformed stdin and unknown flags fail open safely with exit 0 and {}', () => {
+  for (const rawInput of ['', '   ', 'not-json', '[]', 'null', '42']) {
+    const out = runCliSync('--pre-read', rawInput);
+    assert.deepEqual(out, {});
+  }
+  const unknownFlagOut = runCliSync('--unknown-mode', { conversationId: 'conv-unk' });
+  assert.deepEqual(unknownFlagOut, {});
+});
+
+test('16. Ledger 512-entry cap (< 64 KB), > 5 MB file handling, and corrupt state file recovery', t => {
+  const fx = makeFixture(t);
+  const convId = 'conv-cap-512';
+  const scratchDir = path.join(fx.artDir, 'scratch');
+  fs.mkdirSync(scratchDir, { recursive: true });
+  const statePath = path.join(scratchDir, `.token-governor-${convId}.json`);
+
+  // Seed 520 entries + unexpected bucket keys to test sanitization and 512-entry cap (< 64 KB)
+  const seededReads = Array.from({ length: 520 }, (_, i) => ({
+    key: String(i).padStart(32, '0'),
+    callId: `seed_${i}`,
+    status: 'confirmed',
+    stepIdx: i,
+    tsMs: 1000 + i,
+  }));
+  fs.writeFileSync(
+    statePath,
+    JSON.stringify({
+      version: 99,
+      lastCompactionStepIdx: 'bad',
+      buckets: { coord_80k: true, evil_key: true },
+      reads: seededReads,
+    }),
+    'utf8'
+  );
+
+  const smallFile = path.join(fx.ws, 'new-521.txt');
+  fs.writeFileSync(smallFile, 'fresh entry\n', 'utf8');
+  const pre = tg.runHook(['--pre-read'], {
+    conversationId: convId,
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 600,
+    toolCall: { id: 'c_521', name: 'read_file', args: { Path: smallFile } },
+  });
+  assert.equal(pre.decision, 'allow');
+
+  const rawSaved = fs.readFileSync(statePath, 'utf8');
+  assert.equal(Buffer.byteLength(rawSaved) < 65536, true, 'Ledger file must stay < 64 KB');
+  const parsedState = JSON.parse(rawSaved);
+  assert.equal(parsedState.reads.length, 512);
+  assert.equal(parsedState.reads[0].stepIdx, 9);
+  assert.equal(parsedState.reads[511].callId, 'c_521');
+  assert.equal(parsedState.buckets.evil_key, undefined);
+  assert.equal(parsedState.buckets.coord_80k, true);
+
+  // Corrupt non-JSON state file recovers cleanly without crash
+  fs.writeFileSync(statePath, '{broken-json', 'utf8');
+  const preAfterCorrupt = tg.runHook(['--pre-read'], {
+    conversationId: convId,
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 601,
+    toolCall: { id: 'c_522', name: 'read_file', args: { Path: smallFile } },
+  });
+  assert.equal(preAfterCorrupt.decision, 'allow');
+
+  // > 5 MB binary PNG passes unbounded; > 5 MB text file still enforces range gate
+  const hugePng = path.join(fx.ws, 'huge.png');
+  fs.writeFileSync(hugePng, Buffer.alloc(5 * 1024 * 1024 + 4096, 0x50));
+  const preHugePng = tg.runHook(['--pre-read'], {
+    conversationId: convId,
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 602,
+    toolCall: { id: 'c_hpng', name: 'read_file', args: { Path: hugePng } },
+  });
+  assert.equal(preHugePng.decision, 'allow');
+
+  const hugeTxt = path.join(fx.ws, 'huge.txt');
+  const lineChunk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abc\n';
+  fs.writeFileSync(hugeTxt, lineChunk.repeat(86000), 'utf8');
+  const preHugeTxtUnb = tg.runHook(['--pre-read'], {
+    conversationId: convId,
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 603,
+    toolCall: { id: 'c_htxt1', name: 'read_file', args: { Path: hugeTxt } },
+  });
+  assert.equal(preHugeTxtUnb.decision, 'deny');
+
+  const preHugeTxtBounded = tg.runHook(['--pre-read'], {
+    conversationId: convId,
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+    stepIdx: 604,
+    toolCall: { id: 'c_htxt2', name: 'read_file', args: { Path: hugeTxt, StartLine: 1, EndLine: 200 } },
+  });
+  assert.equal(preHugeTxtBounded.decision, 'allow');
+});
+
+test('17. Empty or missing transcript defaults conservatively to Coordinator; > 1000 broken tail lines fail open fast', t => {
+  const fx = makeFixture(t);
+  const emptyTranscript = path.join(fx.root, 'empty.jsonl');
+  fs.writeFileSync(emptyTranscript, '', 'utf8');
+
+  assert.equal(tg.detectIsSubagent(emptyTranscript), false);
+  assert.equal(tg.detectIsSubagent(path.join(fx.root, 'missing.jsonl')), false);
+
+  const brokenTranscript = path.join(fx.root, 'broken_tail.jsonl');
+  fs.writeFileSync(brokenTranscript, '{malformed_line\n'.repeat(1200), 'utf8');
+  const t0 = performance.now();
+  const scanRes = tg.scanTranscriptTail(brokenTranscript);
+  const elapsed = performance.now() - t0;
+  assert.equal(scanRes, null);
+  assert.equal(elapsed < 200, true);
+
+  const invOut = tg.runHook(['--pre-invocation'], {
+    conversationId: 'conv-broken-tail',
+    workspacePaths: [fx.ws],
+    transcriptPath: brokenTranscript,
+    artifactDirectoryPath: fx.artDir,
+    invocationNum: 0,
+  });
+  assert.deepEqual(invOut, {});
+});
+

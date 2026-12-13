@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Token Governor">
+  <defs>
+    <linearGradient id="tg-bg" x1="26" y1="26" x2="230" y2="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="tg-arc" x1="60" y1="156" x2="196" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="68%" stop-color="#22c55e"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+  </defs>
+  <!-- ~10% outer margin (26px inset on all sides) with high-contrast dual border for light & dark themes -->
+  <rect x="26" y="26" width="204" height="204" rx="44" fill="url(#tg-bg)" stroke="#e2e8f0" stroke-width="6"/>
+  <rect x="33" y="33" width="190" height="190" rx="38" fill="none" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="2.5"/>
+
+  <!-- Precision token-budget gauge track and governed active arc -->
+  <path d="M 68 156 A 66 66 0 1 1 188 156" fill="none" stroke="#334155" stroke-width="14" stroke-linecap="round"/>
+  <path d="M 68 156 A 66 66 0 0 1 174 81" fill="none" stroke="url(#tg-arc)" stroke-width="14" stroke-linecap="round"/>
+
+  <!-- Threshold ticks (80K / 135K) -->
+  <line x1="128" y1="52" x2="128" y2="62" stroke="#e2e8f0" stroke-width="4" stroke-linecap="round"/>
+  <line x1="181" y1="74" x2="173" y2="82" stroke="#f59e0b" stroke-width="4.5" stroke-linecap="round"/>
+
+  <!-- Governor needle -->
+  <line x1="128" y1="136" x2="164" y2="92" stroke="#f8fafc" stroke-width="7" stroke-linecap="round"/>
+  <circle cx="128" cy="136" r="11" fill="#38bdf8" stroke="#0f172a" stroke-width="4"/>
+
+  <!-- Bounded range bars (StartLine..EndLine gate) -->
+  <rect x="78" y="172" width="100" height="8" rx="4" fill="#38bdf8"/>
+  <rect x="92" y="188" width="72" height="8" rx="4" fill="#22c55e"/>
+</svg>
