@@ -1,6 +1,6 @@
 # Token Governor for Antigravity
 
-Token Governor is a standalone, zero-dependency Antigravity plugin that cuts cumulative input tokens by 60-80% across Windows 11 workspaces (ReFS Dev Drive and NTFS, PowerShell 7 `pwsh`, Node.js 20+) without downgrading models, weakening permission prompts, or interfering with `trailmark-antigravity`.
+Token Governor is a standalone, zero-dependency Antigravity plugin that cuts cumulative input tokens by 60-80% across Windows 11 workspaces (ReFS Dev Drive and NTFS, PowerShell 7 `pwsh`, Node.js 22+) without downgrading models, weakening permission prompts, or interfering with `trailmark-antigravity`.
 
 ## Architecture
 
@@ -9,6 +9,7 @@ The repository separates development and verification tooling at the root from t
 ```text
 token-governor/
 |-- .github/
+|   |-- dependabot.yml                       # Monthly GitHub Actions update checks
 |   +-- workflows/
 |       +-- tests.yml                        # Secret-free Ubuntu/Windows Node 22/24/26 CI
 |-- .gitattributes                           # Enforces CRLF checkout on install.ps1
