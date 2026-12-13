@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="96" height="96" role="img" aria-labelledby="tgIcoTitle tgIcoDesc">
+  <title id="tgIcoTitle">Token Governor animated chat size meter icon</title>
+  <desc id="tgIcoDesc">Dark rounded square with a blue-to-amber token meter, a needle moving gently below the 80,000-token mark, two bars representing reading files in smaller line ranges, and a green active status dot.</desc>
+  <defs>
+    <linearGradient id="tg-bg" x1="26" y1="26" x2="230" y2="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="tg-arc" x1="60" y1="156" x2="196" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="68%" stop-color="#22c55e"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+  </defs>
+  <style>
+    @keyframes tgNeedleSweep {
+      0%, 100% { transform: rotate(-26deg); }
+      38% { transform: rotate(4deg); }
+      54% { transform: rotate(-6deg); }
+      78% { transform: rotate(-32deg); }
+    }
+    @keyframes tgBarScan1 {
+      0%, 100% { opacity: 0.82; transform: scaleX(0.92); }
+      35%, 55% { opacity: 1; transform: scaleX(1); }
+    }
+    @keyframes tgBarScan2 {
+      0%, 20%, 100% { opacity: 0.78; transform: scaleX(0.88); }
+      48%, 72% { opacity: 1; transform: scaleX(1); }
+    }
+    @keyframes tgLivePulse {
+      0%, 100% { opacity: 0.55; }
+      50% { opacity: 1; }
+    }
+    .tg-needle {
+      transform-origin: 128px 136px;
+      animation: tgNeedleSweep 6.4s ease-in-out infinite;
+    }
+    .tg-bar-1 {
+      transform-origin: 128px 176px;
+      animation: tgBarScan1 4.2s ease-in-out infinite;
+    }
+    .tg-bar-2 {
+      transform-origin: 128px 192px;
+      animation: tgBarScan2 4.2s ease-in-out infinite;
+    }
+    .tg-live-dot {
+      animation: tgLivePulse 2.4s ease-in-out infinite;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .tg-needle, .tg-bar-1, .tg-bar-2, .tg-live-dot {
+        animation: none !important;
+        transform: none !important;
+        opacity: 1 !important;
+      }
+    }
+  </style>
+
+  <!-- Outer dark card matching assets/logo.svg -->
+  <rect x="26" y="26" width="204" height="204" rx="44" fill="url(#tg-bg)" stroke="#e2e8f0" stroke-width="6"/>
+  <rect x="33" y="33" width="190" height="190" rx="38" fill="none" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="2.5"/>
+
+  <!-- Active status dot -->
+  <circle class="tg-live-dot" cx="192" cy="58" r="5.5" fill="#22c55e"/>
+
+  <!-- Token meter track and colored arc -->
+  <path d="M 68 156 A 66 66 0 1 1 188 156" fill="none" stroke="#334155" stroke-width="14" stroke-linecap="round"/>
+  <path d="M 68 156 A 66 66 0 0 1 174 81" fill="none" stroke="url(#tg-arc)" stroke-width="14" stroke-linecap="round"/>
+
+  <!-- 80,000 and 135,000 token marks -->
+  <line x1="128" y1="52" x2="128" y2="62" stroke="#e2e8f0" stroke-width="4" stroke-linecap="round"/>
+  <line x1="181" y1="74" x2="173" y2="82" stroke="#f59e0b" stroke-width="4.5" stroke-linecap="round"/>
+
+  <!-- Moving needle and center pivot -->
+  <g class="tg-needle">
+    <line x1="128" y1="136" x2="164" y2="92" stroke="#f8fafc" stroke-width="7" stroke-linecap="round"/>
+  </g>
+  <circle cx="128" cy="136" r="11" fill="#38bdf8" stroke="#0f172a" stroke-width="4"/>
+
+  <!-- Line-range bars (StartLine to EndLine) -->
+  <rect class="tg-bar-1" x="78" y="172" width="100" height="8" rx="4" fill="#38bdf8"/>
+  <rect class="tg-bar-2" x="92" y="188" width="72" height="8" rx="4" fill="#22c55e"/>
+</svg>

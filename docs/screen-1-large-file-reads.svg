@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="458" viewBox="0 0 880 458" role="img" aria-labelledby="s1Title s1Desc">
+  <title id="s1Title">1 / 4 Reading Large Files in Pieces</title>
+  <desc id="s1Desc">Main chat reads up to 600 lines at a time; helper agents read up to 800 lines. Line numbers passed as text ('1' to '600') work the same as numbers. If a chat log is empty, the 32 KB / 600-line main-chat limit is used.</desc>
+  <defs>
+    <linearGradient id="s1Bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#080d19"/>
+      <stop offset="55%" stop-color="#0a1222"/>
+      <stop offset="100%" stop-color="#0d172a"/>
+    </linearGradient>
+    <radialGradient id="s1GlowA" cx="12%" cy="10%" r="45%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="s1GlowB" cx="88%" cy="88%" r="48%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    
+  </defs>
+  <style>
+    @keyframes s1Prog {
+      0% { transform: scaleX(0); opacity: 0.75; }
+      96% { transform: scaleX(1); opacity: 0.75; }
+      100% { transform: scaleX(1); opacity: 0.15; }
+    }
+    .s1-prog {
+      transform-origin: 18px 452px;
+      animation: s1Prog 12s linear infinite;
+    }
+    
+    @keyframes s1RoleA { 0%, 48%, 100% { opacity: 0.88; } 12%, 36% { opacity: 1; } }
+    @keyframes s1RoleB { 0%, 45%, 100% { opacity: 0.88; } 56%, 82% { opacity: 1; } }
+    @keyframes s1DenyPulse { 0%, 100% { opacity: 0.86; } 25%, 55% { opacity: 1; } }
+    .s1-role-coord { animation: s1RoleA 8s ease-in-out infinite; }
+    .s1-role-sub { animation: s1RoleB 8s ease-in-out infinite; }
+    .s1-deny-hl { animation: s1DenyPulse 4.5s ease-in-out infinite; }
+    @media (prefers-reduced-motion: reduce) {
+      .s1-role-coord, .s1-role-sub, .s1-deny-hl, .s1-prog { animation: none !important; opacity: 1 !important; }
+      .s1-prog-wrap { display: none !important; }
+    }
+  
+  </style>
+
+  <!-- Outer Canvas -->
+  <rect x="0.5" y="0.5" width="879" height="457" rx="12" fill="url(#s1Bg)" stroke="#1e293b"/>
+  <rect x="1" y="1" width="878" height="456" rx="11.5" fill="url(#s1GlowA)"/>
+  <rect x="1" y="1" width="878" height="456" rx="11.5" fill="url(#s1GlowB)"/>
+
+  <!-- Top Header -->
+  <rect x="18" y="14" width="46" height="20" rx="10" fill="#0c2a44" stroke="#0284c7" stroke-width="1"/>
+  <text x="41" y="27.5" text-anchor="middle" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="9.5" font-weight="700">1 / 4</text>
+  <text x="74" y="28.5" fill="#f8fafc" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="13.8" font-weight="800">Reading Large Files in Pieces</text>
+  <text x="862" y="28" text-anchor="end" fill="#94a3b8" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.1">Main chat reads up to 600 lines at a time; helper agents read up to 800 lines</text>
+  <line x1="18" y1="42" x2="862" y2="42" stroke="#1e293b" stroke-width="1"/>
+
+  
+  <!-- Left Card: Main Chat vs Helper Agent & Permission Safety -->
+  <rect x="18" y="52" width="300" height="374" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
+  <g class="card-hdr">
+    <text class="card-hdr-title" x="29" y="72.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700" xml:space="preserve"><tspan fill="#f1f5f9">Main Chat vs Helper &amp; Prompts</tspan></text>
+    <g class="card-chip">
+    <rect x="233" y="61" width="74" height="15.5" rx="7.7" fill="#0c2a44" stroke="#0284c7" stroke-width="0.9"/>
+    <circle cx="241" cy="68.8" r="2.5" fill="#38bdf8"/>
+    <text x="247" y="71.6" fill="#e0f2fe" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">first 512 KB</text>
+  </g>
+    <line x1="29" y1="81" x2="307" y2="81" stroke="#1e293b" stroke-width="1"/>
+  </g>
+  <text x="29" y="95.3" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.3" xml:space="preserve"><tspan fill="#cbd5e1">Checks</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">the</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">start</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">of</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">the</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">chat</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">log</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">(</tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7" fill="#7dd3fc">transcript_full.jsonl</tspan><tspan fill="#cbd5e1">,</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">first</tspan><tspan fill="#cbd5e1"> </tspan></text>
+  <text x="29" y="107.3" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.3" xml:space="preserve"><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7" fill="#7dd3fc">512 KB</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">in</tspan><tspan fill="#cbd5e1"> </tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7" fill="#7dd3fc">64 KB</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">pieces)</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">to</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">tell</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">your</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">main</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">chat</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">apart</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">from</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">a</tspan><tspan fill="#cbd5e1"> </tspan></text>
+  <text x="29" y="119.3" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.3" xml:space="preserve"><tspan fill="#cbd5e1">helper</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">agent:</tspan></text>
+  <g class="s1-role-coord">
+      <rect x="29" y="130" width="278" height="63.6" rx="6" fill="#060a12" stroke="#0284c7" stroke-width="1"/>
+      <rect x="29" y="130" width="3.5" height="63.6" rx="1.7" fill="#38bdf8"/>
+      <text x="38" y="143" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6" font-weight="700">Starts with your message (&quot;USER_EXPLICIT&quot;)</text>
+      <text x="38" y="155.5" fill="#f8fafc" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.4" font-weight="700">Main Chat (Coordinator)</text>
+      <text x="38" y="169.2" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.2" xml:space="preserve"><tspan fill="#cbd5e1">Opens</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">text</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">files</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">up</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">to</tspan><tspan fill="#cbd5e1"> </tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6" fill="#7dd3fc">32,000</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">bytes</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">all</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">at</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">once.</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">Bigger</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">files</tspan><tspan fill="#cbd5e1"> </tspan></text>
+  <text x="38" y="181.0" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.2" xml:space="preserve"><tspan fill="#cbd5e1">must</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">pass</tspan><tspan fill="#cbd5e1"> </tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6" fill="#7dd3fc">StartLine</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">and</tspan><tspan fill="#cbd5e1"> </tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6" fill="#7dd3fc">EndLine</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">(</tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6" fill="#7dd3fc">&lt;= 600</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">lines).</tspan></text>
+    </g>
+  <g class="s1-role-sub">
+      <rect x="29" y="200.6" width="278" height="63.6" rx="6" fill="#060a12" stroke="#10b981" stroke-width="1"/>
+      <rect x="29" y="200.6" width="3.5" height="63.6" rx="1.7" fill="#34d399"/>
+      <text x="38" y="213.6" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6" font-weight="700">Starts with agent step (&quot;PLANNER_RESPONSE&quot;)</text>
+      <text x="38" y="226.1" fill="#f8fafc" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.4" font-weight="700">Helper Agent (Subagent)</text>
+      <text x="38" y="239.8" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.2" xml:space="preserve"><tspan fill="#cbd5e1">Opens</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">text</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">files</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">up</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">to</tspan><tspan fill="#cbd5e1"> </tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6" fill="#7dd3fc">36,000</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">bytes</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">all</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">at</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">once.</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">Bigger</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">files</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">can</tspan></text>
+  <text x="38" y="251.6" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.2" xml:space="preserve"><tspan fill="#cbd5e1">read</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">up</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">to</tspan><tspan fill="#cbd5e1"> </tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6" fill="#7dd3fc">800</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">lines</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">at</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">a</tspan><tspan fill="#cbd5e1"> </tspan><tspan fill="#cbd5e1">time.</tspan></text>
+    </g>
+  <rect x="29" y="273.2" width="278" height="142.8" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
+  <text x="37" y="287.7" fill="#6ee7b7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0" font-weight="700">KEEPS NORMAL PERMISSION PROMPTS INTACT</text>
+  <text x="37" y="302.2" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5"><tspan fill="#34d399" font-weight="700">1.</tspan> <tspan fill="#cbd5e1">Checks every parent folder: no shortcut links</tspan></text>
+    <text x="37" y="315.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5"><tspan fill="#34d399" font-weight="700">2.</tspan> <tspan fill="#cbd5e1">Checks the file itself: plain file, single link</tspan></text>
+    <text x="37" y="329.2" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5"><tspan fill="#34d399" font-weight="700">3.</tspan> <tspan fill="#cbd5e1">Real path on disk sits inside your project folder</tspan></text>
+    <text x="37" y="342.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5"><tspan fill="#34d399" font-weight="700">4.</tspan> <tspan fill="#cbd5e1">Outside files &amp; shortcuts still ask you first</tspan></text>
+    <text x="37" y="356.2" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5"><tspan fill="#34d399" font-weight="700">5.</tspan> <tspan fill="#cbd5e1">Never hooks terminal commands (run_command)</tspan></text>
+
+  <!-- Right Card 1: Reading a Large File in Pieces -->
+  <rect x="330" y="52" width="532" height="163" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
+  <g class="card-hdr">
+    <text class="card-hdr-title" x="341" y="72.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700" xml:space="preserve"><tspan fill="#f1f5f9">Reading a 68 KB Source File (</tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.8" fill="#7dd3fc">--pre-read</tspan><tspan fill="#f1f5f9">)</tspan></text>
+    <g class="card-chip">
+    <rect x="777" y="61" width="74" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
+    <circle cx="785" cy="68.8" r="2.5" fill="#34d399"/>
+    <text x="791" y="71.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">helper: 800L</text>
+  </g>
+    <g class="card-chip">
+    <rect x="707" y="61" width="65" height="15.5" rx="7.7" fill="#0c2a44" stroke="#0284c7" stroke-width="0.9"/>
+    <circle cx="715" cy="68.8" r="2.5" fill="#38bdf8"/>
+    <text x="721" y="71.6" fill="#e0f2fe" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">main: 600L</text>
+  </g>
+    <line x1="341" y1="81" x2="851" y2="81" stroke="#1e293b" stroke-width="1"/>
+  </g>
+  <rect x="341" y="85" width="510" height="120" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
+  <text x="351.0" y="101.9" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1" xml:space="preserve"><tspan fill="#7c8aa5"># Main chat: files over 32,000 bytes must request at most 600 lines</tspan></text>
+  <text x="351.0" y="114.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1" xml:space="preserve"><tspan fill="#7c8aa5">PreToolUse </tspan><tspan fill="#f8fafc" font-weight="700">read_file</tspan><tspan fill="#7c8aa5"> src/engine.ts (68420 bytes, whole file)</tspan></text>
+  <g class="s1-deny-hl"><rect x="349.0" y="117.7" width="467.2" height="11.1" rx="3" fill="#451219" stroke="#b91c1c" stroke-width="0.7"/><text x="351.0" y="126.1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1" xml:space="preserve"><tspan fill="#fecaca" font-weight="700">deny: src/engine.ts is 68420 bytes (1840 lines). Pass both StartLine and EndLine (max 600-line </tspan></text></g>
+  <g class="s1-deny-hl"><rect x="359.8" y="129.8" width="201.9" height="11.1" rx="3" fill="#451219" stroke="#b91c1c" stroke-width="0.7"/><text y="138.2" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1" xml:space="preserve"><tspan x="351.0" textLength="9.8" fill="#cbd5e1">  </tspan><tspan x="360.8" textLength="199.9" fill="#fecaca" font-weight="700">span, e.g. StartLine: 1, EndLine: 600)...</tspan></text></g>
+  <text x="351.0" y="150.3" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1" xml:space="preserve"><tspan fill="#7c8aa5">PreToolUse </tspan><tspan fill="#f8fafc" font-weight="700">read_file</tspan><tspan fill="#7c8aa5"> src/engine.ts (StartLine: 1, EndLine: 600)  </tspan><tspan fill="#34d399">-&gt; allow</tspan></text>
+  <text x="351.0" y="169.4" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1" xml:space="preserve"><tspan fill="#7c8aa5"># Helper agent: files over 36,000 bytes can read up to 800 lines</tspan></text>
+  <text x="351.0" y="181.5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1" xml:space="preserve"><tspan fill="#7c8aa5">PreToolUse </tspan><tspan fill="#f8fafc" font-weight="700">read_file</tspan><tspan fill="#7c8aa5"> src/engine.ts (StartLine: 1, EndLine: 750)  </tspan><tspan fill="#34d399">-&gt; allow (&lt;= 800L)</tspan></text>
+  <text x="351.0" y="193.6" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1" xml:space="preserve"><tspan fill="#7c8aa5">PreToolUse </tspan><tspan fill="#f8fafc" font-weight="700">read_file</tspan><tspan fill="#7c8aa5"> src/engine.ts (StartLine: 1, EndLine: 850)  </tspan><tspan fill="#f87171">-&gt; deny (&gt; 800L)</tspan></text>
+
+  <!-- Right Card 2: SVG Text vs Images and Binary Files -->
+  <rect x="330" y="224" width="532" height="96" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
+  <g class="card-hdr">
+    <text class="card-hdr-title" x="341" y="244.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700" xml:space="preserve"><tspan fill="#f1f5f9">Images Open Whole; </tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.8" fill="#7dd3fc">.svg</tspan><tspan fill="#f1f5f9"> Text Uses Line Ranges</tspan></text>
+    <g class="card-chip">
+    <rect x="773" y="233" width="78" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
+    <circle cx="781" cy="240.8" r="2.5" fill="#34d399"/>
+    <text x="787" y="243.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">images exempt</text>
+  </g>
+    <g class="card-chip">
+    <rect x="681" y="233" width="87" height="15.5" rx="7.7" fill="#332207" stroke="#d97706" stroke-width="0.9"/>
+    <circle cx="689" cy="240.8" r="2.5" fill="#fbbf24"/>
+    <text x="695" y="243.6" fill="#fef3c7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">.svg uses lines</text>
+  </g>
+    <line x1="341" y1="253" x2="851" y2="253" stroke="#1e293b" stroke-width="1"/>
+  </g>
+  <rect x="341" y="257" width="510" height="53" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
+  <text x="351.0" y="273.9" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1" xml:space="preserve"><tspan fill="#38bdf8">docs/architecture-flow.svg</tspan><tspan fill="#7c8aa5"> (44120 B, XML text)  -&gt; </tspan><tspan fill="#fbbf24">requires StartLine and EndLine</tspan></text>
+  <text x="351.0" y="286.1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1" xml:space="preserve"><tspan fill="#34d399">assets/screenshot.png     </tspan><tspan fill="#7c8aa5"> (94208 B, image)     -&gt; </tspan><tspan fill="#34d399">opens whole file (no line numbers)</tspan></text>
+  <text x="351.0" y="298.3" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1" xml:space="preserve"><tspan fill="#34d399">fixtures/archive.bin      </tspan><tspan fill="#7c8aa5"> (52000 B, 0x00 byte) -&gt; </tspan><tspan fill="#34d399">opens whole file (binary data)</tspan></text>
+
+  <!-- Right Card 3: Project Files vs Outside Files -->
+  <rect x="330" y="329" width="532" height="97" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
+  <g class="card-hdr">
+    <text class="card-hdr-title" x="341" y="349.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700" xml:space="preserve"><tspan fill="#f1f5f9">Inside Project vs Outside Files</tspan></text>
+    <g class="card-chip">
+    <rect x="777" y="338" width="74" height="15.5" rx="7.7" fill="#332207" stroke="#d97706" stroke-width="0.9"/>
+    <circle cx="785" cy="345.8" r="2.5" fill="#fbbf24"/>
+    <text x="791" y="348.6" fill="#fef3c7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">outside: ask</text>
+  </g>
+    <g class="card-chip">
+    <rect x="689" y="338" width="83" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
+    <circle cx="697" cy="345.8" r="2.5" fill="#34d399"/>
+    <text x="703" y="348.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">project: allow</text>
+  </g>
+    <line x1="341" y1="358" x2="851" y2="358" stroke="#1e293b" stroke-width="1"/>
+  </g>
+  <rect x="341" y="362" width="510" height="54" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
+  <rect x="681.6" y="370.5" width="99.5" height="11.4" rx="3" fill="#063729" stroke="#047857" stroke-width="0.7"/><text y="378.9" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1" xml:space="preserve"><tspan x="351.0" textLength="156.0" fill="#f8fafc" font-weight="700">src/engine.ts                   </tspan><tspan x="507.0" textLength="175.5" fill="#7c8aa5">plain file inside project folder -&gt; </tspan><tspan x="682.6" textLength="97.5" fill="#a7f3d0" font-weight="700">{&quot;decision&quot;:&quot;allow&quot;}</tspan></text>
+  <rect x="681.6" y="382.9" width="89.8" height="11.4" rx="3" fill="#452b09" stroke="#b45309" stroke-width="0.7"/><text y="391.3" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1" xml:space="preserve"><tspan x="351.0" textLength="156.0" fill="#fbbf24">../other-folder/secrets.env     </tspan><tspan x="507.0" textLength="175.5" fill="#7c8aa5">outside your open project folder -&gt; </tspan><tspan x="682.6" textLength="87.8" fill="#fde68a" font-weight="700">{&quot;decision&quot;:&quot;ask&quot;}</tspan></text>
+  <rect x="681.6" y="395.3" width="89.8" height="11.4" rx="3" fill="#452b09" stroke="#b45309" stroke-width="0.7"/><text y="403.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1" xml:space="preserve"><tspan x="351.0" textLength="156.0" fill="#fbbf24">links/shortcut-dir/config.json  </tspan><tspan x="507.0" textLength="175.5" fill="#7c8aa5">shortcut folder or extra link    -&gt; </tspan><tspan x="682.6" textLength="87.8" fill="#fde68a" font-weight="700">{&quot;decision&quot;:&quot;ask&quot;}</tspan></text>
+  
+
+  <!-- Footer -->
+  <text class="foot-left" x="18" y="444" fill="#7c8aa5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="7.6">Line numbers passed as text ('1' to '600') work the same as numbers. If a chat log is empty, the 32 KB / 600-line main-chat limit is used.</text>
+  <text class="foot-right" x="862" y="444" text-anchor="end" fill="#64748b" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="7.5">scripts/token-governor.js (--pre-read)</text>
+  <g class="s1-prog-wrap">
+    <rect x="18" y="451" width="844" height="2" rx="1" fill="#131e33"/>
+    <rect class="s1-prog" x="18" y="451" width="844" height="2" rx="1" fill="#38bdf8"/>
+  </g>
+</svg>
