@@ -92,6 +92,10 @@ function Test-PureAsciiAndCrlf {
                 throw "Bare LF line ending detected at byte offset $i in $selfPath (CRLF required)."
             }
             $crlfCount++
+        } elseif ($selfBytes[$i] -eq 0x0D) {
+            if (($i + 1) -ge $selfBytes.Length -or $selfBytes[$i + 1] -ne 0x0A) {
+                throw "Bare CR line ending detected at byte offset $i in $selfPath (CRLF required)."
+            }
         }
     }
     if ($crlfCount -eq 0) {
