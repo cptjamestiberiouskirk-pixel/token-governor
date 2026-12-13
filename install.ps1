@@ -43,8 +43,8 @@ function Resolve-NodePath {
         throw 'Failed to query Node.js version.'
     }
     $major = [int]($verRaw.Split('.')[0])
-    if ($major -lt 20) {
-        throw "Node.js >= 20 is required (found v$verRaw)."
+    if ($major -lt 22) {
+        throw "Node.js >= 22 is required (found v$verRaw)."
     }
     return @{ Path = $cmd.Source; Version = $verRaw }
 }
