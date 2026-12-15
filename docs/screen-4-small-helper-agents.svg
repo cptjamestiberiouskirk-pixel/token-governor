@@ -165,7 +165,7 @@
   <text x="467.0" y="299.1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#34d399">[OK]</tspan><tspan fill="#f8fafc" font-weight="700"> agy plugin validate --strict --json passed (0 findings)</tspan></text>
   <text x="467.0" y="311.3" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#fbbf24">[INFO]</tspan><tspan fill="#7c8aa5"> Antigravity has plugin folder open; copying files in place</tspan></text>
   <g class="s4-sync-hl"><rect x="465.0" y="315.3" width="313.1" height="11.2" rx="3" fill="#063729" stroke="#047857" stroke-width="0.7"/><text x="467.0" y="323.5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#a7f3d0" font-weight="700">[OK] Backed up old files, copied update &amp; cleaned temp .install-*</tspan></text></g>
-  <text x="467.0" y="335.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#34d399">[OK]</tspan><tspan fill="#f8fafc" font-weight="700"> Turned token-governor v0.1.2 back on and verified version</tspan></text>
+  <text x="467.0" y="335.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#34d399">[OK]</tspan><tspan fill="#f8fafc" font-weight="700"> Turned token-governor v0.2.0 back on and verified version</tspan></text>
   
 
   <!-- Footer -->

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="521" viewBox="0 0 880 521" role="img" aria-labelledby="title desc" xml:space="preserve">
-<title id="title">token-governor 0.1.2: reading in pieces, skipping repeats &amp; chat size warnings</title>
-<desc id="desc">Animated terminal session showing Token Governor 0.1.2 in Antigravity. First, the main chat tries to read all 1840 lines of src/engine.ts (68420 bytes) at once and is told to read at most 600 lines at a time. Second, reading lines 1 to 600 is allowed and its SHA-256 fingerprint 9f3c2a1b from step 14 is saved in &lt;artifactDir&gt;/scratch/.token-governor-7c4a91e0.json. Third, trying to read lines 1 to 600 again while the file has not changed on disk is blocked so the same text is not added to the chat twice. Fourth, passing 80000 tokens triggers a one-time reminder to hand larger tasks to helper agents. Finally, pwsh -NoProfile -File ./install.ps1 -Check runs the read-only checks.</desc>
+<title id="title">token-governor 0.2.0: reading in pieces, skipping repeats &amp; chat size warnings</title>
+<desc id="desc">Animated terminal session showing Token Governor 0.2.0 in Antigravity. First, the main chat tries to read all 1840 lines of src/engine.ts (68420 bytes) at once and is told to read at most 600 lines at a time. Second, reading lines 1 to 600 is allowed and its SHA-256 fingerprint 9f3c2a1b from step 14 is saved in &lt;artifactDir&gt;/scratch/.token-governor-7c4a91e0.json. Third, trying to read lines 1 to 600 again while the file has not changed on disk is blocked so the same text is not added to the chat twice. Fourth, passing 80000 tokens triggers a one-time reminder to hand larger tasks to helper agents. Finally, pwsh -NoProfile -File ./install.ps1 -Check runs the read-only checks.</desc>
 <style>
 text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono","DejaVu Sans Mono",monospace;font-size:11.6px;white-space:pre;font-variant-ligatures:none}
 .title{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:12px;font-weight:500;fill:#94a3b8}
@@ -44,7 +44,7 @@ text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono","D
 <circle cx="20" cy="18" r="5.5" fill="#ef4444" fill-opacity="0.85"/>
 <circle cx="38" cy="18" r="5.5" fill="#f59e0b" fill-opacity="0.85"/>
 <circle cx="56" cy="18" r="5.5" fill="#22c55e" fill-opacity="0.85"/>
-<text class="title" x="440" y="22" text-anchor="middle">token-governor 0.1.2: reading in pieces, skipping repeats &amp; chat size warnings</text>
+<text class="title" x="440" y="22" text-anchor="middle">token-governor 0.2.0: reading in pieces, skipping repeats &amp; chat size warnings</text>
 <rect x="733" y="8" width="133" height="20" rx="5" fill="#172033" stroke="#2b3b54"/>
 <text class="badge" x="799.5" y="21.5" text-anchor="middle">Antigravity plugin</text>
 <g class="anim-step r0"><text class="dim" x="18.00" y="63.60" textLength="489.60" lengthAdjust="spacingAndGlyphs"># Main chat tries to read an entire 68 KB file at once (limit is 32 KB):</text></g>

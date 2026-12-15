@@ -1,0 +1,2505 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawn, spawnSync } = require('node:child_process');
+const { performance } = require('node:perf_hooks');
+
+const REPO_ROOT = path.resolve(__dirname, '..');
+const CLAUDE_PLUGIN_DIR = path.join(REPO_ROOT, 'plugins', 'token-governor-claude');
+const AGY_PLUGIN_DIR = path.join(REPO_ROOT, 'plugins', 'token-governor');
+const SCRIPT_PATH = path.join(CLAUDE_PLUGIN_DIR, 'scripts', 'token-governor-claude.js');
+
+const tgc = require(SCRIPT_PATH);
+
+function assertNeverAllows(out, label = '') {
+  assert.equal(typeof out, 'object', label);
+  assert.notEqual(out, null, label);
+  assert.equal(Array.isArray(out), false, label);
+  const raw = JSON.stringify(out);
+  assert.equal(raw.includes('"permissionDecision":"allow"'), false, `Must never auto-allow (${label}): ${raw}`);
+  assert.equal(raw.includes('"decision":"allow"'), false, `Must never emit decision:allow (${label}): ${raw}`);
+}
+
+function assertPassThrough(out, label = '') {
+  assertNeverAllows(out, label);
+  assert.deepEqual(out, {}, `Expected pass-through {} (${label})`);
+}
+
+function assertPreReadDeny(out, label = '') {
+  assertNeverAllows(out, label);
+  assert.deepEqual(Object.keys(out), ['hookSpecificOutput'], label);
+  assert.equal(out.hookSpecificOutput.hookEventName, 'PreToolUse', label);
+  assert.equal(out.hookSpecificOutput.permissionDecision, 'deny', label);
+  assert.equal(typeof out.hookSpecificOutput.permissionDecisionReason, 'string', label);
+  assert.match(out.hookSpecificOutput.permissionDecisionReason, /^\[token-governor\] /);
+}
+
+function assertUserPromptNotice(out, label = '') {
+  assertNeverAllows(out, label);
+  assert.deepEqual(Object.keys(out), ['hookSpecificOutput'], label);
+  assert.equal(out.hookSpecificOutput.hookEventName, 'UserPromptSubmit', label);
+  assert.equal(typeof out.hookSpecificOutput.additionalContext, 'string', label);
+  assert.match(out.hookSpecificOutput.additionalContext, /^\[token-governor\] /);
+}
+
+function assertPostToolNotice(out, label = '') {
+  assertNeverAllows(out, label);
+  assert.deepEqual(Object.keys(out), ['hookSpecificOutput'], label);
+  assert.equal(out.hookSpecificOutput.hookEventName, 'PostToolUse', label);
+  assert.equal(typeof out.hookSpecificOutput.additionalContext, 'string', label);
+  assert.match(out.hookSpecificOutput.additionalContext, /^\[token-governor\] /);
+}
+
+function makeFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tgc-test-'));
+  const ws = path.join(root, 'workspace');
+  const outside = path.join(root, 'outside');
+  const transcriptDir = path.join(root, 'claude-projects', 'demo-proj');
+  const customStateDir = path.join(root, 'state-override');
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  fs.mkdirSync(transcriptDir, { recursive: true });
+
+  const transcriptPath = path.join(transcriptDir, 'sess-001.jsonl');
+  fs.writeFileSync(
+    transcriptPath,
+    JSON.stringify({
+      type: 'user',
+      isSidechain: false,
+      message: { role: 'user', content: 'Inspect repository' },
+    }) + '\n',
+    'utf8'
+  );
+
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  return { root, ws, outside, transcriptDir, transcriptPath, customStateDir };
+}
+
+function buildLinesText(minBytes, linePrefix = 'line-row-') {
+  const lines = [];
+  let bytes = 0;
+  let idx = 1;
+  while (bytes < minBytes) {
+    const line = `${linePrefix}${String(idx).padStart(5, '0')}-${'x'.repeat(45)}\n`;
+    lines.push(line);
+    bytes += Buffer.byteLength(line);
+    idx++;
+  }
+  const content = lines.join('');
+  return { content, byteLength: Buffer.byteLength(content), lineCount: lines.length };
+}
+
+function runCliSync(flag, payloadObj, cwd = CLAUDE_PLUGIN_DIR) {
+  const input = typeof payloadObj === 'string' ? payloadObj : JSON.stringify(payloadObj);
+  const res = spawnSync(process.execPath, [SCRIPT_PATH, flag], {
+    cwd,
+    input,
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.equal(res.status, 0, `CLI exited ${res.status}: ${res.stderr}`);
+  return JSON.parse(res.stdout.trim());
+}
+
+test('1. CLI latency < 150 ms and NoDefaultCurrentDirectoryInExePath=1 hardening', t => {
+  assert.equal(process.env.NoDefaultCurrentDirectoryInExePath, '1');
+  const fx = makeFixture(t);
+  const smallFile = path.join(fx.ws, 'hello.js');
+  fs.writeFileSync(smallFile, 'module.exports = 1;\n', 'utf8');
+
+  const basePayload = {
+    session_id: 'sess-perf-1',
+    transcript_path: fx.transcriptPath,
+    cwd: fx.ws,
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Read',
+    tool_use_id: 'toolu_perf_1',
+    tool_input: { file_path: smallFile },
+  };
+
+  if (process.platform === 'win32') {
+    const tb0 = performance.now();
+    spawnSync('cmd.exe', ['/d', '/s', '/c', 'node -e ""'], { cwd: CLAUDE_PLUGIN_DIR, encoding: 'utf8' });
+    const tb1 = performance.now();
+    spawnSync('cmd.exe', ['/d', '/s', '/c', 'node -e ""'], { cwd: CLAUDE_PLUGIN_DIR, encoding: 'utf8' });
+    const spawnBaselineMs = Math.min(tb1 - tb0, performance.now() - tb1);
+
+    runCliSync('--pre-read', basePayload);
+
+    let bestMs = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const p = JSON.stringify({ ...basePayload, session_id: `sess-perf-${i + 2}` });
+      const t0 = performance.now();
+      const res = spawnSync(process.execPath, [SCRIPT_PATH, '--pre-read'], {
+        cwd: CLAUDE_PLUGIN_DIR,
+        input: p,
+        encoding: 'utf8',
+        timeout: 5000,
+      });
+      const elapsed = performance.now() - t0;
+      assert.equal(res.status, 0);
+      assertPassThrough(JSON.parse(res.stdout.trim()));
+      if (elapsed < bestMs) bestMs = elapsed;
+    }
+    const ceilingMs = Math.min(250, Math.max(150, spawnBaselineMs + 60));
+    assert.equal(
+      bestMs < ceilingMs,
+      true,
+      `Expected best-of-3 < ${ceilingMs.toFixed(1)} ms, got ${bestMs.toFixed(1)} ms`
+    );
+  } else {
+    const t0 = performance.now();
+    const out = runCliSync('--pre-read', basePayload);
+    const elapsed = performance.now() - t0;
+    assertPassThrough(out);
+    assert.equal(elapsed < 150, true, `Expected < 150 ms, got ${elapsed.toFixed(1)} ms`);
+  }
+});
+
+test('2. Zero-permission-loosening invariant: PreToolUse NEVER emits permissionDecision:allow on any input', t => {
+  const fx = makeFixture(t);
+  const insideSmall = path.join(fx.ws, 'inside.txt');
+  const outsideSmall = path.join(fx.outside, 'outside.txt');
+  const insideLarge = path.join(fx.ws, 'large.txt');
+  const missingFile = path.join(fx.ws, 'missing.txt');
+
+  fs.writeFileSync(insideSmall, 'inside\n', 'utf8');
+  fs.writeFileSync(outsideSmall, 'outside\n', 'utf8');
+  fs.writeFileSync(insideLarge, buildLinesText(35000).content, 'utf8');
+
+  const cases = [
+    { label: 'inside small', tool_input: { file_path: insideSmall } },
+    { label: 'relative inside small', tool_input: { file_path: 'inside.txt' } },
+    { label: 'outside workspace small', tool_input: { file_path: outsideSmall } },
+    { label: 'inside large bounded', tool_input: { file_path: insideLarge, offset: 1, limit: 200 } },
+    { label: 'missing file', tool_input: { file_path: missingFile } },
+    { label: 'empty tool_input', tool_input: {} },
+  ];
+
+  for (const [idx, c] of cases.entries()) {
+    const out = tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: `sess-zero-allow-${idx}`,
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_name: 'Read',
+        tool_use_id: `toolu_za_${idx}`,
+        tool_input: c.tool_input,
+      },
+      { stateDir: fx.customStateDir }
+    );
+    assertPassThrough(out, c.label);
+  }
+});
+
+test('3. SessionStart (--session-start) delivers < 2.2 KB routing discipline for Coordinator and {} for Subagent', () => {
+  const out = tgc.runHook(['--session-start'], {
+    session_id: 'sess-start-1',
+    hook_event_name: 'SessionStart',
+    source: 'startup',
+  });
+  assertNeverAllows(out, 'SessionStart');
+  assert.equal(out.hookSpecificOutput.hookEventName, 'SessionStart');
+  const ctx = out.hookSpecificOutput.additionalContext;
+  assert.equal(typeof ctx, 'string');
+  const byteLen = Buffer.byteLength(ctx, 'utf8');
+  assert.equal(byteLen > 200 && byteLen < 2200, true, `Expected < 2200 bytes, got ${byteLen}`);
+  assert.match(ctx, /< 60K/);
+  assert.match(ctx, /<= 5/);
+  assert.match(ctx, /< 45K/);
+  assert.match(ctx, /limit <= 600/);
+  assert.match(ctx, /token-governor:lean-worker/);
+  assert.match(ctx, /token-governor:lean-auditor/);
+  assert.match(ctx, /<= 650/);
+  assert.match(ctx, /file:line/);
+  assert.match(ctx, /> 8 KB/);
+
+  const subOut = tgc.runHook(['--session-start'], {
+    session_id: 'sess-start-1',
+    agent_id: 'agent-worker-1',
+    hook_event_name: 'SessionStart',
+  });
+  assert.deepEqual(subOut, {});
+});
+
+test('4. Hostile UNC, NT-device, DOS-device, ADS, NUL-byte, drive-relative, and oversized paths pass through {}', t => {
+  const fx = makeFixture(t);
+  const hostilePaths = [
+    '\\\\evil-server\\share\\secret.txt',
+    '//evil-server/share/secret.txt',
+    '\\??\\C:\\Windows\\win.ini',
+    '/??/C:/Windows/win.ini',
+    '\\\\.\\NUL',
+    '\\\\?\\C:\\Windows\\win.ini',
+    'C:drive-relative.txt',
+    '\\root-relative.txt',
+    '/root-relative.txt',
+    path.join(fx.ws, 'CON'),
+    path.join(fx.ws, 'NUL.txt'),
+    path.join(fx.ws, 'COM1.log'),
+    path.join(fx.ws, 'LPT9'),
+    `${path.join(fx.ws, 'file.txt')}:hidden_ads`,
+    `${path.join(fx.ws, 'trailingdot.')}`,
+    `${path.join(fx.ws, 'trailingspace ')}`,
+    `${path.join(fx.ws, 'bad\x00nul.txt')}`,
+    path.join(fx.ws, 'a'.repeat(4100)),
+  ];
+
+  for (const badPath of hostilePaths) {
+    const out = tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-hostile',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_name: 'Read',
+        tool_use_id: 'toolu_hostile',
+        tool_input: { file_path: badPath },
+      },
+      { platform: 'win32', stateDir: fx.customStateDir }
+    );
+    assertPassThrough(out, badPath);
+  }
+});
+
+test('5. Symlinks, directory junctions, junc/.. traversals, and TOCTOU (dev, ino) swaps pass through {}', t => {
+  const fx = makeFixture(t);
+  const targetFile = path.join(fx.ws, 'plain.txt');
+  fs.writeFileSync(targetFile, buildLinesText(35000).content, 'utf8');
+
+  // File symlink mock
+  const fsSymlinkFile = {
+    ...fs,
+    lstatSync(p, opts) {
+      const st = fs.lstatSync(p, opts);
+      if (path.resolve(p).toLowerCase() === path.resolve(targetFile).toLowerCase()) {
+        return Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
+          isSymbolicLink: () => true,
+        });
+      }
+      return st;
+    },
+  };
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-sym-1',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_sym1',
+        tool_input: { file_path: targetFile },
+      },
+      { fs: fsSymlinkFile, stateDir: fx.customStateDir }
+    ),
+    'file symlink'
+  );
+
+  // Intermediate directory junction/symlink traversed via junc/..
+  const fakeJunc = path.join(fx.ws, 'fake-junc');
+  fs.mkdirSync(fakeJunc, { recursive: true });
+  const fsJuncTraverse = {
+    ...fs,
+    lstatSync(p, opts) {
+      const st = fs.lstatSync(p, opts);
+      if (path.resolve(p).toLowerCase() === path.resolve(fakeJunc).toLowerCase()) {
+        return Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
+          isSymbolicLink: () => true,
+        });
+      }
+      return st;
+    },
+  };
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-sym-2',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_sym2',
+        tool_input: { file_path: `${fakeJunc}${path.sep}..${path.sep}plain.txt` },
+      },
+      { fs: fsJuncTraverse, stateDir: fx.customStateDir }
+    ),
+    'junc/.. traversal'
+  );
+
+  // TOCTOU inode swap between lstatSync and fstatSync
+  const fsInodeSwap = {
+    ...fs,
+    fstatSync(fd, opts) {
+      const st = fs.fstatSync(fd, opts);
+      return Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
+        ino: opts && opts.bigint ? st.ino + 777n : st.ino + 777,
+      });
+    },
+  };
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-sym-3',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_sym3',
+        tool_input: { file_path: targetFile },
+      },
+      { fs: fsInodeSwap, stateDir: fx.customStateDir }
+    ),
+    'TOCTOU inode swap'
+  );
+});
+
+test('6. Coordinator (!agent_id) exact 32000/32001-byte boundary and 600-line limit guard', t => {
+  const fx = makeFixture(t);
+  const exact32000 = path.join(fx.ws, 'exact-32000.ts');
+  const over32001 = path.join(fx.ws, 'over-32001.ts');
+  const row80 = 'x'.repeat(79) + '\n';
+  fs.writeFileSync(exact32000, row80.repeat(400), 'utf8');
+  fs.writeFileSync(over32001, row80.repeat(400) + 'z', 'utf8');
+
+  // 32,000 bytes passes without limit
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-coord-bounds',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_cb_0',
+        tool_input: { file_path: exact32000 },
+      },
+      { stateDir: fx.customStateDir }
+    ),
+    'exact 32000'
+  );
+
+  const callLarge = (id, extra) =>
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-coord-bounds',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: id,
+        tool_input: { file_path: over32001, ...extra },
+      },
+      { stateDir: fx.customStateDir }
+    );
+
+  // Unbounded -> deny with exact byte & line counts
+  const unb = callLarge('toolu_cb_1', {});
+  assertPreReadDeny(unb, 'unbounded 32001');
+  assert.match(unb.hookSpecificOutput.permissionDecisionReason, /over-32001\.ts is 32001 bytes \(401 lines\)\./);
+  assert.match(unb.hookSpecificOutput.permissionDecisionReason, /max 600-line span, e\.g\. offset: 1, limit: 600/);
+
+  // offset without limit -> deny
+  assertPreReadDeny(callLarge('toolu_cb_2', { offset: 10 }), 'offset without limit');
+
+  // limit > 600 -> deny
+  assertPreReadDeny(callLarge('toolu_cb_3', { offset: 1, limit: 601 }), 'limit 601');
+
+  // limit <= 0, negative offset < 0, or non-integer offset -> deny
+  assertPreReadDeny(callLarge('toolu_cb_4', { offset: 1, limit: 0 }), 'limit 0');
+  assertPreReadDeny(callLarge('toolu_cb_5', { offset: -1, limit: 200 }), 'offset -1');
+  assertPreReadDeny(callLarge('toolu_cb_6', { offset: -5, limit: 100 }), 'negative offset -5');
+  assertPreReadDeny(callLarge('toolu_cb_6b', { offset: 'abc', limit: 100 }), 'non-integer offset');
+
+  // non-empty pages on text file -> deny
+  assertPreReadDeny(callLarge('toolu_cb_7', { offset: 1, limit: 100, pages: '1-5' }), 'pages on text');
+
+  // offset: 0 + limit: 200 -> allowed on > 32 KB text file and normalizes to normOffset = 1!
+  assertPassThrough(callLarge('toolu_cb_off0', { offset: 0, limit: 200 }), 'offset 0 with limit 200');
+  tgc.runHook(
+    ['--post-read'],
+    {
+      session_id: 'sess-coord-bounds',
+      transcript_path: fx.transcriptPath,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_cb_off0',
+      tool_input: { file_path: over32001, offset: 0, limit: 200 },
+      tool_response: { type: 'text' },
+    },
+    { stateDir: fx.customStateDir }
+  );
+  // Both { offset: 1, limit: 200 } and { limit: 200 } share the exact same duplicate-read key as { offset: 0, limit: 200 }!
+  const dupOff1 = callLarge('toolu_cb_off1_dup', { offset: 1, limit: 200 });
+  assertPreReadDeny(dupOff1, 'offset 1 duplicates offset 0');
+  assert.match(dupOff1.hookSpecificOutput.permissionDecisionReason, /lines 1-200 \(offset: 1, limit: 200\)/);
+  const dupOmit = callLarge('toolu_cb_omit_dup', { limit: 200 });
+  assertPreReadDeny(dupOmit, 'omitted offset duplicates offset 0');
+
+  // omitted offset (defaults to 1) + limit: 600 -> passes {}
+  assertPassThrough(callLarge('toolu_cb_8', { limit: 600 }), 'omitted offset with limit 600');
+
+  // explicit offset: 50 + limit: 300 -> passes {}
+  assertPassThrough(callLarge('toolu_cb_9', { offset: 50, limit: 300 }), 'offset 50 limit 300');
+});
+
+test('7. Subagent (Boolean(payload.agent_id)) 36000-byte / 800-line thresholds and isolated per-agent read ledger', t => {
+  const fx = makeFixture(t);
+  const file34k = path.join(fx.ws, 'worker-34k.js');
+  const file40k = path.join(fx.ws, 'worker-40k.js');
+  const sharedSmall = path.join(fx.ws, 'shared.js');
+  fs.writeFileSync(file34k, buildLinesText(34000).content, 'utf8');
+  fs.writeFileSync(file40k, buildLinesText(40000).content, 'utf8');
+  fs.writeFileSync(sharedSmall, 'const x = 42;\n', 'utf8');
+
+  // Coordinator denies 34 KB unbounded; Subagent allows 34 KB (<= 36 KB) unbounded
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-role-1',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_c34',
+        tool_input: { file_path: file34k },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-role-1',
+        agent_id: 'subagent-worker-1',
+        agent_type: 'token-governor:lean-worker',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_s34',
+        tool_input: { file_path: file34k },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+
+  // Subagent denies 40 KB unbounded and limit 801, passes limit 800
+  const s40Unb = tgc.runHook(
+    ['--pre-read'],
+    {
+      session_id: 'sess-role-1',
+      agent_id: 'subagent-worker-1',
+      transcript_path: fx.transcriptPath,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_s40_1',
+      tool_input: { file_path: file40k },
+    },
+    { stateDir: fx.customStateDir }
+  );
+  assertPreReadDeny(s40Unb);
+  assert.match(s40Unb.hookSpecificOutput.permissionDecisionReason, /max 800-line span/);
+
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-role-1',
+        agent_id: 'subagent-worker-1',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_s40_2',
+        tool_input: { file_path: file40k, offset: 1, limit: 801 },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-role-1',
+        agent_id: 'subagent-worker-1',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_s40_3',
+        tool_input: { file_path: file40k, offset: 1, limit: 800 },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+
+  // Coordinator confirms a read of shared.js -> Subagent (isolated context) can still read shared.js once, then blocks its own repeat!
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-role-iso',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_iso_c1',
+        tool_input: { file_path: sharedSmall },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  tgc.runHook(
+    ['--post-read'],
+    {
+      session_id: 'sess-role-iso',
+      transcript_path: fx.transcriptPath,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_iso_c1',
+      tool_input: { file_path: sharedSmall },
+      tool_response: { content: 'const x = 42;\n' },
+    },
+    { stateDir: fx.customStateDir }
+  );
+
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-role-iso',
+        agent_id: 'subagent-auditor-9',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_iso_s1',
+        tool_input: { file_path: sharedSmall },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  tgc.runHook(
+    ['--post-read'],
+    {
+      session_id: 'sess-role-iso',
+      agent_id: 'subagent-auditor-9',
+      transcript_path: fx.transcriptPath,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_iso_s1',
+      tool_input: { file_path: sharedSmall },
+      tool_response: { content: 'const x = 42;\n' },
+    },
+    { stateDir: fx.customStateDir }
+  );
+
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-role-iso',
+        agent_id: 'subagent-auditor-9',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_iso_s2',
+        tool_input: { file_path: sharedSmall },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+});
+
+test('8. Numeric-string and default-offset normalization for duplicate-read keys', t => {
+  const fx = makeFixture(t);
+  const file = path.join(fx.ws, 'norm.ts');
+  fs.writeFileSync(file, buildLinesText(35000).content, 'utf8');
+
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-norm',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_n1',
+        tool_input: { file_path: file, offset: '1', limit: '250' },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  tgc.runHook(
+    ['--post-read'],
+    {
+      session_id: 'sess-norm',
+      transcript_path: fx.transcriptPath,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_n1',
+      tool_input: { file_path: file, offset: '1', limit: '250' },
+      tool_response: { type: 'text' },
+    },
+    { stateDir: fx.customStateDir }
+  );
+
+  // Omitted offset (defaults to 1) + integer limit: 250 -> denied as duplicate!
+  const dup = tgc.runHook(
+    ['--pre-read'],
+    {
+      session_id: 'sess-norm',
+      transcript_path: fx.transcriptPath,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_n2',
+      tool_input: { file_path: file, limit: 250 },
+    },
+    { stateDir: fx.customStateDir }
+  );
+  assertPreReadDeny(dup);
+  assert.match(dup.hookSpecificOutput.permissionDecisionReason, /lines 1-250 \(offset: 1, limit: 250\)/);
+  assert.match(dup.hookSpecificOutput.permissionDecisionReason, /SHA-256 [0-9a-f]{8}/);
+
+  // offset: 0 and offset: "0" also normalize to normOffset = 1!
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-norm',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_n3',
+        tool_input: { file_path: file, offset: 0, limit: 250 },
+      },
+      { stateDir: fx.customStateDir }
+    ),
+    'offset 0 matches offset 1'
+  );
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-norm',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_n4',
+        tool_input: { file_path: file, offset: '0', limit: '250' },
+      },
+      { stateDir: fx.customStateDir }
+    ),
+    'offset "0" matches offset 1'
+  );
+});
+
+test('9. Binary/media extensions, NUL-byte sniffing, PDF page ranges, and .svg XML text gating', t => {
+  const fx = makeFixture(t);
+  const exemptExts = [
+    '.png', '.jpg', '.jpeg', '.gif', '.webp', '.pdf', '.zip', '.gz', '.tar', '.7z',
+    '.ico', '.woff', '.woff2', '.ttf', '.eot', '.mp3', '.mp4', '.wav', '.wasm',
+    '.exe', '.dll', '.so', '.dylib',
+  ];
+
+  for (const [idx, ext] of exemptExts.entries()) {
+    const fp = path.join(fx.ws, `asset-${idx}${ext}`);
+    fs.writeFileSync(fp, Buffer.alloc(38000, 0x41));
+    assertPassThrough(
+      tgc.runHook(
+        ['--pre-read'],
+        {
+          session_id: 'sess-bin',
+          transcript_path: fx.transcriptPath,
+          cwd: fx.ws,
+          tool_use_id: `toolu_bin_${idx}`,
+          tool_input: { file_path: fp },
+        },
+        { stateDir: fx.customStateDir }
+      ),
+      `exempt ${ext}`
+    );
+  }
+
+  // Unknown extension with 0x00 byte in first 8 KB -> exempt from line limit
+  const nulBlob = path.join(fx.ws, 'custom.binblob');
+  const buf = Buffer.alloc(38000, 0x42);
+  buf[512] = 0x00;
+  fs.writeFileSync(nulBlob, buf);
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-bin',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_nul_1',
+        tool_input: { file_path: nulBlob },
+      },
+      { stateDir: fx.customStateDir }
+    ),
+    'NUL byte sniffed'
+  );
+
+  // PDF with pages: "1-5" confirmed -> pages: "1-5" denied, pages: "6-10" allowed, negative pages "-1-5" denied
+  const pdfFile = path.join(fx.ws, 'spec.pdf');
+  fs.writeFileSync(pdfFile, Buffer.alloc(40000, 0x50));
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-pdf',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_pdf_1',
+        tool_input: { file_path: pdfFile, pages: '1-5' },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  tgc.runHook(
+    ['--post-read'],
+    {
+      session_id: 'sess-pdf',
+      transcript_path: fx.transcriptPath,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_pdf_1',
+      tool_input: { file_path: pdfFile, pages: '1-5' },
+      tool_response: { ok: true },
+    },
+    { stateDir: fx.customStateDir }
+  );
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-pdf',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_pdf_1_dup',
+        tool_input: { file_path: pdfFile, pages: '1-5' },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-pdf',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_pdf_2',
+        tool_input: { file_path: pdfFile, pages: '6-10' },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-pdf',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_pdf_bad',
+        tool_input: { file_path: pdfFile, pages: '-1-5' },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+
+  // .svg > 32 KB remains range-gated as XML text!
+  const svgFile = path.join(fx.ws, 'diagram.svg');
+  fs.writeFileSync(
+    svgFile,
+    '<svg xmlns="http://www.w3.org/2000/svg">\n' + buildLinesText(34000, '  <text>').content + '</svg>\n',
+    'utf8'
+  );
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-svg',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_svg_1',
+        tool_input: { file_path: svgFile },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-svg',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_svg_2',
+        tool_input: { file_path: svgFile, offset: 1, limit: 150 },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+});
+
+test('10. Two-phase pending -> confirmed, 15s pending TTL, 1-byte disk edit, and A -> B -> A revert eviction', t => {
+  const fx = makeFixture(t);
+  const file = path.join(fx.ws, 'stateful.txt');
+  fs.writeFileSync(file, 'generation-A\n', 'utf8');
+
+  // Pending reservation at t=1000
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-2p',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_A',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir, nowMs: 1000 }
+    )
+  );
+
+  // Parallel in-flight duplicate at t=1200 (< 15000 ms) from different tool_use_id -> denied
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-2p',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_B',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir, nowMs: 1200 }
+    )
+  );
+
+  // Expired pending (>= 15000 ms) at t=17000 -> pruned and allowed
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-2p',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_C',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir, nowMs: 17000 }
+    )
+  );
+
+  // PostToolUse confirms toolu_C
+  assert.deepEqual(
+    tgc.runHook(
+      ['--post-read'],
+      {
+        session_id: 'sess-2p',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_C',
+        tool_input: { file_path: file },
+        tool_response: { content: 'generation-A\n' },
+      },
+      { stateDir: fx.customStateDir, nowMs: 17100 }
+    ),
+    {}
+  );
+
+  // Later duplicate read denied with SHA-256 prefix and range
+  const dup = tgc.runHook(
+    ['--pre-read'],
+    {
+      session_id: 'sess-2p',
+      transcript_path: fx.transcriptPath,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_D',
+      tool_input: { file_path: file },
+    },
+    { stateDir: fx.customStateDir, nowMs: 900000 }
+  );
+  assertPreReadDeny(dup);
+  assert.match(dup.hookSpecificOutput.permissionDecisionReason, /offset: 1, limit: ALL/);
+  assert.match(dup.hookSpecificOutput.permissionDecisionReason, /SHA-256 [0-9a-f]{8}/);
+
+  // 1-byte disk edit -> generation-B allowed and confirmed
+  fs.writeFileSync(file, 'generation-B\n', 'utf8');
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-2p',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_E',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir, nowMs: 900100 }
+    )
+  );
+  tgc.runHook(
+    ['--post-read'],
+    {
+      session_id: 'sess-2p',
+      transcript_path: fx.transcriptPath,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_E',
+      tool_input: { file_path: file },
+      tool_response: { content: 'generation-B\n' },
+    },
+    { stateDir: fx.customStateDir, nowMs: 900200 }
+  );
+
+  // Reverting disk content from B -> A re-allows reading A (stale generation-A evicted!)
+  fs.writeFileSync(file, 'generation-A\n', 'utf8');
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-2p',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_F',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir, nowMs: 900300 }
+    )
+  );
+});
+
+test('11. PostToolUse error rollback and PostToolUseFailure (--post-read-failure) rollback by tool_use_id and fallback key', t => {
+  const fx = makeFixture(t);
+  const file = path.join(fx.ws, 'rollback.txt');
+  fs.writeFileSync(file, 'retryable\n', 'utf8');
+
+  // 11a. PostToolUseFailure rolls back pending by tool_use_id
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-rb',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_fail_1',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir, nowMs: 1000 }
+    )
+  );
+  assert.deepEqual(
+    tgc.runHook(
+      ['--post-read-failure'],
+      {
+        session_id: 'sess-rb',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_fail_1',
+        tool_input: { file_path: file },
+        error: 'User declined permission',
+      },
+      { stateDir: fx.customStateDir, nowMs: 1100 }
+    ),
+    {}
+  );
+
+  // Immediate retry succeeds!
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-rb',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_fail_2',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir, nowMs: 1200 }
+    )
+  );
+
+  // 11b. PostToolUse with tool_response.is_error === true rolls back pending
+  assert.deepEqual(
+    tgc.runHook(
+      ['--post-read'],
+      {
+        session_id: 'sess-rb',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_fail_2',
+        tool_input: { file_path: file },
+        tool_response: { is_error: true, content: 'Permission denied' },
+      },
+      { stateDir: fx.customStateDir, nowMs: 1300 }
+    ),
+    {}
+  );
+
+  // 11c. Empty tool_use_id pending reservation + PostToolUse tool_response.error string fallback rollback
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-rb',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: '',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir, nowMs: 1400 }
+    )
+  );
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-rb',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: '',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir, nowMs: 1450 }
+    )
+  );
+  assert.deepEqual(
+    tgc.runHook(
+      ['--post-read'],
+      {
+        session_id: 'sess-rb',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: '',
+        tool_input: { file_path: file },
+        tool_response: { error: 'ENOENT' },
+      },
+      { stateDir: fx.customStateDir, nowMs: 1500 }
+    ),
+    {}
+  );
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-rb',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_ok_after_rb',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir, nowMs: 1600 }
+    )
+  );
+});
+
+test('12. Default state directory lives next to transcript_path (.token-governor-state) with zero git workspace clutter', t => {
+  const fx = makeFixture(t);
+  const file = path.join(fx.ws, 'clean-ws.txt');
+  fs.writeFileSync(file, 'clean workspace\n', 'utf8');
+
+  // Call without opts.stateDir -> uses path.join(dirname(transcript_path), '.token-governor-state')
+  assertPassThrough(
+    tgc.runHook(['--pre-read'], {
+      session_id: 'sess-clean-ws',
+      transcript_path: fx.transcriptPath,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_cw_1',
+      tool_input: { file_path: file },
+    })
+  );
+
+  // Zero hidden state directories or files created inside fx.ws!
+  assert.deepEqual(fs.readdirSync(fx.ws), ['clean-ws.txt']);
+
+  const expectedStateFile = path.join(
+    fx.transcriptDir,
+    '.token-governor-state',
+    '.token-governor-sess-clean-ws.json'
+  );
+  assert.equal(fs.existsSync(expectedStateFile), true);
+
+  // Unsafe UNC transcript_path resolves no stateDir, yet stateless > 32 KB range guard still works!
+  const bigFile = path.join(fx.ws, 'stateless-big.ts');
+  fs.writeFileSync(bigFile, buildLinesText(34000).content, 'utf8');
+  assertPreReadDeny(
+    tgc.runHook(['--pre-read'], {
+      session_id: 'sess-unc-tr',
+      transcript_path: '\\\\evil\\share\\transcript.jsonl',
+      cwd: fx.ws,
+      tool_use_id: 'toolu_unc_1',
+      tool_input: { file_path: bigFile },
+    })
+  );
+});
+
+test('13. PreCompact (--pre-compact) clears entries and buckets and increments compactionCount under lock', t => {
+  const fx = makeFixture(t);
+  const file = path.join(fx.ws, 'precompact.txt');
+  fs.writeFileSync(file, 'before compact\n', 'utf8');
+
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-pc',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_pc_1',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  tgc.runHook(
+    ['--post-read'],
+    {
+      session_id: 'sess-pc',
+      transcript_path: fx.transcriptPath,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_pc_1',
+      tool_input: { file_path: file },
+      tool_response: { ok: true },
+    },
+    { stateDir: fx.customStateDir }
+  );
+
+  // Append an 85K assistant turn and trigger coord_80k bucket
+  fs.appendFileSync(
+    fx.transcriptPath,
+    JSON.stringify({
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'msg_pc_85k',
+        usage: {
+          input_tokens: 5000,
+          cache_creation_input_tokens: 1000,
+          cache_read_input_tokens: 79000,
+          output_tokens: 400,
+        },
+      },
+    }) + '\n',
+    'utf8'
+  );
+  assertUserPromptNotice(
+    tgc.runHook(
+      ['--user-prompt'],
+      { session_id: 'sess-pc', transcript_path: fx.transcriptPath },
+      { stateDir: fx.customStateDir }
+    )
+  );
+
+  // Confirmed read is currently blocked
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-pc',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_pc_2',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+
+  // Run --pre-compact -> clears entries={} and buckets={} and increments compactionCount
+  assert.deepEqual(
+    tgc.runHook(
+      ['--pre-compact'],
+      { session_id: 'sess-pc', transcript_path: fx.transcriptPath },
+      { stateDir: fx.customStateDir }
+    ),
+    {}
+  );
+
+  const saved = JSON.parse(
+    fs.readFileSync(path.join(fx.customStateDir, '.token-governor-sess-pc.json'), 'utf8')
+  );
+  assert.deepEqual(saved.entries, {});
+  assert.deepEqual(saved.buckets, {});
+  assert.equal(saved.compactionCount, 1);
+
+  // Post-compaction read is immediately allowed again!
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-pc',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_pc_3',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+});
+
+test('14. UserPromptSubmit multi-block message.id deduplication and !isSidechain filtering', t => {
+  const fx = makeFixture(t);
+  const tr = path.join(fx.transcriptDir, 'multiblock.jsonl');
+
+  // 3 content blocks of the SAME assistant turn msg_multi_1 (~42K tokens each row; summed would falsely be 126K > 80K!)
+  // plus a 160K isSidechain: true row that MUST be ignored!
+  const rows = [
+    {
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'msg_multi_1',
+        usage: {
+          input_tokens: 2000,
+          cache_creation_input_tokens: 3000,
+          cache_read_input_tokens: 37000,
+          output_tokens: 15,
+        },
+      },
+    },
+    {
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'msg_multi_1',
+        usage: {
+          input_tokens: 2000,
+          cache_creation_input_tokens: 3000,
+          cache_read_input_tokens: 37000,
+          output_tokens: 90,
+        },
+      },
+    },
+    {
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'msg_multi_1',
+        usage: {
+          input_tokens: 2000,
+          cache_creation_input_tokens: 3000,
+          cache_read_input_tokens: 37000,
+          output_tokens: 250,
+        },
+      },
+    },
+    {
+      type: 'assistant',
+      isSidechain: true,
+      message: {
+        id: 'msg_sidechain_huge',
+        usage: {
+          input_tokens: 10000,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 150000,
+          output_tokens: 500,
+        },
+      },
+    },
+  ];
+  fs.writeFileSync(tr, rows.map(r => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+
+  const tail = tgc.scanTranscriptTail(tr);
+  assert.equal(tail.latestMessageId, 'msg_multi_1');
+  assert.equal(tail.tokens, 2000 + 3000 + 37000 + 250);
+
+  // Must NOT trigger 80K notice because deduplicated total is 42,250!
+  assert.deepEqual(
+    tgc.runHook(
+      ['--user-prompt'],
+      { session_id: 'sess-dedup', transcript_path: tr },
+      { stateDir: fx.customStateDir }
+    ),
+    {}
+  );
+});
+
+test('15. Coordinator UserPromptSubmit (80K / 135K) vs Subagent PostToolUse (135K, agent_transcript_path & sidechain isolation)', t => {
+  const fx = makeFixture(t);
+  const tr = path.join(fx.transcriptDir, 'thresholds.jsonl');
+  fs.writeFileSync(tr, '', 'utf8');
+
+  const appendTurn = (msgId, cacheReadTokens, extra = {}) => {
+    fs.appendFileSync(
+      tr,
+      JSON.stringify({
+        type: 'assistant',
+        isSidechain: false,
+        ...extra,
+        message: {
+          id: msgId,
+          usage: {
+            input_tokens: 1000,
+            cache_creation_input_tokens: 500,
+            cache_read_input_tokens: cacheReadTokens,
+            output_tokens: 500,
+          },
+        },
+      }) + '\n',
+      'utf8'
+    );
+  };
+
+  // 52K -> silent
+  appendTurn('msg_1', 50000);
+  assert.deepEqual(
+    tgc.runHook(
+      ['--user-prompt'],
+      { session_id: 'sess-th-coord', transcript_path: tr },
+      { stateDir: fx.customStateDir }
+    ),
+    {}
+  );
+
+  // 84K -> emits coord_80k once, then silent
+  appendTurn('msg_2', 82000);
+  const n80 = tgc.runHook(
+    ['--user-prompt'],
+    { session_id: 'sess-th-coord', transcript_path: tr },
+    { stateDir: fx.customStateDir }
+  );
+  assertUserPromptNotice(n80, 'coord 80K');
+  assert.match(n80.hookSpecificOutput.additionalContext, /delegation threshold: 80K/);
+
+  assert.deepEqual(
+    tgc.runHook(
+      ['--user-prompt'],
+      { session_id: 'sess-th-coord', transcript_path: tr },
+      { stateDir: fx.customStateDir }
+    ),
+    {}
+  );
+
+  // 142K -> emits coord_135k once, then silent even at 420K (coexists cleanly with trailmark context-watch!)
+  appendTurn('msg_3', 140000);
+  const n135 = tgc.runHook(
+    ['--user-prompt'],
+    { session_id: 'sess-th-coord', transcript_path: tr },
+    { stateDir: fx.customStateDir }
+  );
+  assertUserPromptNotice(n135, 'coord 135K');
+  assert.match(n135.hookSpecificOutput.additionalContext, /hard orchestrator threshold: 135K/);
+
+  appendTurn('msg_4', 420000);
+  assert.deepEqual(
+    tgc.runHook(
+      ['--user-prompt'],
+      { session_id: 'sess-th-coord', transcript_path: tr },
+      { stateDir: fx.customStateDir }
+    ),
+    {}
+  );
+
+  // Drop < 65K (42K) resets buckets so re-crossing 80K fires again!
+  appendTurn('msg_5', 40000);
+  assert.deepEqual(
+    tgc.runHook(
+      ['--user-prompt'],
+      { session_id: 'sess-th-coord', transcript_path: tr },
+      { stateDir: fx.customStateDir }
+    ),
+    {}
+  );
+  appendTurn('msg_6', 85000);
+  const n80Again = tgc.runHook(
+    ['--user-prompt'],
+    { session_id: 'sess-th-coord', transcript_path: tr },
+    { stateDir: fx.customStateDir }
+  );
+  assertUserPromptNotice(n80Again, 'coord 80K after < 65K reset');
+
+  // UserPromptSubmit is strictly Coordinator-only: returns {} when agent_id is present even at 150K!
+  appendTurn('msg_7', 150000);
+  assert.deepEqual(
+    tgc.runHook(
+      ['--user-prompt'],
+      { session_id: 'sess-th-coord', agent_id: 'sub-worker-1', transcript_path: tr },
+      { stateDir: fx.customStateDir }
+    ),
+    {}
+  );
+
+  // 15a. Subagent PostToolUse with dedicated agent_transcript_path (different from parent transcript_path):
+  // Counts assistant rows regardless of isSidechain / omitted agentId, prefers agent_transcript_path for default stateDir,
+  // promotes Read entry + persists sub_135k under lock (Write-Before-Inject), and debounces subsequent PostToolUse calls!
+  const subDir = path.join(fx.transcriptDir, 'subagents');
+  fs.mkdirSync(subDir, { recursive: true });
+  const agentTr = path.join(subDir, 'agent-sub-ded.jsonl');
+  const subFileA = path.join(fx.ws, 'sub-read-a.js');
+  const subFileB = path.join(fx.ws, 'sub-read-b.js');
+  const subFileC = path.join(fx.ws, 'sub-read-c.js');
+  fs.writeFileSync(subFileA, 'const a = 1;\n', 'utf8');
+  fs.writeFileSync(subFileB, 'const b = 2;\n', 'utf8');
+  fs.writeFileSync(subFileC, 'const c = 3;\n', 'utf8');
+
+  // Dedicated subagent transcript at 87K (< 135K) -> PostToolUse returns {} while parent `tr` is at 152K!
+  fs.writeFileSync(
+    agentTr,
+    JSON.stringify({
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'sub_ded_87k',
+        usage: {
+          input_tokens: 1000,
+          cache_creation_input_tokens: 1000,
+          cache_read_input_tokens: 85000,
+          output_tokens: 200,
+        },
+      },
+    }) + '\n',
+    'utf8'
+  );
+
+  assertPassThrough(
+    tgc.runHook(['--pre-read'], {
+      agent_id: 'sub-ded-1',
+      transcript_path: tr,
+      agent_transcript_path: agentTr,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_sd_1',
+      tool_input: { file_path: subFileA },
+    })
+  );
+  assert.deepEqual(
+    tgc.runHook(['--post-read'], {
+      agent_id: 'sub-ded-1',
+      transcript_path: tr,
+      agent_transcript_path: agentTr,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_sd_1',
+      tool_input: { file_path: subFileA },
+      tool_response: { content: 'const a = 1;\n' },
+    }),
+    {}
+  );
+
+  // State file resolved under dirname(agent_transcript_path)/.token-governor-state/
+  assert.equal(fs.existsSync(path.join(subDir, '.token-governor-state')), true);
+
+  // Dedicated subagent crosses 135K (142K, with isSidechain: true and no agentId field)
+  fs.appendFileSync(
+    agentTr,
+    JSON.stringify({
+      type: 'assistant',
+      isSidechain: true,
+      message: {
+        id: 'sub_ded_142k',
+        usage: {
+          input_tokens: 1500,
+          cache_creation_input_tokens: 500,
+          cache_read_input_tokens: 140000,
+          output_tokens: 300,
+        },
+      },
+    }) + '\n',
+    'utf8'
+  );
+
+  // Write-Before-Inject check on PostToolUse: if renameSync fails, suppresses sub_135k injection to {}
+  const fsSubRenameFail = {
+    ...fs,
+    renameSync() {
+      const err = new Error('EXDEV');
+      err.code = 'EXDEV';
+      throw err;
+    },
+  };
+  assertPassThrough(
+    tgc.runHook(['--pre-read'], {
+      agent_id: 'sub-ded-1',
+      transcript_path: tr,
+      agent_transcript_path: agentTr,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_sd_2',
+      tool_input: { file_path: subFileB },
+    })
+  );
+  assert.deepEqual(
+    tgc.runHook(
+      ['--post-read'],
+      {
+        agent_id: 'sub-ded-1',
+        transcript_path: tr,
+        agent_transcript_path: agentTr,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_sd_2',
+        tool_input: { file_path: subFileB },
+        tool_response: { content: 'const b = 2;\n' },
+      },
+      { fs: fsSubRenameFail }
+    ),
+    {}
+  );
+
+  // Clean save succeeds: promotes Read entry AND emits PostToolUse sub_135k stage-split notice once!
+  const subNotice = tgc.runHook(['--post-read'], {
+    agent_id: 'sub-ded-1',
+    transcript_path: tr,
+    agent_transcript_path: agentTr,
+    cwd: fx.ws,
+    tool_use_id: 'toolu_sd_2',
+    tool_input: { file_path: subFileB },
+    tool_response: { content: 'const b = 2;\n' },
+  });
+  assertPostToolNotice(subNotice, 'dedicated subagent 135K on PostToolUse');
+  assert.match(subNotice.hookSpecificOutput.additionalContext, /stage-split threshold: 135K/);
+
+  // Confirmed read of subFileB is now blocked as duplicate
+  assertPreReadDeny(
+    tgc.runHook(['--pre-read'], {
+      agent_id: 'sub-ded-1',
+      transcript_path: tr,
+      agent_transcript_path: agentTr,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_sd_2_dup',
+      tool_input: { file_path: subFileB },
+    })
+  );
+
+  // Subsequent PostToolUse on subFileC is debounced to {}
+  assertPassThrough(
+    tgc.runHook(['--pre-read'], {
+      agent_id: 'sub-ded-1',
+      transcript_path: tr,
+      agent_transcript_path: agentTr,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_sd_3',
+      tool_input: { file_path: subFileC },
+    })
+  );
+  assert.deepEqual(
+    tgc.runHook(['--post-read'], {
+      agent_id: 'sub-ded-1',
+      transcript_path: tr,
+      agent_transcript_path: agentTr,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_sd_3',
+      tool_input: { file_path: subFileC },
+      tool_response: { content: 'const c = 3;\n' },
+    }),
+    {}
+  );
+
+  // 15b. Subagent fallback to shared parent transcript_path (agent_transcript_path absent):
+  // MUST ignore parent isSidechain:false (152K) AND other subagents' isSidechain:true rows (165K),
+  // counting ONLY rows with isSidechain === true && row.agentId === payload.agent_id!
+  appendTurn('msg_other_sub_165k', 163000, { isSidechain: true, agentId: 'other-sub-99' });
+  appendTurn('msg_this_sub_45k', 43000, { isSidechain: true, agentId: 'sub-shared-7' });
+
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-th-coord',
+        agent_id: 'sub-shared-7',
+        transcript_path: tr,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_sh_1',
+        tool_input: { file_path: subFileA },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  assert.deepEqual(
+    tgc.runHook(
+      ['--post-read'],
+      {
+        session_id: 'sess-th-coord',
+        agent_id: 'sub-shared-7',
+        transcript_path: tr,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_sh_1',
+        tool_input: { file_path: subFileA },
+        tool_response: { content: 'const a = 1;\n' },
+      },
+      { stateDir: fx.customStateDir }
+    ),
+    {},
+    'Shared transcript subagent at 45K must NOT count parent 152K or other-sub 165K rows'
+  );
+
+  // Now matching sidechain row for sub-shared-7 crosses 135K (144K) -> fires once, then debounces!
+  appendTurn('msg_this_sub_144k', 142000, { isSidechain: true, agentId: 'sub-shared-7' });
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-th-coord',
+        agent_id: 'sub-shared-7',
+        transcript_path: tr,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_sh_2',
+        tool_input: { file_path: subFileB },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  const sharedSubNotice = tgc.runHook(
+    ['--post-read'],
+    {
+      session_id: 'sess-th-coord',
+      agent_id: 'sub-shared-7',
+      transcript_path: tr,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_sh_2',
+      tool_input: { file_path: subFileB },
+      tool_response: { content: 'const b = 2;\n' },
+    },
+    { stateDir: fx.customStateDir }
+  );
+  assertPostToolNotice(sharedSubNotice, 'shared transcript subagent 135K');
+  assert.match(sharedSubNotice.hookSpecificOutput.additionalContext, /~144K tokens \(stage-split threshold: 135K\)/);
+
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-th-coord',
+        agent_id: 'sub-shared-7',
+        transcript_path: tr,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_sh_3',
+        tool_input: { file_path: subFileC },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  assert.deepEqual(
+    tgc.runHook(
+      ['--post-read'],
+      {
+        session_id: 'sess-th-coord',
+        agent_id: 'sub-shared-7',
+        transcript_path: tr,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_sh_3',
+        tool_input: { file_path: subFileC },
+        tool_response: { content: 'const c = 3;\n' },
+      },
+      { stateDir: fx.customStateDir }
+    ),
+    {}
+  );
+});
+
+test('16. Transcript compact_boundary and isCompactSummary reset once and escalate 256 KB -> 1 MB tail scan', t => {
+  const fx = makeFixture(t);
+  const tr = path.join(fx.transcriptDir, 'compact-boundary.jsonl');
+  const file = path.join(fx.ws, 'after-cb.txt');
+  fs.writeFileSync(file, 'unchanged body\n', 'utf8');
+
+  // Seed 150K pre-compaction turn + confirmed read + 135K bucket
+  fs.writeFileSync(
+    tr,
+    JSON.stringify({
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'msg_pre_cmp',
+        usage: {
+          input_tokens: 2000,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 148000,
+          output_tokens: 500,
+        },
+      },
+    }) + '\n',
+    'utf8'
+  );
+
+  assertUserPromptNotice(
+    tgc.runHook(
+      ['--user-prompt'],
+      { session_id: 'sess-cb', transcript_path: tr },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-cb',
+        transcript_path: tr,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_cb_r1',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  tgc.runHook(
+    ['--post-read'],
+    {
+      session_id: 'sess-cb',
+      transcript_path: tr,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_cb_r1',
+      tool_input: { file_path: file },
+      tool_response: { ok: true },
+    },
+    { stateDir: fx.customStateDir }
+  );
+
+  // Append paired compact_boundary + isCompactSummary + > 256 KB (310 KB) post-compaction user prompt
+  fs.appendFileSync(
+    tr,
+    JSON.stringify({ type: 'system', subtype: 'compact_boundary', content: 'Conversation compacted' }) +
+      '\n' +
+      JSON.stringify({
+        type: 'user',
+        isCompactSummary: true,
+        message: { role: 'user', content: 'Compacted summary' },
+      }) +
+      '\n' +
+      JSON.stringify({
+        type: 'user',
+        isSidechain: false,
+        message: { role: 'user', content: 'P'.repeat(310000) },
+      }) +
+      '\n',
+    'utf8'
+  );
+
+  // Right after compaction: pre-compaction 150.5K assistant turn is ignored (tokens = 0) AND buckets/entries reset once!
+  const tailAfterCmp = tgc.scanTranscriptTail(tr);
+  assert.equal(tailAfterCmp.tokens, 0);
+  assert.equal(tailAfterCmp.hasAssistantUsage, false);
+  assert.equal(tailAfterCmp.compactMarker.length > 0, true);
+
+  assert.deepEqual(
+    tgc.runHook(
+      ['--user-prompt'],
+      { session_id: 'sess-cb', transcript_path: tr },
+      { stateDir: fx.customStateDir }
+    ),
+    {}
+  );
+
+  // Pre-compaction read was cleared, so reading `file` post-compaction is allowed once, then blocked on repeat!
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-cb',
+        transcript_path: tr,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_cb_r2',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  tgc.runHook(
+    ['--post-read'],
+    {
+      session_id: 'sess-cb',
+      transcript_path: tr,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_cb_r2',
+      tool_input: { file_path: file },
+      tool_response: { ok: true },
+    },
+    { stateDir: fx.customStateDir }
+  );
+
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-cb',
+        transcript_path: tr,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_cb_r3',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+});
+
+test('17. Strict Write-Before-Inject safety and stale .lock (> 2.5s) eviction', t => {
+  const fx = makeFixture(t);
+  fs.appendFileSync(
+    fx.transcriptPath,
+    JSON.stringify({
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'msg_wbi_95k',
+        usage: {
+          input_tokens: 5000,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 90000,
+          output_tokens: 300,
+        },
+      },
+    }) + '\n',
+    'utf8'
+  );
+
+  // 17a. Blocked stateDir (regular file where stateDir points) -> suppresses injection to {}
+  const blockerFile = path.join(fx.root, 'file-blocking-dir');
+  fs.writeFileSync(blockerFile, 'not a dir', 'utf8');
+  assert.deepEqual(
+    tgc.runHook(
+      ['--user-prompt'],
+      { session_id: 'sess-wbi-1', transcript_path: fx.transcriptPath },
+      { stateDir: blockerFile }
+    ),
+    {}
+  );
+
+  // 17b. Simulated renameSync failure -> suppresses injection to {} and leaves zero .tmp files
+  const fsRenameFail = {
+    ...fs,
+    renameSync() {
+      const err = new Error('EXDEV');
+      err.code = 'EXDEV';
+      throw err;
+    },
+  };
+  assert.deepEqual(
+    tgc.runHook(
+      ['--user-prompt'],
+      { session_id: 'sess-wbi-rename', transcript_path: fx.transcriptPath },
+      { fs: fsRenameFail, stateDir: fx.customStateDir }
+    ),
+    {}
+  );
+  const leftovers = fs
+    .readdirSync(fx.customStateDir)
+    .filter(name => name.includes('sess-wbi-rename'));
+  assert.deepEqual(leftovers, []);
+
+  // 17c. Stale .lock (> 2500 ms mtime) is evicted and state persists cleanly
+  const staleLock = path.join(fx.customStateDir, '.token-governor-sess-stale.lock');
+  fs.writeFileSync(staleLock, 'stale', 'utf8');
+  const oldSec = (Date.now() - 5000) / 1000;
+  fs.utimesSync(staleLock, oldSec, oldSec);
+
+  const recovered = tgc.runHook(
+    ['--user-prompt'],
+    { session_id: 'sess-stale', transcript_path: fx.transcriptPath },
+    { stateDir: fx.customStateDir }
+  );
+  assertUserPromptNotice(recovered, 'recovered from stale lock');
+  assert.equal(fs.existsSync(staleLock), false);
+});
+
+test('18. Parallel atomic state writes across 8 concurrent child processes preserve all 8 entries', async t => {
+  const fx = makeFixture(t);
+  const sessionId = 'sess-parallel-8';
+  const files = [];
+  for (let i = 0; i < 8; i++) {
+    const fp = path.join(fx.ws, `par-${i}.txt`);
+    fs.writeFileSync(fp, `parallel-payload-${i}\n`, 'utf8');
+    files.push(fp);
+  }
+
+  const runChild = (flag, payload) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [SCRIPT_PATH, flag], {
+        cwd: CLAUDE_PLUGIN_DIR,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', d => { stdout += d.toString('utf8'); });
+      child.stderr.on('data', d => { stderr += d.toString('utf8'); });
+      child.on('error', reject);
+      child.on('close', code => resolve({ code, stdout, stderr }));
+      child.stdin.end(JSON.stringify(payload));
+    });
+
+  const preResults = await Promise.all(
+    files.map((fp, i) =>
+      runChild('--pre-read', {
+        session_id: sessionId,
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: `toolu_par_${i}`,
+        tool_input: { file_path: fp },
+      })
+    )
+  );
+  for (const r of preResults) {
+    assert.equal(r.code, 0, r.stderr);
+    assertPassThrough(JSON.parse(r.stdout.trim()));
+  }
+
+  const postResults = await Promise.all(
+    files.map((fp, i) =>
+      runChild('--post-read', {
+        session_id: sessionId,
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: `toolu_par_${i}`,
+        tool_input: { file_path: fp },
+        tool_response: { content: 'ok' },
+      })
+    )
+  );
+  for (const r of postResults) {
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout.trim()), {});
+  }
+
+  const stateFile = path.join(
+    fx.transcriptDir,
+    '.token-governor-state',
+    `.token-governor-${sessionId}.json`
+  );
+  const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  const entries = Object.values(saved.entries);
+  assert.equal(entries.length, 8);
+  assert.equal(entries.every(e => e.status === 'confirmed'), true);
+});
+
+test('19. 512-entry cap, corrupt state JSON recovery, > 5 MB text/binary handling, malformed & > 2 MB stdin fail-open', t => {
+  const fx = makeFixture(t);
+  fs.mkdirSync(fx.customStateDir, { recursive: true });
+  const statePath = path.join(fx.customStateDir, '.token-governor-sess-cap.json');
+
+  const seededEntries = {};
+  for (let i = 0; i < 525; i++) {
+    seededEntries[String(i).padStart(40, '0')] = {
+      status: 'confirmed',
+      toolUseId: `seed_${i}`,
+      rangeLabel: 'offset: 1, limit: ALL',
+      tsMs: 1000 + i,
+    };
+  }
+  fs.writeFileSync(
+    statePath,
+    JSON.stringify({
+      version: 99,
+      compactionCount: -5,
+      buckets: { coord_80k: true, bogus: true },
+      entries: seededEntries,
+    }),
+    'utf8'
+  );
+
+  const smallFile = path.join(fx.ws, 'entry-526.txt');
+  fs.writeFileSync(smallFile, 'fresh\n', 'utf8');
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-cap',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_526',
+        tool_input: { file_path: smallFile },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+
+  const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  assert.equal(Object.keys(parsed.entries).length, 512);
+  assert.equal(parsed.buckets.coord_80k, true);
+  assert.equal(parsed.buckets.bogus, undefined);
+
+  // Corrupt state file recovery
+  fs.writeFileSync(statePath, '{corrupt-json', 'utf8');
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-cap',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_527',
+        tool_input: { file_path: smallFile },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+
+  // > 5 MB text file still enforces range gate; > 5 MB binary PNG passes unbounded
+  const hugeTxt = path.join(fx.ws, 'huge.txt');
+  fs.writeFileSync(hugeTxt, ('0123456789abcdef'.repeat(4) + '\n').repeat(84000), 'utf8');
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-cap',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_ht1',
+        tool_input: { file_path: hugeTxt },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-cap',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_ht2',
+        tool_input: { file_path: hugeTxt, offset: 1, limit: 200 },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+
+  // Malformed stdin, unknown flags, and > 2 MB stdin all exit 0 with {}
+  for (const raw of ['', '   ', '{bad', '[]', 'null', '123']) {
+    assert.deepEqual(runCliSync('--pre-read', raw), {});
+  }
+  assert.deepEqual(runCliSync('--unknown-flag', { session_id: 'sess-u' }), {});
+
+  const over2Mb = JSON.stringify({
+    session_id: 'sess-ov',
+    padding: 'x'.repeat(2 * 1024 * 1024 + 4096),
+  });
+  assert.deepEqual(runCliSync('--pre-read', over2Mb), {});
+});
+
+test('20. Lockstep v0.2.0 marketplace, Claude plugin manifest, hooks.json, and agent frontmatter invariants', () => {
+  const marketplace = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, '.claude-plugin', 'marketplace.json'), 'utf8')
+  );
+  const claudePlugin = JSON.parse(
+    fs.readFileSync(path.join(CLAUDE_PLUGIN_DIR, '.claude-plugin', 'plugin.json'), 'utf8')
+  );
+  const agyPlugin = JSON.parse(
+    fs.readFileSync(path.join(AGY_PLUGIN_DIR, 'plugin.json'), 'utf8')
+  );
+
+  assert.equal(marketplace.name, 'token-governor');
+  assert.equal(marketplace.owner.name, 'Jim Burke');
+  assert.equal(Array.isArray(marketplace.plugins), true);
+  assert.equal(marketplace.plugins.length, 1);
+  assert.equal(marketplace.plugins[0].name, 'token-governor');
+  assert.equal(marketplace.plugins[0].source, './plugins/token-governor-claude');
+  assert.equal(marketplace.plugins[0].version, '0.2.0');
+  assert.equal(claudePlugin.name, 'token-governor');
+  assert.equal(claudePlugin.version, '0.2.0');
+  assert.equal(agyPlugin.version, '0.2.0');
+
+  const hooksObj = JSON.parse(
+    fs.readFileSync(path.join(CLAUDE_PLUGIN_DIR, 'hooks', 'hooks.json'), 'utf8')
+  );
+  const expectedEvents = [
+    ['SessionStart', '--session-start', undefined],
+    ['PreToolUse', '--pre-read', 'Read'],
+    ['PostToolUse', '--post-read', 'Read'],
+    ['PostToolUseFailure', '--post-read-failure', 'Read'],
+    ['PreCompact', '--pre-compact', undefined],
+    ['UserPromptSubmit', '--user-prompt', undefined],
+  ];
+  for (const [ev, flag, matcher] of expectedEvents) {
+    assert.equal(Array.isArray(hooksObj.hooks[ev]), true, `Missing event ${ev}`);
+    const group = hooksObj.hooks[ev][0];
+    assert.equal(group.matcher, matcher);
+    const hk = group.hooks[0];
+    assert.equal(hk.type, 'command');
+    assert.equal(hk.command, 'node');
+    assert.deepEqual(hk.args, ['${CLAUDE_PLUGIN_ROOT}/scripts/token-governor-claude.js', flag]);
+    assert.equal(hk.timeout, 5);
+  }
+
+  const workerMd = fs.readFileSync(path.join(CLAUDE_PLUGIN_DIR, 'agents', 'lean-worker.md'), 'utf8');
+  assert.match(workerMd, /^---\r?\nname: lean-worker\r?\n/);
+  assert.match(workerMd, /\r?\nmodel: inherit\r?\n/);
+  assert.match(workerMd, /\r?\ntools: Read, Edit, Write, MultiEdit, Grep, Glob, Bash, PowerShell\r?\n/);
+  assert.match(workerMd, /\r?\ndisallowedTools: mcp__\*, ToolSearch\r?\n---/);
+
+  const auditorMd = fs.readFileSync(path.join(CLAUDE_PLUGIN_DIR, 'agents', 'lean-auditor.md'), 'utf8');
+  assert.match(auditorMd, /^---\r?\nname: lean-auditor\r?\n/);
+  assert.match(auditorMd, /\r?\nmodel: inherit\r?\n/);
+  assert.match(auditorMd, /\r?\ntools: Read, Grep, Glob, Bash, PowerShell\r?\n/);
+  assert.match(auditorMd, /\r?\ndisallowedTools: mcp__\*, ToolSearch\r?\n---/);
+});
+
+test('21. Multi-row message.id partial/delta usage merges via field-wise Math.max without undercounting', t => {
+  const fx = makeFixture(t);
+  const tr = path.join(fx.transcriptDir, 'partial-merge.jsonl');
+
+  const rows = [
+    {
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'msg_older_turn',
+        usage: {
+          input_tokens: 1000,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 20000,
+          output_tokens: 100,
+        },
+      },
+    },
+    {
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'msg_stream_delta',
+        usage: {
+          input_tokens: 3000,
+          cache_creation_input_tokens: 5000,
+          cache_read_input_tokens: 78000,
+          output_tokens: 25,
+        },
+      },
+    },
+    {
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'msg_stream_delta',
+        usage: {
+          input_tokens: 0,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 0,
+          output_tokens: 190,
+        },
+      },
+    },
+    {
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'msg_stream_delta',
+        usage: {
+          output_tokens: 450,
+        },
+      },
+    },
+  ];
+  fs.writeFileSync(tr, rows.map(r => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+
+  const tail = tgc.scanTranscriptTail(tr);
+  assert.equal(tail.latestMessageId, 'msg_stream_delta');
+  assert.equal(tail.tokens, 3000 + 5000 + 78000 + 450);
+
+  const notice = tgc.runHook(
+    ['--user-prompt'],
+    { session_id: 'sess-delta-merge', transcript_path: tr },
+    { stateDir: fx.customStateDir }
+  );
+  assertUserPromptNotice(notice, 'merged 86.45K triggers 80K notice');
+  assert.match(notice.hookSpecificOutput.additionalContext, /~86K tokens \(delegation threshold: 80K\)/);
+});
+
+test('22. PreCompact -> compact_boundary single-reset adoption (D1) and 256 KB boundary/summary split escalation (D2)', t => {
+  const fx = makeFixture(t);
+
+  // 22a (D1): PreCompact clears pre-compact reads & increments compactionCount to 1;
+  // a post-compact read before compact_boundary flushes is PRESERVED (not double-wiped) when compact_boundary lands!
+  const trD1 = path.join(fx.transcriptDir, 'd1-adopt.jsonl');
+  const filePre = path.join(fx.ws, 'd1-pre.txt');
+  const filePost = path.join(fx.ws, 'd1-post.txt');
+  fs.writeFileSync(filePre, 'pre-compact-content\n', 'utf8');
+  fs.writeFileSync(filePost, 'post-compact-content\n', 'utf8');
+  fs.writeFileSync(
+    trD1,
+    JSON.stringify({ type: 'user', isSidechain: false, message: { role: 'user', content: 'start' } }) + '\n',
+    'utf8'
+  );
+
+  // Confirm filePre before PreCompact
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-d1',
+        transcript_path: trD1,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_d1_pre1',
+        tool_input: { file_path: filePre },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  tgc.runHook(
+    ['--post-read'],
+    {
+      session_id: 'sess-d1',
+      transcript_path: trD1,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_d1_pre1',
+      tool_input: { file_path: filePre },
+      tool_response: { ok: true },
+    },
+    { stateDir: fx.customStateDir }
+  );
+
+  // Run PreCompact -> compactionCount === 1, pendingPreCompact === true
+  assert.deepEqual(
+    tgc.runHook(
+      ['--pre-compact'],
+      { session_id: 'sess-d1', transcript_path: trD1 },
+      { stateDir: fx.customStateDir }
+    ),
+    {}
+  );
+
+  // Confirm post-compact read of filePost BEFORE compact_boundary is flushed to trD1
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-d1',
+        transcript_path: trD1,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_d1_post1',
+        tool_input: { file_path: filePost },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  tgc.runHook(
+    ['--post-read'],
+    {
+      session_id: 'sess-d1',
+      transcript_path: trD1,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_d1_post1',
+      tool_input: { file_path: filePost },
+      tool_response: { ok: true },
+    },
+    { stateDir: fx.customStateDir }
+  );
+
+  // Flush compact_boundary + isCompactSummary to trD1
+  fs.appendFileSync(
+    trD1,
+    JSON.stringify({
+      type: 'system',
+      subtype: 'compact_boundary',
+      uuid: 'cb-d1-uuid-001',
+      content: 'Conversation compacted',
+    }) +
+      '\n' +
+      JSON.stringify({
+        type: 'user',
+        isCompactSummary: true,
+        uuid: 'cs-d1-uuid-002',
+        message: { role: 'user', content: 'Compacted summary' },
+      }) +
+      '\n',
+    'utf8'
+  );
+
+  // UserPromptSubmit adopts 'uuid:cb-d1-uuid-001' without wiping filePost or double-incrementing compactionCount!
+  assert.deepEqual(
+    tgc.runHook(
+      ['--user-prompt'],
+      { session_id: 'sess-d1', transcript_path: trD1 },
+      { stateDir: fx.customStateDir }
+    ),
+    {}
+  );
+
+  const d1State = JSON.parse(
+    fs.readFileSync(path.join(fx.customStateDir, '.token-governor-sess-d1.json'), 'utf8')
+  );
+  assert.equal(d1State.compactionCount, 1);
+  assert.equal(d1State.pendingPreCompact, false);
+  assert.equal(d1State.lastCompactMarker, 'uuid:cb-d1-uuid-001');
+
+  // filePost remains confirmed (denied as duplicate), while filePre from before PreCompact remains cleared (allowed)!
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-d1',
+        transcript_path: trD1,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_d1_post_dup',
+        tool_input: { file_path: filePost },
+      },
+      { stateDir: fx.customStateDir }
+    ),
+    'post-compact read preserved across compact_boundary flush'
+  );
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-d1',
+        transcript_path: trD1,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_d1_pre_again',
+        tool_input: { file_path: filePre },
+      },
+      { stateDir: fx.customStateDir }
+    ),
+    'pre-compact read cleared by PreCompact'
+  );
+
+  // 22b (D2): 256 KB tail slice landing right inside compact_boundary (so records[0] is isCompactSummary)
+  // escalates to 1 MB and preserves exact 'uuid:<cb.uuid>' marker with zero false mid-session reset!
+  const trD2 = path.join(fx.transcriptDir, 'd2-split.jsonl');
+  const splitFile = path.join(fx.ws, 'd2-split-file.txt');
+  fs.writeFileSync(splitFile, 'split-check\n', 'utf8');
+
+  const preLine =
+    JSON.stringify({
+      type: 'user',
+      isSidechain: false,
+      message: { role: 'user', content: 'Pre-compaction padding ' + 'x'.repeat(2048) },
+    }) + '\n';
+  const cbLine =
+    JSON.stringify({
+      type: 'system',
+      subtype: 'compact_boundary',
+      uuid: 'cb-split-uuid-777',
+      content: 'Conversation compacted with extra metadata ' + 'm'.repeat(120),
+    }) + '\n';
+  const csLine =
+    JSON.stringify({
+      type: 'user',
+      isCompactSummary: true,
+      uuid: 'cs-split-uuid-888',
+      message: { role: 'user', content: 'Compacted summary text' },
+    }) + '\n';
+
+  fs.writeFileSync(trD2, preLine + cbLine + csLine, 'utf8');
+  const cbStartByte = Buffer.byteLength(preLine, 'utf8');
+  const cbEndByte = cbStartByte + Buffer.byteLength(cbLine, 'utf8');
+
+  // Confirm post-compact read while transcript is small (< 256 KB) -> adopts 'uuid:cb-split-uuid-777'
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-d2',
+        transcript_path: trD2,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_d2_1',
+        tool_input: { file_path: splitFile },
+      },
+      { stateDir: fx.customStateDir }
+    )
+  );
+  tgc.runHook(
+    ['--post-read'],
+    {
+      session_id: 'sess-d2',
+      transcript_path: trD2,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_d2_1',
+      tool_input: { file_path: splitFile },
+      tool_response: { ok: true },
+    },
+    { stateDir: fx.customStateDir }
+  );
+
+  // Now grow post-compaction transcript so totalSize - 262144 lands strictly inside [cbStartByte + 10, cbEndByte - 10]!
+  const currentSize = fs.statSync(trD2).size;
+  const targetBaseOffset = cbStartByte + Math.floor(Buffer.byteLength(cbLine, 'utf8') / 2);
+  assert.equal(targetBaseOffset > cbStartByte && targetBaseOffset < cbEndByte, true);
+  const targetTotalSize = targetBaseOffset + 256 * 1024;
+  const wrapperOverhead = Buffer.byteLength(
+    JSON.stringify({ type: 'user', isSidechain: false, message: { role: 'user', content: '' } }) + '\n',
+    'utf8'
+  );
+  const padLen = targetTotalSize - currentSize - wrapperOverhead;
+  assert.equal(padLen > 0, true);
+  fs.appendFileSync(
+    trD2,
+    JSON.stringify({ type: 'user', isSidechain: false, message: { role: 'user', content: 'Q'.repeat(padLen) } }) + '\n',
+    'utf8'
+  );
+
+  const newTotalSize = fs.statSync(trD2).size;
+  const actual256kBase = newTotalSize - 256 * 1024;
+  assert.equal(
+    actual256kBase > cbStartByte && actual256kBase < cbEndByte,
+    true,
+    `Expected 256 KB baseOffset (${actual256kBase}) inside compact_boundary [${cbStartByte}, ${cbEndByte})`
+  );
+
+  const splitTail = tgc.scanTranscriptTail(trD2);
+  assert.equal(splitTail.compactMarker, 'uuid:cb-split-uuid-777');
+
+  // Re-reading splitFile is STILL denied (no false mid-session reset!) and compactionCount stays 1!
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-d2',
+        transcript_path: trD2,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_d2_2',
+        tool_input: { file_path: splitFile },
+      },
+      { stateDir: fx.customStateDir }
+    ),
+    'no false reset when 256 KB boundary splits compact_boundary and isCompactSummary'
+  );
+  const d2State = JSON.parse(
+    fs.readFileSync(path.join(fx.customStateDir, '.token-governor-sess-d2.json'), 'utf8')
+  );
+  assert.equal(d2State.compactionCount, 1);
+  assert.equal(d2State.lastCompactMarker, 'uuid:cb-split-uuid-777');
+});
+
+test('23. install.ps1 Claude CLI stderr separation and SVG / badge v0.2.0 synchronization', t => {
+  // Verify obsolete release-v0.1.2.svg is removed and hero-demo.svg + screen-4-small-helper-agents.svg use 0.2.0
+  assert.equal(
+    fs.existsSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.1.2.svg')),
+    false,
+    'Obsolete docs/badges/release-v0.1.2.svg must be removed'
+  );
+  assert.equal(
+    fs.existsSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.2.0.svg')),
+    true,
+    'docs/badges/release-v0.2.0.svg must exist'
+  );
+
+  const heroSvg = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'hero-demo.svg'), 'utf8');
+  assert.equal(heroSvg.includes('0.1.2'), false, 'hero-demo.svg must not reference 0.1.2');
+  assert.match(heroSvg, /token-governor 0\.2\.0/);
+  assert.match(heroSvg, /Token Governor 0\.2\.0/);
+
+  const pwshCheck = spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], {
+    encoding: 'utf8',
+  });
+  if (pwshCheck.error || pwshCheck.status !== 0) {
+    t.skip('pwsh not available on PATH');
+    return;
+  }
+
+  const fx = makeFixture(t);
+  fs.writeFileSync(path.join(fx.root, 'package.json'), '{"type":"commonjs"}\n', 'utf8');
+  const mockJs = path.join(fx.root, 'mock-claude.js');
+  fs.writeFileSync(
+    mockJs,
+    [
+      '"use strict";',
+      'process.stderr.write("[WARN] Experimental plugin warning on stderr\\n");',
+      'process.stdout.write(JSON.stringify([{ id: "token-governor@token-governor", version: "0.2.0", scope: "project", enabled: true }]) + "\\n");',
+    ].join('\n') + '\n',
+    'utf8'
+  );
+
+  let mockExe;
+  if (process.platform === 'win32') {
+    mockExe = path.join(fx.root, 'mock-claude.cmd');
+    fs.writeFileSync(mockExe, `@echo off\r\n"${process.execPath}" "${mockJs}" %*\r\n`, 'utf8');
+  } else {
+    mockExe = path.join(fx.root, 'mock-claude.sh');
+    fs.writeFileSync(mockExe, `#!/bin/sh\nexec "${process.execPath}" "${mockJs}" "$@"\n`, { mode: 0o755 });
+  }
+
+  const psCmd = [
+    '$ErrorActionPreference = "Stop"',
+    '. $env:TG_INSTALL_PS1',
+    '$st = Get-InstalledClaudePluginStatus -ClaudeExe $env:TG_MOCK_CLAUDE',
+    'if (-not $st.Installed) { throw "Expected Installed=true" }',
+    'if ([string]$st.Entry.id -cne "token-governor@token-governor") { throw "Unexpected id: $($st.Entry.id)" }',
+    'if ([string]$st.Entry.version -cne "0.2.0") { throw "Unexpected version: $($st.Entry.version)" }',
+    'if ([string]$st.Entry.scope -cne "project") { throw "Unexpected scope: $($st.Entry.scope)" }',
+    'Write-Output "OK_CLAUDE_STDERR_SEPARATED"',
+  ].join('\n');
+
+  const res = spawnSync('pwsh', ['-NoProfile', '-Command', psCmd], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      TG_INSTALL_PS1: path.join(REPO_ROOT, 'install.ps1'),
+      TG_MOCK_CLAUDE: mockExe,
+    },
+  });
+  assert.equal(res.status, 0, `pwsh stderr separation test failed (${res.status}): ${res.stdout}\n${res.stderr}`);
+  assert.match(res.stdout, /OK_CLAUDE_STDERR_SEPARATED/);
+});

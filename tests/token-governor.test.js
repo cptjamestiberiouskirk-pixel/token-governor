@@ -1894,11 +1894,11 @@ test('19. Post-read fallback key promotion/rollback, post-compaction PreInvocati
   assert.deepEqual(oversizedOut, {});
 });
 
-test('20. Plugin v0.1.2 metadata, AGENTS.md < 3 KB routing invariants, and exact 32000/32001 Coordinator byte boundary', t => {
+test('20. Plugin v0.2.0 metadata, AGENTS.md < 3 KB routing invariants, and exact 32000/32001 Coordinator byte boundary', t => {
   const pluginManifest = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_DIR, 'plugin.json'), 'utf8')
   );
-  assert.equal(pluginManifest.version, '0.1.2');
+  assert.equal(pluginManifest.version, '0.2.0');
   assert.equal(
     pluginManifest.repository,
     'https://github.com/cptjamestiberiouskirk-pixel/token-governor'
