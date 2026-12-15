@@ -2090,8 +2090,10 @@ test('20. Lockstep v0.2.0 marketplace, Claude plugin manifest, hooks.json, and a
     assert.equal(group.matcher, matcher);
     const hk = group.hooks[0];
     assert.equal(hk.type, 'command');
-    assert.equal(hk.command, 'node');
-    assert.deepEqual(hk.args, ['${CLAUDE_PLUGIN_ROOT}/scripts/token-governor-claude.js', flag]);
+    assert.equal(hk.shell, 'bash', `Hook ${ev} must declare shell: "bash"`);
+    assert.equal(hk.args, undefined, `Hook ${ev} must use shell-form launcher (no bare exec args)`);
+    assert.equal(hk.command, `exec /bin/sh "\${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh" ${flag}`);
+    assert.equal(/\bnode(\.exe)?\b/i.test(hk.command), false, `Hook ${ev} must never invoke bare node`);
     assert.equal(hk.timeout, 5);
   }
 
@@ -3963,5 +3965,339 @@ test('28. install.ps1 -InstallClaude preserves existing scopes, projectPath work
     assert.deepEqual(unMissingCalls[0].argv, ['plugin', 'uninstall', 'token-governor@token-governor', '--scope', 'user']);
     assert.equal(unMissingRun.finalState.installed.length, 1);
     assert.equal(unMissingRun.finalState.installed[0].projectPath, missingProjDir);
+  }
+});
+
+test('29. run-hook.sh pre-resolves external node and blocks workspace, CLAUDE_PROJECT_DIR, and symlink decoys', t => {
+  const launcherPath = path.join(CLAUDE_PLUGIN_DIR, 'scripts', 'run-hook.sh');
+  const launcherBuf = fs.readFileSync(launcherPath);
+
+  // 29a. Static invariants: pure ASCII, strict LF (0 CR bytes), #!/bin/sh, env hardening, .gitattributes
+  for (let i = 0; i < launcherBuf.length; i++) {
+    assert.equal(launcherBuf[i] <= 0x7f, true, `Non-ASCII byte at offset ${i} in run-hook.sh`);
+    assert.notEqual(launcherBuf[i], 0x0d, `CR byte at offset ${i} in run-hook.sh (strict LF required)`);
+  }
+  const launcherText = launcherBuf.toString('utf8');
+  assert.equal(launcherText.startsWith('#!/bin/sh\n'), true, 'run-hook.sh must start with #!/bin/sh LF');
+  assert.equal(
+    launcherText.includes('export NoDefaultCurrentDirectoryInExePath=1'),
+    true,
+    'run-hook.sh must export NoDefaultCurrentDirectoryInExePath=1'
+  );
+  assert.equal(
+    launcherText.includes("ORIG_PATH=${PATH:-}\nPATH='/usr/bin:/bin'\nexport PATH\n"),
+    true,
+    "run-hook.sh must snapshot ORIG_PATH and lock PATH='/usr/bin:/bin' for utility lookups"
+  );
+  assert.equal(
+    launcherText.includes('PATH=$ORIG_PATH\nexport PATH\nexec "$NODE_BIN" "$SCRIPT_JS_EXEC" "$@"'),
+    true,
+    'run-hook.sh must restore PATH=$ORIG_PATH immediately before exec'
+  );
+  assert.equal(
+    launcherText.includes('${ProgramFiles:-${PROGRAMFILES:-}}'),
+    true,
+    'run-hook.sh must support both ProgramFiles and uppercase PROGRAMFILES in MSYS2'
+  );
+  const gitAttributes = fs.readFileSync(path.join(REPO_ROOT, '.gitattributes'), 'utf8');
+  assert.match(gitAttributes, /^\*\.sh\s+text\s+eol=lf\r?$/m, '.gitattributes must enforce LF on *.sh');
+
+  // Locate POSIX shell runner (Git Bash on Windows, /bin/sh on POSIX)
+  function findPosixShell() {
+    if (process.platform !== 'win32') {
+      return '/bin/sh';
+    }
+    const candidates = [];
+    const whereGit = spawnSync('where.exe', ['git'], { encoding: 'utf8' });
+    if (whereGit.status === 0 && whereGit.stdout) {
+      for (const line of whereGit.stdout.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const gitRoot = path.resolve(path.dirname(trimmed), '..');
+        candidates.push(
+          path.join(gitRoot, 'bin', 'bash.exe'),
+          path.join(gitRoot, 'usr', 'bin', 'sh.exe'),
+          path.join(gitRoot, 'bin', 'sh.exe')
+        );
+      }
+    }
+    candidates.push(
+      'C:\\Program Files\\Git\\bin\\bash.exe',
+      'C:\\Program Files\\Git\\usr\\bin\\sh.exe',
+      'C:\\Program Files (x86)\\Git\\bin\\bash.exe',
+      path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Git', 'bin', 'bash.exe')
+    );
+    for (const c of candidates) {
+      if (c && fs.existsSync(c)) {
+        return c;
+      }
+    }
+    return null;
+  }
+
+  const shellExe = findPosixShell();
+  assert.ok(shellExe, 'Expected /bin/sh (POSIX) or Git Bash (Windows) to test run-hook.sh');
+
+  const fx = makeFixture(t);
+  const wsSub = path.join(fx.ws, 'sub');
+  const nestedCwd = path.join(fx.ws, 'nested', 'deep');
+  fs.mkdirSync(wsSub, { recursive: true });
+  fs.mkdirSync(nestedCwd, { recursive: true });
+
+  const largeFile = path.join(fx.ws, 'large-decoy-test.txt');
+  fs.writeFileSync(largeFile, buildLinesText(35000).content, 'utf8');
+  const markerFile = path.join(fx.root, 'decoy-ran.txt');
+
+  function plantDecoys(dir) {
+    const makeShDecoy = name =>
+      `#!/bin/sh\nprintf "DECOY:%s\\n" "${name}" >> "$TG_DECOY_MARKER"\nexit 42\n`;
+    const cmdDecoy = '@echo off\r\necho DECOY_CMD>>"%TG_DECOY_MARKER%"\r\nexit /b 42\r\n';
+    const nodePosix = path.join(dir, 'node');
+    const nodeExe = path.join(dir, 'node.exe');
+    const nodeCmd = path.join(dir, 'node.cmd');
+    const nodeBat = path.join(dir, 'node.bat');
+    fs.writeFileSync(nodePosix, makeShDecoy('node'), { mode: 0o755 });
+    fs.writeFileSync(nodeExe, makeShDecoy('node.exe'), { mode: 0o755 });
+    fs.writeFileSync(nodeCmd, cmdDecoy, 'utf8');
+    fs.writeFileSync(nodeBat, cmdDecoy, 'utf8');
+    for (const util of ['uname', 'cygpath', 'readlink']) {
+      fs.writeFileSync(path.join(dir, util), makeShDecoy(util), { mode: 0o755 });
+      if (process.platform === 'win32') {
+        fs.writeFileSync(path.join(dir, `${util}.exe`), makeShDecoy(`${util}.exe`), { mode: 0o755 });
+      }
+    }
+  }
+
+  plantDecoys(fx.ws);
+  plantDecoys(wsSub);
+
+  const realNodeDir = path.dirname(process.execPath);
+  const origPathKey = Object.keys(process.env).find(k => k.toLowerCase() === 'path') || 'PATH';
+  const origPathVal = process.env[origPathKey] || '';
+  const pathSep = process.platform === 'win32' ? ';' : ':';
+
+  function buildEnv(prependDirs, extraEnv = {}) {
+    const env = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      const kl = k.toLowerCase();
+      if (kl === 'nodefaultcurrentdirectoryinexepath') continue;
+      if (kl === 'claude_project_dir') continue;
+      if (kl === 'path') continue;
+      env[k] = v;
+    }
+    env.PATH = [...prependDirs, realNodeDir, origPathVal].filter(v => v !== undefined).join(pathSep);
+    env.TG_DECOY_MARKER = markerFile;
+    Object.assign(env, extraEnv);
+    return env;
+  }
+
+  function runLauncher({ cwd, pluginRoot, prependDirs, extraEnv = {}, sessionId }) {
+    const payload = JSON.stringify({
+      session_id: sessionId,
+      transcript_path: fx.transcriptPath,
+      cwd,
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Read',
+      tool_use_id: `toolu_${sessionId}`,
+      tool_input: { file_path: largeFile },
+    });
+    const env = buildEnv(prependDirs, {
+      CLAUDE_PLUGIN_ROOT: pluginRoot,
+      ...extraEnv,
+    });
+    const t0 = performance.now();
+    const res = spawnSync(
+      shellExe,
+      ['-c', 'exec /bin/sh "${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh" --pre-read'],
+      {
+        cwd,
+        env,
+        input: payload,
+        encoding: 'utf8',
+        timeout: 10000,
+      }
+    );
+    const elapsedMs = performance.now() - t0;
+    return { res, elapsedMs };
+  }
+
+  // Sanity check: the workspace decoy satisfies [ -f ] && [ -x ] in the shell so rejection is genuine
+  const decoyName = process.platform === 'win32' ? 'node.exe' : 'node';
+  const decoyProbePath =
+    process.platform === 'win32'
+      ? path.join(fx.ws, decoyName).replace(/\\/g, '/')
+      : path.join(fx.ws, decoyName);
+  const probeRes = spawnSync(
+    shellExe,
+    ['-c', '[ -f "$1" ] && [ -x "$1" ] && printf "EXECUTABLE"', '--', decoyProbePath],
+    { encoding: 'utf8', timeout: 5000 }
+  );
+  assert.equal(probeRes.status, 0, `Decoy probe failed: ${probeRes.stderr}`);
+  assert.equal(probeRes.stdout.trim(), 'EXECUTABLE', 'Decoy binary must be executable for valid test');
+
+  const pluginRootBash =
+    process.platform === 'win32' ? CLAUDE_PLUGIN_DIR.replace(/\\/g, '/') : CLAUDE_PLUGIN_DIR;
+
+  // 29b. Workspace CWD + subdir + '.' + empty PATH entry decoys skipped with NoDefaultCurrentDirectoryInExePath unset
+  {
+    const prepend = ['.', '', fx.ws, wsSub];
+    const warm = runLauncher({
+      cwd: fx.ws,
+      pluginRoot: pluginRootBash,
+      prependDirs: prepend,
+      sessionId: 'sess-decoy-warm',
+    });
+    assert.equal(warm.res.status, 0, `29b warm failed: ${warm.res.stderr}`);
+    assertPreReadDeny(JSON.parse(warm.res.stdout.trim()), '29b warm must invoke real token-governor-claude.js');
+    assert.equal(fs.existsSync(markerFile), false, '29b warm: workspace decoy must NOT execute');
+
+    let bestMs = warm.elapsedMs;
+    for (let i = 0; i < 2; i++) {
+      const r = runLauncher({
+        cwd: fx.ws,
+        pluginRoot: pluginRootBash,
+        prependDirs: prepend,
+        sessionId: `sess-decoy-lat-${i}`,
+      });
+      assert.equal(r.res.status, 0, `29b run ${i} failed: ${r.res.stderr}`);
+      assertPreReadDeny(JSON.parse(r.res.stdout.trim()), `29b run ${i} real hook response`);
+      assert.equal(fs.existsSync(markerFile), false, `29b run ${i}: workspace decoy must NOT execute`);
+      if (r.elapsedMs < bestMs) bestMs = r.elapsedMs;
+    }
+    const latencyBudgetMs = process.platform === 'win32' ? 1000 : 500;
+    assert.equal(
+      bestMs < latencyBudgetMs,
+      true,
+      `Expected run-hook.sh best latency < ${latencyBudgetMs} ms, got ${bestMs.toFixed(1)} ms`
+    );
+  }
+
+  // 29c. CLAUDE_PROJECT_DIR set to parent containing decoy while CWD is nested subdir -> decoy still skipped
+  {
+    const r = runLauncher({
+      cwd: nestedCwd,
+      pluginRoot: pluginRootBash,
+      prependDirs: [fx.ws, wsSub],
+      extraEnv: { CLAUDE_PROJECT_DIR: fx.ws },
+      sessionId: 'sess-decoy-projdir',
+    });
+    assert.equal(r.res.status, 0, `29c failed: ${r.res.stderr}`);
+    assertPreReadDeny(JSON.parse(r.res.stdout.trim()), '29c must invoke real token-governor-claude.js');
+    assert.equal(fs.existsSync(markerFile), false, '29c: CLAUDE_PROJECT_DIR parent decoy must NOT execute');
+  }
+
+  // 29d. External PATH symlink (and Windows NTFS directory junction) pointing back into workspace decoy -> skipped
+  {
+    const extBin = path.join(fx.outside, 'ext-bin');
+    fs.mkdirSync(extBin, { recursive: true });
+    const targetDecoy = path.join(wsSub, decoyName);
+    const extLink = path.join(extBin, decoyName);
+
+    let fileLinkCreated = false;
+    try {
+      fs.symlinkSync(targetDecoy, extLink, 'file');
+      fileLinkCreated = true;
+    } catch {
+      // Unprivileged Windows without Developer Mode: create MSYS .lnk symlink (never deep-copy)
+      const lnRes = spawnSync(
+        shellExe,
+        ['-c', 'MSYS=winsymlinks:lnk ln -s -- "$1" "$2"', '--', targetDecoy.replace(/\\/g, '/'), extLink.replace(/\\/g, '/')],
+        { encoding: 'utf8', timeout: 5000 }
+      );
+      assert.equal(lnRes.status, 0, `ln -s fallback failed: ${lnRes.stderr}`);
+      fileLinkCreated = true;
+    }
+    assert.equal(fileLinkCreated, true, 'External symlink to workspace decoy must be created');
+
+    const linkProbe = spawnSync(
+      shellExe,
+      ['-c', '[ -L "$1" ] && [ -f "$1" ] && [ -x "$1" ] && printf "SYMLINK_EXEC"', '--', process.platform === 'win32' ? extLink.replace(/\\/g, '/') : extLink],
+      { encoding: 'utf8', timeout: 5000 }
+    );
+    assert.equal(linkProbe.status, 0, `External symlink probe failed: ${linkProbe.stderr}`);
+    assert.equal(linkProbe.stdout.trim(), 'SYMLINK_EXEC', 'External decoy link must be an executable symlink');
+
+    const prepend = ['.', fx.ws, extBin];
+    if (process.platform === 'win32') {
+      const extJunc = path.join(fx.outside, 'ext-junc');
+      fs.symlinkSync(wsSub, extJunc, 'junction');
+      prepend.splice(2, 0, extJunc);
+    }
+
+    const r = runLauncher({
+      cwd: fx.ws,
+      pluginRoot: pluginRootBash,
+      prependDirs: prepend,
+      sessionId: 'sess-decoy-symlink',
+    });
+    assert.equal(r.res.status, 0, `29d failed: ${r.res.stderr}`);
+    assertPreReadDeny(JSON.parse(r.res.stdout.trim()), '29d must invoke real token-governor-claude.js');
+    assert.equal(fs.existsSync(markerFile), false, '29d: symlinked/junctioned/utility workspace decoy must NOT execute');
+
+    if (process.platform === 'win32') {
+      // Also unset OS on Windows to force uname -s execution while '.' and fx.ws decoys lead PATH.
+      const rUname = runLauncher({
+        cwd: fx.ws,
+        pluginRoot: pluginRootBash,
+        prependDirs: prepend,
+        extraEnv: { OS: '' },
+        sessionId: 'sess-decoy-symlink-uname',
+      });
+      assert.equal(rUname.res.status, 0, `29d uname-fallback failed: ${rUname.res.stderr}`);
+      assertPreReadDeny(JSON.parse(rUname.res.stdout.trim()), '29d uname-fallback must invoke real token-governor-claude.js');
+      assert.equal(fs.existsSync(markerFile), false, '29d uname-fallback: decoy must NOT execute');
+    }
+  }
+
+  // 29e. Spaced ${CLAUDE_PLUGIN_ROOT} (with apostrophe, plus Windows backslash + MSYS_NO_PATHCONV=1)
+  {
+    const spacedRoot = path.join(fx.root, "plugin root with spaces O'Test");
+    const spacedScripts = path.join(spacedRoot, 'scripts');
+    fs.mkdirSync(spacedScripts, { recursive: true });
+    fs.copyFileSync(launcherPath, path.join(spacedScripts, 'run-hook.sh'));
+    fs.copyFileSync(SCRIPT_PATH, path.join(spacedScripts, 'token-governor-claude.js'));
+
+    const spacedForward = process.platform === 'win32' ? spacedRoot.replace(/\\/g, '/') : spacedRoot;
+    const rFwd = runLauncher({
+      cwd: fx.ws,
+      pluginRoot: spacedForward,
+      prependDirs: ['.', fx.ws],
+      sessionId: 'sess-decoy-spaced-fwd',
+    });
+    assert.equal(rFwd.res.status, 0, `29e spaced forward-slash failed: ${rFwd.res.stderr}`);
+    assertPreReadDeny(JSON.parse(rFwd.res.stdout.trim()), '29e spaced root real hook response');
+    assert.equal(fs.existsSync(markerFile), false, '29e forward: decoy must NOT execute');
+
+    if (process.platform === 'win32') {
+      const rWin = runLauncher({
+        cwd: fx.ws,
+        pluginRoot: spacedRoot,
+        prependDirs: ['.', fx.ws],
+        extraEnv: { MSYS_NO_PATHCONV: '1' },
+        sessionId: 'sess-decoy-spaced-win',
+      });
+      assert.equal(rWin.res.status, 0, `29e Windows backslash + MSYS_NO_PATHCONV=1 failed: ${rWin.res.stderr}`);
+      assertPreReadDeny(JSON.parse(rWin.res.stdout.trim()), '29e Windows backslash real hook response');
+      assert.equal(fs.existsSync(markerFile), false, '29e backslash: decoy must NOT execute');
+    }
+  }
+
+  // 29f. Missing token-governor-claude.js next to run-hook.sh fails open cleanly with {}
+  {
+    const orphanRoot = path.join(fx.root, 'orphan-plugin');
+    const orphanScripts = path.join(orphanRoot, 'scripts');
+    fs.mkdirSync(orphanScripts, { recursive: true });
+    fs.copyFileSync(launcherPath, path.join(orphanScripts, 'run-hook.sh'));
+
+    const orphanRootBash = process.platform === 'win32' ? orphanRoot.replace(/\\/g, '/') : orphanRoot;
+    const rOrphan = runLauncher({
+      cwd: fx.ws,
+      pluginRoot: orphanRootBash,
+      prependDirs: ['.', fx.ws],
+      sessionId: 'sess-decoy-orphan',
+    });
+    assert.equal(rOrphan.res.status, 0, `29f orphan fail-open failed: ${rOrphan.res.stderr}`);
+    assertPassThrough(JSON.parse(rOrphan.res.stdout.trim()), '29f missing JS must fail open with {}');
+    assert.equal(fs.existsSync(markerFile), false, '29f: decoy must NOT execute');
   }
 });

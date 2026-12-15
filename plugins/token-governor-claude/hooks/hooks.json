@@ -6,11 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/token-governor-claude.js",
-              "--session-start"
-            ],
+            "shell": "bash",
+            "command": "exec /bin/sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" --session-start",
             "timeout": 5
           }
         ]
@@ -22,11 +19,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/token-governor-claude.js",
-              "--pre-read"
-            ],
+            "shell": "bash",
+            "command": "exec /bin/sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" --pre-read",
             "timeout": 5
           }
         ]
@@ -38,11 +32,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/token-governor-claude.js",
-              "--post-read"
-            ],
+            "shell": "bash",
+            "command": "exec /bin/sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" --post-read",
             "timeout": 5
           }
         ]
@@ -54,11 +45,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/token-governor-claude.js",
-              "--post-read-failure"
-            ],
+            "shell": "bash",
+            "command": "exec /bin/sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" --post-read-failure",
             "timeout": 5
           }
         ]
@@ -69,11 +57,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/token-governor-claude.js",
-              "--pre-compact"
-            ],
+            "shell": "bash",
+            "command": "exec /bin/sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" --pre-compact",
             "timeout": 5
           }
         ]
@@ -84,11 +69,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/token-governor-claude.js",
-              "--user-prompt"
-            ],
+            "shell": "bash",
+            "command": "exec /bin/sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" --user-prompt",
             "timeout": 5
           }
         ]

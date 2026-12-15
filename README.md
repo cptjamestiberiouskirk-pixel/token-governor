@@ -125,7 +125,7 @@ Here is what happens during one turn in Antigravity once the plugin is installed
 |---|---|---|
 | **Node.js 22 or newer** (tested on Node 22, 24, and 26) | Runs `token-governor.js`, `token-governor-claude.js`, and the automated test suites on Windows, macOS, and Linux | Uses built-in Node.js modules only; nothing to install with `npm` |
 | **Antigravity IDE / `agy` CLI** *(for Antigravity bundle)* | Validates, installs, and runs `plugins/token-governor` | Installs to `~/.gemini/config/plugins/token-governor` |
-| **Claude Code CLI / Claude Desktop "Code" tab** *(for Claude bundle)* | Validates, registers marketplace, and runs `plugins/token-governor-claude` | Works in `claude` CLI, IDE extensions, and Claude Desktop's local **Code** tab (not the cloud-only Desktop **Chat** tab) |
+| **Claude Code CLI / Claude Desktop "Code" tab** *(for Claude bundle)* | Validates, registers marketplace, and runs `plugins/token-governor-claude` | Works in `claude` CLI, IDE extensions, and Claude Desktop's local **Code** tab (not the cloud-only Desktop **Chat** tab). On Windows, requires Git Bash (Claude Code's Windows shell prerequisite) for `"shell": "bash"` plugin hooks |
 | **PowerShell 7 (`pwsh`)** | Runs `install.ps1` (`-Check`, `-Install`, `-Uninstall`, `-InstallClaude`, `-UninstallClaude`) on Windows | Optional on macOS and Linux, where `agy`, `claude`, and `node --test` run directly |
 
 ## Installation and verification
@@ -193,7 +193,7 @@ pwsh -NoProfile -File ./install.ps1 -UninstallClaude
 
 ### Running the automated tests directly
 
-You can run all 50 built-in tests (`22` Antigravity + `28` Claude Code) on Windows, macOS, or Linux without installing anything extra:
+You can run all 51 built-in tests (`22` Antigravity + `29` Claude Code) on Windows, macOS, or Linux without installing anything extra:
 
 ```sh
 node --test ./tests/token-governor.test.js ./tests/token-governor-claude.test.js
@@ -213,7 +213,7 @@ token-governor/
 |   |-- dependabot.yml                       # Monthly update checks for GitHub Actions
 |   +-- workflows/
 |       +-- tests.yml                        # Automated Linux & Windows tests (Node 22/24/26)
-|-- .gitattributes                           # Keeps CRLF line endings on install.ps1
+|-- .gitattributes                           # Keeps CRLF on install.ps1 and LF on *.sh
 |-- .gitignore
 |-- LICENSE                                  # MIT open-source license
 |-- README.md
@@ -229,7 +229,7 @@ token-governor/
 |   +-- badges/                              # Local SVG header badges
 |-- tests/
 |   |-- token-governor.test.js               # 22 Antigravity unit, CLI & concurrency tests
-|   +-- token-governor-claude.test.js        # 28 Claude Code unit, CLI & concurrency tests
+|   +-- token-governor-claude.test.js        # 29 Claude Code unit, CLI & concurrency tests
 +-- plugins/
     |-- token-governor/                      # Runtime folder installed into Antigravity
     |   |-- plugin.json                      # Plugin name, version (0.2.0), and metadata
@@ -253,6 +253,7 @@ token-governor/
         |   |-- lean-worker.md               # MCP-free worker subagent (model: inherit)
         |   +-- lean-auditor.md              # MCP-free read-only auditor subagent (model: inherit)
         |-- scripts/
+        |   |-- run-hook.sh                  # POSIX launcher pre-resolving node outside workspace
         |   +-- token-governor-claude.js     # Claude Code Node.js hook script (zero-"allow")
         +-- README.md                        # Reference for Claude Code & Desktop ("Code" tab)
 ```
@@ -270,7 +271,7 @@ Send changes through pull requests. When the ChatGPT Codex connector has access 
   pwsh -NoProfile -File ./install.ps1 -Install
   ```
 - **Windows `NoDefaultCurrentDirectoryInExePath` setting:**
-  By default, older Windows command shells (`cmd.exe`) look in the current folder before `PATH` when starting a program, which is unsafe if a downloaded project folder contains a fake `node.exe`. `token-governor.js` turns on `NoDefaultCurrentDirectoryInExePath=1` automatically when it starts. To turn on the same protection for your Windows user account before `cmd.exe` even launches Node:
+  By default, older Windows command shells (`cmd.exe`) and Win32 `CreateProcess` lookups search the current folder before `PATH` when starting a bare program name, which is unsafe if a downloaded project folder contains a fake `node.exe`. The Claude Code bundle launches hooks through `scripts/run-hook.sh` (`"shell": "bash"`), which sets `NoDefaultCurrentDirectoryInExePath=1` and resolves `node`/`node.exe` outside the workspace (`$PWD` and `$CLAUDE_PROJECT_DIR`, including symlink targets) before starting Node.js; `token-governor.js` and `token-governor-claude.js` also set `NoDefaultCurrentDirectoryInExePath=1` on startup. To turn on the same protection for your Windows user account globally:
   ```powershell
   [Environment]::SetEnvironmentVariable('NoDefaultCurrentDirectoryInExePath', '1', 'User')
   ```

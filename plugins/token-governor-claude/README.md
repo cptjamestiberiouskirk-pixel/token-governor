@@ -7,7 +7,8 @@ Token Governor (`v0.2.0`) cuts cumulative input tokens in **Claude Code** (`clau
 ## Components Included
 
 - `.claude-plugin/plugin.json`: Claude Code plugin manifest (`token-governor` `v0.2.0`).
-- `hooks/hooks.json` and `scripts/token-governor-claude.js`:
+- `hooks/hooks.json`, `scripts/run-hook.sh`, and `scripts/token-governor-claude.js`:
+  - **Pre-resolution hook launcher (`scripts/run-hook.sh`):** All 6 hooks run via `"shell": "bash"` (`exec /bin/sh "${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh" <flag>`, requiring Git Bash on Windows). Before launching Node.js, `run-hook.sh` exports `NoDefaultCurrentDirectoryInExePath=1`, locks `PATH='/usr/bin:/bin'` during utility lookups (`uname`, `cygpath`, `readlink`), walks absolute original `PATH` entries (ignoring empty entries, `.`, relative entries, Windows UNC paths, `$PWD`, `$CLAUDE_PROJECT_DIR`, and any symlinks resolving inside them), falls back to trusted system Node locations if needed, restores original `PATH` before `exec`, and fails open (`{}`) if no safe external `node` binary is found.
   - **`SessionStart` (`--session-start`):** Injects a compact (`< 2.2 KB`) routing guide covering the Cold-Coordinator inline gate (`< 60K` context, `<= 5` turns, `< 45K` tokens via parallel `Read` calls with `limit <= 600` lines), Single-Owner Delegation to `token-governor:lean-worker` and `token-governor:lean-auditor` (`<= 2` concurrent heavy workers returning `<= 650`-token `file:line` digests without full-file Coordinator re-reads), and `> 8 KB` shell log redirection.
   - **`PreToolUse` on `Read` (`--pre-read`):**
     - **Zero permission loosening:** Never outputs `"permissionDecision": "allow"`. Exiting `0` with `{}` passes straight through Claude Code's native `allow`/`ask`/`deny` permission rules.
