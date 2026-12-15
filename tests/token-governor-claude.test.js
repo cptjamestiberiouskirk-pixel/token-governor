@@ -3687,11 +3687,19 @@ test('28. install.ps1 -InstallClaude preserves existing scopes, projectPath work
     fs.writeFileSync(mockExe, `#!/bin/sh\nexec "${process.execPath}" "${mockJs}" "$@"\n`, { mode: 0o755 });
   }
 
+  const flatOutput = res =>
+    String(res.stdout || '')
+      .concat('\n', String(res.stderr || ''))
+      .replace(/\x1B\[[0-9;]*m/g, '')
+      .replace(/\r?\n\s*\|\s*/g, ' ')
+      .replace(/\s+/g, ' ');
+
   const runScenario = (initialState, psAction) => {
     fs.writeFileSync(statePath, JSON.stringify(initialState), 'utf8');
     fs.writeFileSync(logPath, '', 'utf8');
     const psCmd = [
       '$ErrorActionPreference = "Stop"',
+      'if ($null -ne $PSStyle) { $PSStyle.OutputRendering = "PlainText" }',
       '. $env:TG_INSTALL_PS1',
       psAction,
     ].join('\n');
@@ -3699,6 +3707,7 @@ test('28. install.ps1 -InstallClaude preserves existing scopes, projectPath work
       encoding: 'utf8',
       env: {
         ...process.env,
+        NO_COLOR: '1',
         TG_INSTALL_PS1: path.join(REPO_ROOT, 'install.ps1'),
         TG_MOCK_CLAUDE: mockExe,
         TG_MOCK_MKT: mktRoot,
@@ -3709,7 +3718,7 @@ test('28. install.ps1 -InstallClaude preserves existing scopes, projectPath work
     const rawLog = fs.readFileSync(logPath, 'utf8').trim();
     const calls = rawLog ? rawLog.split(/\r?\n/).map(line => JSON.parse(line)) : [];
     const finalState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-    return { res, calls, finalState };
+    return { res, calls, finalState, text: flatOutput(res) };
   };
 
   // 28a. Fresh -InstallClaude (empty [] pre-list) calls plugin install once with NO --scope flag (default user scope)
@@ -3795,7 +3804,7 @@ test('28. install.ps1 -InstallClaude preserves existing scopes, projectPath work
       'Invoke-ClaudePluginInstall -ClaudeExe $env:TG_MOCK_CLAUDE -MarketplaceRoot $env:TG_MOCK_MKT -ExpectedVersion "0.2.0"'
     );
     assert.notEqual(mismatchRun.res.status, 0, 'Mismatched version on non-zero scope entry must fail verification');
-    assert.match(mismatchRun.res.stderr + mismatchRun.res.stdout, /version mismatch.*scope 'user'/i);
+    assert.match(mismatchRun.text, /version mismatch.*scope 'user'/i);
 
     // Collapsed scope (project silently rewritten to user in post-list) MUST fail!
     const collapsedRun = runScenario(
@@ -3807,7 +3816,7 @@ test('28. install.ps1 -InstallClaude preserves existing scopes, projectPath work
       'Invoke-ClaudePluginInstall -ClaudeExe $env:TG_MOCK_CLAUDE -MarketplaceRoot $env:TG_MOCK_MKT -ExpectedVersion "0.2.0"'
     );
     assert.notEqual(collapsedRun.res.status, 0, 'Dropped/collapsed project scope must fail verification');
-    assert.match(collapsedRun.res.stderr + collapsedRun.res.stdout, /expected scope 'project' was not found/i);
+    assert.match(collapsedRun.text, /expected scope 'project' was not found/i);
     // Dropped second project target when post-list has path on remaining entry MUST fail unconditionally!
     const droppedCountRun = runScenario(
       {
@@ -3821,7 +3830,7 @@ test('28. install.ps1 -InstallClaude preserves existing scopes, projectPath work
       'Invoke-ClaudePluginInstall -ClaudeExe $env:TG_MOCK_CLAUDE -MarketplaceRoot $env:TG_MOCK_MKT -ExpectedVersion "0.2.0"'
     );
     assert.notEqual(droppedCountRun.res.status, 0, 'Dropped scope target must fail unconditional scope count verification');
-    assert.match(droppedCountRun.res.stderr + droppedCountRun.res.stdout, /expected 2 entries for scope 'project' and found 1/i);
+    assert.match(droppedCountRun.text, /expected 2 entries for scope 'project' and found 1/i);
   }
 
   // 28d. Duplicate entries deduplicate cleanly, missing projectPath skips without mutating CWD while valid siblings refresh, and all-missing throws
@@ -3863,7 +3872,7 @@ test('28. install.ps1 -InstallClaude preserves existing scopes, projectPath work
       'Invoke-ClaudePluginInstall -ClaudeExe $env:TG_MOCK_CLAUDE -MarketplaceRoot $env:TG_MOCK_MKT -ExpectedVersion "0.2.0"'
     );
     assert.equal(partialMissingRun.res.status, 0, `28d partial missing projectPath refresh failed: ${partialMissingRun.res.stdout}\n${partialMissingRun.res.stderr}`);
-    assert.match(partialMissingRun.res.stdout + partialMissingRun.res.stderr, /WARNING:.*missing or invalid projectPath/i);
+    assert.match(partialMissingRun.text, /WARNING:.*missing or invalid projectPath/i);
     const partialUninstalls = partialMissingRun.calls.filter(c => c.argv[1] === 'uninstall');
     const partialInstalls = partialMissingRun.calls.filter(c => c.argv[1] === 'install');
     assert.equal(partialUninstalls.length, 2, 'Missing projectPath entry must be skipped on uninstall');
@@ -3902,8 +3911,8 @@ test('28. install.ps1 -InstallClaude preserves existing scopes, projectPath work
       'Invoke-ClaudePluginInstall -ClaudeExe $env:TG_MOCK_CLAUDE -MarketplaceRoot $env:TG_MOCK_MKT -ExpectedVersion "0.2.0"'
     );
     assert.notEqual(allMissingRun.res.status, 0, 'All-missing-projectPath refresh must throw clearly');
-    assert.match(allMissingRun.res.stdout + allMissingRun.res.stderr, /WARNING:.*missing or invalid projectPath/i);
-    assert.match(allMissingRun.res.stdout + allMissingRun.res.stderr, /all existing installation entries reference missing or invalid projectPath/i);
+    assert.match(allMissingRun.text, /WARNING:.*missing or invalid projectPath/i);
+    assert.match(allMissingRun.text, /all existing installation entries reference missing or invalid projectPath/i);
     assert.equal(allMissingRun.calls.filter(c => c.argv[1] === 'uninstall').length, 0, 'Must not uninstall when all entries have missing projectPath');
     assert.equal(allMissingRun.calls.filter(c => c.argv[1] === 'install').length, 0, 'Must not install into CWD when all entries have missing projectPath');
     assert.equal(allMissingRun.finalState.installed.length, 1);
@@ -3948,7 +3957,7 @@ test('28. install.ps1 -InstallClaude preserves existing scopes, projectPath work
       'Invoke-ClaudePluginUninstall -ClaudeExe $env:TG_MOCK_CLAUDE'
     );
     assert.equal(unMissingRun.res.status, 0, `28e uninstall with missing projectPath failed: ${unMissingRun.res.stdout}\n${unMissingRun.res.stderr}`);
-    assert.match(unMissingRun.res.stdout + unMissingRun.res.stderr, /WARNING:.*missing or invalid projectPath/i);
+    assert.match(unMissingRun.text, /WARNING:.*missing or invalid projectPath/i);
     const unMissingCalls = unMissingRun.calls.filter(c => c.argv[1] === 'uninstall');
     assert.equal(unMissingCalls.length, 1, 'Missing projectPath entry must NOT be uninstalled from CWD');
     assert.deepEqual(unMissingCalls[0].argv, ['plugin', 'uninstall', 'token-governor@token-governor', '--scope', 'user']);
