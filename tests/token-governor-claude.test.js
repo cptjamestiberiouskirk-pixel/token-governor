@@ -2503,3 +2503,1051 @@ test('23. install.ps1 Claude CLI stderr separation and SVG / badge v0.2.0 synchr
   assert.equal(res.status, 0, `pwsh stderr separation test failed (${res.status}): ${res.stdout}\n${res.stderr}`);
   assert.match(res.stdout, /OK_CLAUDE_STDERR_SEPARATED/);
 });
+
+test('24. install.ps1 Invoke-NativeCommandSeparated dispatches .cmd (Windows) and .ps1 shims with spaces cleanly', t => {
+  const pwshCheck = spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], {
+    encoding: 'utf8',
+  });
+  if (pwshCheck.error || pwshCheck.status !== 0) {
+    t.skip('pwsh not available on PATH');
+    return;
+  }
+
+  const fx = makeFixture(t);
+  fs.writeFileSync(path.join(fx.root, 'package.json'), '{"type":"commonjs"}\n', 'utf8');
+  const spacedDir = path.join(fx.root, 'shim dir with spaces');
+  fs.mkdirSync(spacedDir, { recursive: true });
+
+  const ps1Shim = path.join(spacedDir, 'mock claude shim.ps1');
+  fs.writeFileSync(
+    ps1Shim,
+    [
+      '[Console]::Error.WriteLine("[WARN] ps1 stderr noise")',
+      'ConvertTo-Json -InputObject @($args) -Compress',
+    ].join('\n') + '\n',
+    'utf8'
+  );
+
+  let cmdShim = '';
+  if (process.platform === 'win32') {
+    const echoJs = path.join(spacedDir, 'echo-shim.js');
+    fs.writeFileSync(
+      echoJs,
+      [
+        '"use strict";',
+        'process.stderr.write("[WARN] cmd stderr noise\\n");',
+        'process.stdout.write(JSON.stringify(process.argv.slice(2)) + "\\n");',
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    cmdShim = path.join(spacedDir, 'mock claude.cmd');
+    fs.writeFileSync(cmdShim, `@echo off\r\n"${process.execPath}" "%~dp0echo-shim.js" %*\r\n`, 'utf8');
+  }
+
+  const psCmd = [
+    '$ErrorActionPreference = "Stop"',
+    '. $env:TG_INSTALL_PS1',
+    '$ps1Args = @("plugin", "validate", "path with spaces", "--strict", "--json")',
+    '$ps1Res = Invoke-NativeCommandSeparated -FilePath $env:TG_PS1_SHIM -Arguments $ps1Args',
+    'if ($ps1Res.ExitCode -ne 0) { throw "ps1 exit $($ps1Res.ExitCode): $($ps1Res.StdErr)" }',
+    'if ($ps1Res.StdErr -notmatch "ps1 stderr noise") { throw "missing ps1 stderr: $($ps1Res.StdErr)" }',
+    '$ps1Parsed = $ps1Res.StdOut | ConvertFrom-Json -NoEnumerate',
+    'if ($ps1Parsed.Count -ne $ps1Args.Count) { throw "ps1 arg count mismatch: $($ps1Res.StdOut)" }',
+    'for ($i = 0; $i -lt $ps1Args.Count; $i++) { if ($ps1Parsed[$i] -cne $ps1Args[$i]) { throw "ps1 arg[$i] mismatch: $($ps1Parsed[$i])" } }',
+    '$ps1EmptyRes = Invoke-NativeCommandSeparated -FilePath $env:TG_PS1_SHIM -Arguments @("")',
+    'if ($ps1EmptyRes.ExitCode -ne 0) { throw "ps1 empty-string arg exit $($ps1EmptyRes.ExitCode): $($ps1EmptyRes.StdErr)" }',
+    '$ps1EmptyParsed = $ps1EmptyRes.StdOut | ConvertFrom-Json -NoEnumerate',
+    'if ($ps1EmptyParsed.Count -ne 1 -or $ps1EmptyParsed[0] -cne "") { throw "ps1 empty-string arg mismatch: $($ps1EmptyRes.StdOut)" }',
+    '$fpCtrlFailed = $false',
+    'try { [void](Invoke-NativeCommandSeparated -FilePath ($env:TG_PS1_SHIM + "`n") -Arguments @("x")) } catch { $fpCtrlFailed = $true }',
+    'if (-not $fpCtrlFailed) { throw "Expected CR/LF FilePath rejection" }',
+    'if ($IsWindows -and $env:TG_CMD_SHIM) {',
+    '  $cmdArgs = @("plugin", "validate", "path with spaces", "a&b|c", "val%OS%end", "C:\\trailing\\", "q`"quote", "--json")',
+    '  $cmdRes = Invoke-NativeCommandSeparated -FilePath $env:TG_CMD_SHIM -Arguments $cmdArgs',
+    '  if ($cmdRes.ExitCode -ne 0) { throw "cmd exit $($cmdRes.ExitCode): $($cmdRes.StdErr)" }',
+    '  if ($cmdRes.StdErr -notmatch "cmd stderr noise") { throw "missing cmd stderr: $($cmdRes.StdErr)" }',
+    '  $cmdParsed = $cmdRes.StdOut | ConvertFrom-Json -NoEnumerate',
+    '  if ($cmdParsed.Count -ne $cmdArgs.Count) { throw "cmd arg count mismatch: $($cmdRes.StdOut)" }',
+    '  for ($i = 0; $i -lt $cmdArgs.Count; $i++) { if ($cmdParsed[$i] -cne $cmdArgs[$i]) { throw "cmd arg[$i] mismatch: exp=$($cmdArgs[$i]) got=$($cmdParsed[$i])" } }',
+    '  $cmdEmptyRes = Invoke-NativeCommandSeparated -FilePath $env:TG_CMD_SHIM -Arguments @("")',
+    '  if ($cmdEmptyRes.ExitCode -ne 0) { throw "cmd empty-string arg exit $($cmdEmptyRes.ExitCode): $($cmdEmptyRes.StdErr)" }',
+    '  $cmdEmptyParsed = $cmdEmptyRes.StdOut | ConvertFrom-Json -NoEnumerate',
+    '  if ($cmdEmptyParsed.Count -ne 1 -or $cmdEmptyParsed[0] -cne "") { throw "cmd empty-string arg mismatch: $($cmdEmptyRes.StdOut)" }',
+    '  $argCtrlFailed = $false',
+    '  try { [void](Invoke-NativeCommandSeparated -FilePath $env:TG_CMD_SHIM -Arguments @("bad`r`narg")) } catch { $argCtrlFailed = $true }',
+    '  if (-not $argCtrlFailed) { throw "Expected CR/LF cmd arg rejection" }',
+    '}',
+    'Write-Output "OK_SHIM_DISPATCH"',
+  ].join('\n');
+
+  const res = spawnSync('pwsh', ['-NoProfile', '-Command', psCmd], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      TG_INSTALL_PS1: path.join(REPO_ROOT, 'install.ps1'),
+      TG_PS1_SHIM: ps1Shim,
+      TG_CMD_SHIM: cmdShim,
+    },
+  });
+  assert.equal(res.status, 0, `pwsh shim dispatch test failed (${res.status}): ${res.stdout}\n${res.stderr}`);
+  assert.match(res.stdout, /OK_SHIM_DISPATCH/);
+
+  if (process.platform === 'win32') {
+    const policyShim = path.join(spacedDir, 'echo-policy.ps1');
+    fs.writeFileSync(policyShim, '[string](Get-ExecutionPolicy -Scope Process)\n', 'utf8');
+    const policyCmd = [
+      '$ErrorActionPreference = "Stop"',
+      '. $env:TG_INSTALL_PS1',
+      '$polRes = Invoke-NativeCommandSeparated -FilePath $env:TG_POLICY_SHIM -Arguments @()',
+      'if ($polRes.ExitCode -ne 0) { throw "policy shim exit $($polRes.ExitCode): $($polRes.StdErr)" }',
+      'if ($polRes.StdOut -cne "Bypass") { throw "Expected Bypass policy propagation, got: $($polRes.StdOut)" }',
+      'Write-Output "OK_POLICY_PROPAGATED"',
+    ].join('\n');
+    const polRes = spawnSync('pwsh', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', policyCmd], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        TG_INSTALL_PS1: path.join(REPO_ROOT, 'install.ps1'),
+        TG_POLICY_SHIM: policyShim,
+      },
+    });
+    assert.equal(polRes.status, 0, `pwsh policy propagation test failed (${polRes.status}): ${polRes.stdout}\n${polRes.stderr}`);
+    assert.match(polRes.stdout, /OK_POLICY_PROPAGATED/);
+  }
+});
+
+test('25. install.ps1 plugin list helpers handle empty [], {plugins:[]}, {plugins:null}, and populated JSON', t => {
+  const pwshCheck = spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], {
+    encoding: 'utf8',
+  });
+  if (pwshCheck.error || pwshCheck.status !== 0) {
+    t.skip('pwsh not available on PATH');
+    return;
+  }
+
+  const fx = makeFixture(t);
+  fs.writeFileSync(path.join(fx.root, 'package.json'), '{"type":"commonjs"}\n', 'utf8');
+  const mockListJs = path.join(fx.root, 'mock-list.js');
+  fs.writeFileSync(
+    mockListJs,
+    [
+      '"use strict";',
+      'if (process.env.TG_MOCK_STDERR) process.stderr.write(process.env.TG_MOCK_STDERR + "\\n");',
+      'process.stdout.write((process.env.TG_MOCK_JSON || "") + "\\n");',
+    ].join('\n') + '\n',
+    'utf8'
+  );
+
+  const claudePs1 = path.join(fx.root, 'mock-claude-list.ps1');
+  fs.writeFileSync(
+    claudePs1,
+    `& '${process.execPath.replace(/'/g, "''")}' '${mockListJs.replace(/'/g, "''")}' @args\n`,
+    'utf8'
+  );
+
+  let agyExe;
+  if (process.platform === 'win32') {
+    agyExe = path.join(fx.root, 'mock-agy-list.cmd');
+    fs.writeFileSync(agyExe, `@echo off\r\n"${process.execPath}" "${mockListJs}" %*\r\n`, 'utf8');
+  } else {
+    agyExe = path.join(fx.root, 'mock-agy-list.sh');
+    fs.writeFileSync(agyExe, `#!/bin/sh\nexec "${process.execPath}" "${mockListJs}" "$@"\n`, { mode: 0o755 });
+  }
+
+  const psCmd = [
+    '$ErrorActionPreference = "Stop"',
+    '. $env:TG_INSTALL_PS1',
+    '$env:TG_MOCK_STDERR = "[WARN] harmless stderr"',
+    '$env:TG_MOCK_JSON = "[]"',
+    '$cEmpty = Get-InstalledClaudePluginStatus -ClaudeExe $env:TG_CLAUDE_PS1',
+    'if ($cEmpty.Installed -or $cEmpty.TotalCount -ne 0 -or $null -ne $cEmpty.Entry -or $cEmpty.Matches.Count -ne 0) { throw "Claude [] mismatch" }',
+    '$env:TG_MOCK_JSON = \'{"plugins":[]}\'',
+    '$cObjEmpty = Get-InstalledClaudePluginStatus -ClaudeExe $env:TG_CLAUDE_PS1',
+    'if ($cObjEmpty.Installed -or $cObjEmpty.TotalCount -ne 0 -or $null -ne $cObjEmpty.Entry -or $cObjEmpty.Matches.Count -ne 0) { throw "Claude {plugins:[]} mismatch" }',
+    '$env:TG_MOCK_JSON = \'{"plugins":null}\'',
+    '$cObjNull = Get-InstalledClaudePluginStatus -ClaudeExe $env:TG_CLAUDE_PS1',
+    'if ($cObjNull.Installed -or $cObjNull.TotalCount -ne 0 -or $null -ne $cObjNull.Entry) { throw "Claude {plugins:null} mismatch" }',
+    '$env:TG_MOCK_JSON = \'[{"id":"other@mkt","version":"1.0.0"},{"id":"token-governor@token-governor","version":"0.2.0","scope":"user","enabled":true}]\'',
+    '$cPop = Get-InstalledClaudePluginStatus -ClaudeExe $env:TG_CLAUDE_PS1',
+    'if (-not $cPop.Installed -or $cPop.TotalCount -ne 2 -or $cPop.Matches.Count -ne 1 -or [string]$cPop.Entry.id -cne "token-governor@token-governor") { throw "Claude populated mismatch" }',
+    '$env:TG_MOCK_JSON = \'[{"id":"token-governor@token-governor","version":"0.2.0","count":99}]\'',
+    '$cCountProp = Get-InstalledClaudePluginStatus -ClaudeExe $env:TG_CLAUDE_PS1',
+    'if (-not $cCountProp.Installed -or $cCountProp.TotalCount -ne 1 -or $cCountProp.Matches.Count -ne 1) { throw "Claude single-item count property mismatch: TotalCount=$($cCountProp.TotalCount)" }',
+    '$env:TG_MOCK_JSON = "[null]"',
+    '$cNullArr = Get-InstalledClaudePluginStatus -ClaudeExe $env:TG_CLAUDE_PS1',
+    'if ($cNullArr.Installed -or $cNullArr.TotalCount -ne 1 -or $null -ne $cNullArr.Entry) { throw "Claude [null] mismatch: TotalCount=$($cNullArr.TotalCount)" }',
+    '$env:TG_MOCK_STDERR = ""',
+    '$env:TG_MOCK_JSON = "[]"',
+    '$aEmpty = Get-InstalledPluginStatus -AgyExe $env:TG_AGY_EXE',
+    'if ($aEmpty.Installed -or $aEmpty.TotalCount -ne 0 -or $null -ne $aEmpty.Entry) { throw "Agy [] mismatch" }',
+    '$env:TG_MOCK_JSON = \'{"plugins":[]}\'',
+    '$aObjEmpty = Get-InstalledPluginStatus -AgyExe $env:TG_AGY_EXE',
+    'if ($aObjEmpty.Installed -or $aObjEmpty.TotalCount -ne 0) { throw "Agy {plugins:[]} mismatch" }',
+    '$env:TG_MOCK_JSON = \'[{"name":"token-governor","version":"0.2.0","enabled":true,"count":99}]\'',
+    '$aPop = Get-InstalledPluginStatus -AgyExe $env:TG_AGY_EXE',
+    'if (-not $aPop.Installed -or $aPop.TotalCount -ne 1 -or [string]$aPop.Entry.name -cne "token-governor") { throw "Agy populated count-prop mismatch: TotalCount=$($aPop.TotalCount)" }',
+    '$env:TG_MOCK_JSON = "[null]"',
+    '$aNullArr = Get-InstalledPluginStatus -AgyExe $env:TG_AGY_EXE',
+    'if ($aNullArr.Installed -or $aNullArr.TotalCount -ne 1 -or $null -ne $aNullArr.Entry) { throw "Agy [null] mismatch: TotalCount=$($aNullArr.TotalCount)" }',
+    'Write-Output "OK_EMPTY_JSON_LISTS"',
+  ].join('\n');
+
+  const res = spawnSync('pwsh', ['-NoProfile', '-Command', psCmd], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      TG_INSTALL_PS1: path.join(REPO_ROOT, 'install.ps1'),
+      TG_CLAUDE_PS1: claudePs1,
+      TG_AGY_EXE: agyExe,
+    },
+  });
+  assert.equal(res.status, 0, `pwsh empty JSON list test failed (${res.status}): ${res.stdout}\n${res.stderr}`);
+  assert.match(res.stdout, /OK_EMPTY_JSON_LISTS/);
+});
+
+test('26. handlePostRead verifies file generation before confirming pending read (A -> B -> A race and deleted file)', t => {
+  const fx = makeFixture(t);
+  const file = path.join(fx.ws, 'race-gen.txt');
+  fs.writeFileSync(file, 'generation-A\n', 'utf8');
+
+  // 26a. Concurrent A -> B -> A race: reserve A, mutate disk to B before PostToolUse, restore A
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-race',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_race_1',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir, nowMs: 1000 }
+    )
+  );
+
+  // Mutate file on disk to generation-B before PostToolUse completes
+  fs.writeFileSync(file, 'generation-B\n', 'utf8');
+  assert.deepEqual(
+    tgc.runHook(
+      ['--post-read'],
+      {
+        session_id: 'sess-race',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_race_1',
+        tool_input: { file_path: file },
+        tool_response: { content: 'generation-B\n' },
+      },
+      { stateDir: fx.customStateDir, nowMs: 1100 }
+    ),
+    {}
+  );
+
+  // Pending A must be discarded and neither A nor B may be confirmed
+  const statePath = path.join(fx.customStateDir, '.token-governor-sess-race.json');
+  const afterRace = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  assert.equal(Object.keys(afterRace.entries).length, 0, 'Mismatched pending A must be discarded without confirming B');
+
+  // Reading B is allowed (B was not falsely confirmed)
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-race',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_race_b',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir, nowMs: 1200 }
+    )
+  );
+  tgc.runHook(
+    ['--post-read-failure'],
+    {
+      session_id: 'sess-race',
+      transcript_path: fx.transcriptPath,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_race_b',
+      tool_input: { file_path: file },
+      error: 'aborted',
+    },
+    { stateDir: fx.customStateDir, nowMs: 1250 }
+  );
+
+  // Restore file back to generation-A -> PreToolUse on A MUST be allowed (not falsely denied!)
+  fs.writeFileSync(file, 'generation-A\n', 'utf8');
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-race',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_race_a2',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir, nowMs: 1300 }
+    )
+  );
+
+  // Unchanged PostToolUse confirms A normally; subsequent read of A is denied
+  assert.deepEqual(
+    tgc.runHook(
+      ['--post-read'],
+      {
+        session_id: 'sess-race',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_race_a2',
+        tool_input: { file_path: file },
+        tool_response: { content: 'generation-A\n' },
+      },
+      { stateDir: fx.customStateDir, nowMs: 1400 }
+    ),
+    {}
+  );
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-race',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_race_a3',
+        tool_input: { file_path: file },
+      },
+      { stateDir: fx.customStateDir, nowMs: 1500 }
+    )
+  );
+
+  // 26b. Deleted / unreadable file at PostToolUse discards pending A
+  const ephemeral = path.join(fx.ws, 'ephemeral.txt');
+  fs.writeFileSync(ephemeral, 'ephemeral-A\n', 'utf8');
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-vanish',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_vanish_1',
+        tool_input: { file_path: ephemeral },
+      },
+      { stateDir: fx.customStateDir, nowMs: 2000 }
+    )
+  );
+  fs.unlinkSync(ephemeral);
+  assert.deepEqual(
+    tgc.runHook(
+      ['--post-read'],
+      {
+        session_id: 'sess-vanish',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_vanish_1',
+        tool_input: { file_path: ephemeral },
+        tool_response: { content: 'ephemeral-A\n' },
+      },
+      { stateDir: fx.customStateDir, nowMs: 2100 }
+    ),
+    {}
+  );
+  const vanishState = JSON.parse(
+    fs.readFileSync(path.join(fx.customStateDir, '.token-governor-sess-vanish.json'), 'utf8')
+  );
+  assert.equal(Object.keys(vanishState.entries).length, 0, 'Unreadable/deleted file at PostToolUse must discard pending entry');
+
+  // Recreating identical content must be allowed (neither stale pending nor confirmed remains)
+  fs.writeFileSync(ephemeral, 'ephemeral-A\n', 'utf8');
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-vanish',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_vanish_2',
+        tool_input: { file_path: ephemeral },
+      },
+      { stateDir: fx.customStateDir, nowMs: 2200 }
+    )
+  );
+
+  // 26c. Expired >= 15s pending A -> B mismatch (permission prompt pause) must NOT confirm unobserved B,
+  // while expired >= 15s pending unchanged A still confirms and unrelated expired pending entries are pruned
+  const slowFile = path.join(fx.ws, 'slow-prompt.txt');
+  const unrelatedFile = path.join(fx.ws, 'unrelated-stale.txt');
+  fs.writeFileSync(slowFile, 'slow-gen-A\n', 'utf8');
+  fs.writeFileSync(unrelatedFile, 'stale-pending\n', 'utf8');
+
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-exp-mismatch',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_exp_1',
+        tool_input: { file_path: slowFile },
+      },
+      { stateDir: fx.customStateDir, nowMs: 3000 }
+    )
+  );
+  fs.writeFileSync(slowFile, 'slow-gen-B\n', 'utf8');
+  assert.deepEqual(
+    tgc.runHook(
+      ['--post-read'],
+      {
+        session_id: 'sess-exp-mismatch',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_exp_1',
+        tool_input: { file_path: slowFile },
+        tool_response: { content: 'slow-gen-A\n' },
+      },
+      { stateDir: fx.customStateDir, nowMs: 20000 }
+    ),
+    {}
+  );
+  const expMismatchState = JSON.parse(
+    fs.readFileSync(path.join(fx.customStateDir, '.token-governor-sess-exp-mismatch.json'), 'utf8')
+  );
+  assert.equal(Object.keys(expMismatchState.entries).length, 0, 'Expired >= 15s pending mismatch must discard A and NOT confirm B');
+
+  // Reading B is allowed; keep B unchanged for >= 15s alongside an unrelated expired pending entry
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-exp-mismatch',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_unrelated_stale',
+        tool_input: { file_path: unrelatedFile },
+      },
+      { stateDir: fx.customStateDir, nowMs: 20100 }
+    )
+  );
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-exp-mismatch',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_exp_ok',
+        tool_input: { file_path: slowFile },
+      },
+      { stateDir: fx.customStateDir, nowMs: 20200 }
+    )
+  );
+  assert.deepEqual(
+    tgc.runHook(
+      ['--post-read'],
+      {
+        session_id: 'sess-exp-mismatch',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_exp_ok',
+        tool_input: { file_path: slowFile },
+        tool_response: { content: 'slow-gen-B\n' },
+      },
+      { stateDir: fx.customStateDir, nowMs: 40000 }
+    ),
+    {}
+  );
+  const expOkState = JSON.parse(
+    fs.readFileSync(path.join(fx.customStateDir, '.token-governor-sess-exp-mismatch.json'), 'utf8')
+  );
+  assert.equal(Object.keys(expOkState.entries).length, 1, 'Unchanged expired pending must confirm while unrelated expired pending is pruned');
+  assert.equal(Object.values(expOkState.entries)[0].status, 'confirmed');
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-exp-mismatch',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_exp_ok_dup',
+        tool_input: { file_path: slowFile },
+      },
+      { stateDir: fx.customStateDir, nowMs: 40100 }
+    )
+  );
+
+  // 26d. Empty tool_use_id A -> B mismatch & mismatch eviction of other confirmed ranges of A (A -> B -> A)
+  const multiRange = path.join(fx.ws, 'multi-range.txt');
+  fs.writeFileSync(multiRange, 'A-line-1\nA-line-2\nA-line-3\n', 'utf8');
+
+  // Confirm range 1 (offset: 1, limit: 1) of generation A
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-empty-id-race',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_r1_ok',
+        tool_input: { file_path: multiRange, offset: 1, limit: 1 },
+      },
+      { stateDir: fx.customStateDir, nowMs: 5000 }
+    )
+  );
+  tgc.runHook(
+    ['--post-read'],
+    {
+      session_id: 'sess-empty-id-race',
+      transcript_path: fx.transcriptPath,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_r1_ok',
+      tool_input: { file_path: multiRange, offset: 1, limit: 1 },
+      tool_response: { content: 'A-line-1\n' },
+    },
+    { stateDir: fx.customStateDir, nowMs: 5100 }
+  );
+
+  // Reserve range 2 (offset: 2, limit: 1) of generation A with EMPTY tool_use_id, then mutate disk A -> B
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-empty-id-race',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: '',
+        tool_input: { file_path: multiRange, offset: 2, limit: 1 },
+      },
+      { stateDir: fx.customStateDir, nowMs: 5200 }
+    )
+  );
+  fs.writeFileSync(multiRange, 'B-line-1\nB-line-2\nB-line-3\n', 'utf8');
+  assert.deepEqual(
+    tgc.runHook(
+      ['--post-read'],
+      {
+        session_id: 'sess-empty-id-race',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: '',
+        tool_input: { file_path: multiRange, offset: 2, limit: 1 },
+        tool_response: { content: 'A-line-2\n' },
+      },
+      { stateDir: fx.customStateDir, nowMs: 25000 }
+    ),
+    {}
+  );
+  const emptyIdState = JSON.parse(
+    fs.readFileSync(path.join(fx.customStateDir, '.token-governor-sess-empty-id-race.json'), 'utf8')
+  );
+  assert.equal(
+    Object.keys(emptyIdState.entries).length,
+    0,
+    'Empty tool_use_id A -> B mismatch must NOT confirm B and must evict confirmed range 1 of A'
+  );
+
+  // Reading range 2 of B is allowed (not falsely confirmed); reverting B -> A allows re-reading range 1 of A!
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-empty-id-race',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_b_r2',
+        tool_input: { file_path: multiRange, offset: 2, limit: 1 },
+      },
+      { stateDir: fx.customStateDir, nowMs: 25100 }
+    )
+  );
+  tgc.runHook(
+    ['--post-read-failure'],
+    {
+      session_id: 'sess-empty-id-race',
+      transcript_path: fx.transcriptPath,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_b_r2',
+      tool_input: { file_path: multiRange, offset: 2, limit: 1 },
+      error: 'aborted',
+    },
+    { stateDir: fx.customStateDir, nowMs: 25150 }
+  );
+  fs.writeFileSync(multiRange, 'A-line-1\nA-line-2\nA-line-3\n', 'utf8');
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-empty-id-race',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_a_r1_again',
+        tool_input: { file_path: multiRange, offset: 1, limit: 1 },
+      },
+      { stateDir: fx.customStateDir, nowMs: 25200 }
+    ),
+    'A -> B -> A re-read of previously confirmed range 1 must succeed after empty-id mismatch eviction'
+  );
+
+  // Confirm range 1 of A, then verify non-empty tool_use_id A -> B mismatch on range 2 ALSO evicts confirmed range 1 of A
+  tgc.runHook(
+    ['--post-read'],
+    {
+      session_id: 'sess-empty-id-race',
+      transcript_path: fx.transcriptPath,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_a_r1_again',
+      tool_input: { file_path: multiRange, offset: 1, limit: 1 },
+      tool_response: { content: 'A-line-1\n' },
+    },
+    { stateDir: fx.customStateDir, nowMs: 25250 }
+  );
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-empty-id-race',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_id_mismatch_r2',
+        tool_input: { file_path: multiRange, offset: 2, limit: 1 },
+      },
+      { stateDir: fx.customStateDir, nowMs: 25300 }
+    )
+  );
+  fs.writeFileSync(multiRange, 'B-line-1\nB-line-2\nB-line-3\n', 'utf8');
+  tgc.runHook(
+    ['--post-read'],
+    {
+      session_id: 'sess-empty-id-race',
+      transcript_path: fx.transcriptPath,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_id_mismatch_r2',
+      tool_input: { file_path: multiRange, offset: 2, limit: 1 },
+      tool_response: { content: 'A-line-2\n' },
+    },
+    { stateDir: fx.customStateDir, nowMs: 25400 }
+  );
+  const idEvictState = JSON.parse(
+    fs.readFileSync(path.join(fx.customStateDir, '.token-governor-sess-empty-id-race.json'), 'utf8')
+  );
+  assert.equal(Object.keys(idEvictState.entries).length, 0, 'tool_use_id mismatch must evict other confirmed ranges of A');
+  fs.writeFileSync(multiRange, 'A-line-1\nA-line-2\nA-line-3\n', 'utf8');
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-empty-id-race',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_a_r1_after_id_evict',
+        tool_input: { file_path: multiRange, offset: 1, limit: 1 },
+      },
+      { stateDir: fx.customStateDir, nowMs: 25500 }
+    ),
+    'A -> B -> A re-read of range 1 must succeed after tool_use_id mismatch eviction'
+  );
+
+  // Two parallel empty-tool_use_id reads on UNCHANGED generation A (different ranges) confirm cleanly
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-empty-id-par',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: '',
+        tool_input: { file_path: multiRange, offset: 1, limit: 1 },
+      },
+      { stateDir: fx.customStateDir, nowMs: 30000 }
+    )
+  );
+  assertPassThrough(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-empty-id-par',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: '',
+        tool_input: { file_path: multiRange, offset: 2, limit: 1 },
+      },
+      { stateDir: fx.customStateDir, nowMs: 30050 }
+    )
+  );
+  tgc.runHook(
+    ['--post-read'],
+    {
+      session_id: 'sess-empty-id-par',
+      transcript_path: fx.transcriptPath,
+      cwd: fx.ws,
+      tool_use_id: '',
+      tool_input: { file_path: multiRange, offset: 1, limit: 1 },
+      tool_response: { content: 'A-line-1\n' },
+    },
+    { stateDir: fx.customStateDir, nowMs: 30100 }
+  );
+  assertPreReadDeny(
+    tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-empty-id-par',
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_use_id: '',
+        tool_input: { file_path: multiRange, offset: 1, limit: 1 },
+      },
+      { stateDir: fx.customStateDir, nowMs: 30200 }
+    ),
+    'Same-generation parallel empty-id range must confirm normally'
+  );
+});
+
+test('27. Subagent derived transcript (<session>/subagents/agent-<id>.jsonl) 135K notice, symlink guard, and Pre/Post ledger consistency', t => {
+  const fx = makeFixture(t);
+  const parentTr = path.join(fx.transcriptDir, 'sess-derived-99.jsonl');
+  fs.writeFileSync(
+    parentTr,
+    JSON.stringify({
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'parent_20k',
+        usage: {
+          input_tokens: 1000,
+          cache_creation_input_tokens: 1000,
+          cache_read_input_tokens: 17500,
+          output_tokens: 500,
+        },
+      },
+    }) + '\n',
+    'utf8'
+  );
+
+  const f1 = path.join(fx.ws, 'derived-1.txt');
+  const f2 = path.join(fx.ws, 'derived-2.txt');
+  fs.writeFileSync(f1, 'alpha\n', 'utf8');
+  fs.writeFileSync(f2, 'beta\n', 'utf8');
+
+  // 27a. PreToolUse runs BEFORE dedicated subagent transcript exists (agent_transcript_path omitted, default stateDir)
+  const derivedSubDir = path.join(fx.transcriptDir, 'sess-derived-99', 'subagents');
+  const derivedTr = path.join(derivedSubDir, 'agent-worker-7.jsonl');
+  assert.equal(fs.existsSync(derivedTr), false);
+
+  const preStateInfoBefore = tgc.resolveStateInfo({
+    agent_id: 'worker-7',
+    transcript_path: parentTr,
+  });
+  assertPassThrough(
+    tgc.runHook(['--pre-read'], {
+      session_id: 'sess-derived-99',
+      agent_id: 'worker-7',
+      transcript_path: parentTr,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_der_1',
+      tool_input: { file_path: f1 },
+    })
+  );
+
+  // Now create <session>/subagents/agent-worker-7.jsonl with 145K tokens between PreToolUse and PostToolUse
+  fs.mkdirSync(derivedSubDir, { recursive: true });
+  fs.writeFileSync(
+    derivedTr,
+    JSON.stringify({
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'sub_derived_145k',
+        usage: {
+          input_tokens: 2000,
+          cache_creation_input_tokens: 1000,
+          cache_read_input_tokens: 141500,
+          output_tokens: 500,
+        },
+      },
+    }) + '\n',
+    'utf8'
+  );
+
+  // Even without session_id, resolveStateInfo remains anchored on parentTr (zero split-brain!)
+  const preStateInfoAfter = tgc.resolveStateInfo({
+    agent_id: 'worker-7',
+    transcript_path: parentTr,
+  });
+  assert.equal(preStateInfoBefore.statePath, preStateInfoAfter.statePath);
+
+  // PostToolUse (agent_transcript_path still omitted) resolves derivedTr, emits 135K notice, AND promotes f1 in same ledger!
+  const notice = tgc.runHook(['--post-read'], {
+    session_id: 'sess-derived-99',
+    agent_id: 'worker-7',
+    transcript_path: parentTr,
+    cwd: fx.ws,
+    tool_use_id: 'toolu_der_1',
+    tool_input: { file_path: f1 },
+    tool_response: { content: 'alpha\n' },
+  });
+  assertPostToolNotice(notice, 'derived subagent transcript 135K stage-split');
+  assert.match(notice.hookSpecificOutput.additionalContext, /~145K tokens \(stage-split threshold: 135K\)/);
+
+  // Verify NO split-brain state directory was created under subagents/
+  assert.equal(
+    fs.existsSync(path.join(derivedSubDir, '.token-governor-state')),
+    false,
+    'Default stateDir must remain anchored under dirname(transcript_path) when agent_transcript_path is omitted'
+  );
+  const anchoredStatePath = path.join(
+    fx.transcriptDir,
+    '.token-governor-state',
+    '.token-governor-sess-derived-99--sub--worker-7.json'
+  );
+  const anchoredState = JSON.parse(fs.readFileSync(anchoredStatePath, 'utf8'));
+  assert.equal(anchoredState.buckets.sub_135k, true);
+  assert.equal(Object.values(anchoredState.entries).some(e => e.status === 'confirmed'), true);
+
+  // Re-reading f1 is denied (confirmed in the same ledger) and reading f2 is debounced (no second 135K notice)
+  assertPreReadDeny(
+    tgc.runHook(['--pre-read'], {
+      session_id: 'sess-derived-99',
+      agent_id: 'worker-7',
+      transcript_path: parentTr,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_der_1_dup',
+      tool_input: { file_path: f1 },
+    })
+  );
+  assertPassThrough(
+    tgc.runHook(['--pre-read'], {
+      session_id: 'sess-derived-99',
+      agent_id: 'worker-7',
+      transcript_path: parentTr,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_der_2',
+      tool_input: { file_path: f2 },
+    })
+  );
+  assert.deepEqual(
+    tgc.runHook(['--post-read'], {
+      session_id: 'sess-derived-99',
+      agent_id: 'worker-7',
+      transcript_path: parentTr,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_der_2',
+      tool_input: { file_path: f2 },
+      tool_response: { content: 'beta\n' },
+    }),
+    {}
+  );
+
+  // 27b. Symlink rejection on derived subagent transcript (and invalid agent_id '..')
+  const symCandidate = path.join(derivedSubDir, 'agent-sym-worker.jsonl');
+  const externalHighTr = path.join(fx.root, 'external-150k.jsonl');
+  fs.writeFileSync(
+    externalHighTr,
+    JSON.stringify({
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'sym_150k',
+        usage: {
+          input_tokens: 1000,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 149000,
+          output_tokens: 0,
+        },
+      },
+    }) + '\n',
+    'utf8'
+  );
+  let realSymlinkCreated = false;
+  try {
+    fs.symlinkSync(externalHighTr, symCandidate);
+    realSymlinkCreated = true;
+  } catch {
+    fs.copyFileSync(externalHighTr, symCandidate);
+  }
+  const symFs = realSymlinkCreated
+    ? fs
+    : {
+        ...fs,
+        lstatSync(p, options) {
+          const st = fs.lstatSync(p, options);
+          if (path.resolve(String(p)) === path.resolve(symCandidate)) {
+            return {
+              ...st,
+              isSymbolicLink: () => true,
+              isFile: () => false,
+              isDirectory: () => false,
+            };
+          }
+          return st;
+        },
+      };
+  assert.deepEqual(
+    tgc.runHook(
+      ['--post-read'],
+      {
+        session_id: 'sess-derived-99',
+        agent_id: 'sym-worker',
+        transcript_path: parentTr,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_sym_1',
+        tool_input: { file_path: f1 },
+        tool_response: { content: 'alpha\n' },
+      },
+      { fs: symFs }
+    ),
+    {},
+    'Symlinked derived subagent transcript must be rejected'
+  );
+
+  // Invalid traversal agent_id '..' never escapes subagents/
+  assert.deepEqual(
+    tgc.runHook(['--post-read'], {
+      session_id: 'sess-derived-99',
+      agent_id: '..',
+      transcript_path: parentTr,
+      cwd: fx.ws,
+      tool_use_id: 'toolu_dotdot_1',
+      tool_input: { file_path: f1 },
+      tool_response: { content: 'alpha\n' },
+    }),
+    {}
+  );
+
+  // 27c. Non-.jsonl transcript_path falls back to clean session_id stem
+  const nonJsonlTr = path.join(fx.transcriptDir, 'session-main.log');
+  fs.writeFileSync(nonJsonlTr, '', 'utf8');
+  const altSubDir = path.join(fx.transcriptDir, 'sess-alt-55', 'subagents');
+  fs.mkdirSync(altSubDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(altSubDir, 'agent-alt-1.jsonl'),
+    JSON.stringify({
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'sub_alt_146k',
+        usage: {
+          input_tokens: 1000,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 145000,
+          output_tokens: 0,
+        },
+      },
+    }) + '\n',
+    'utf8'
+  );
+  const altNotice = tgc.runHook(['--post-read'], {
+    session_id: 'sess-alt-55',
+    agent_id: 'alt-1',
+    transcript_path: nonJsonlTr,
+    cwd: fx.ws,
+    tool_use_id: 'toolu_alt_1',
+    tool_input: { file_path: f1 },
+    tool_response: { content: 'alpha\n' },
+  });
+  assertPostToolNotice(altNotice, 'non-.jsonl transcript_path fallback via clean session_id');
+  assert.match(altNotice.hookSpecificOutput.additionalContext, /~146K tokens \(stage-split threshold: 135K\)/);
+
+  // 27d. Already-prefixed agent_id ('agent-xyz') probes agent-agent-xyz.jsonl first, then falls back to agent-xyz.jsonl
+  const prefixedTr = path.join(derivedSubDir, 'agent-xyz.jsonl');
+  fs.writeFileSync(
+    prefixedTr,
+    JSON.stringify({
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'sub_prefixed_147k',
+        usage: {
+          input_tokens: 1000,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 146000,
+          output_tokens: 0,
+        },
+      },
+    }) + '\n',
+    'utf8'
+  );
+  const prefNotice = tgc.runHook(['--post-read'], {
+    session_id: 'sess-derived-99',
+    agent_id: 'agent-xyz',
+    transcript_path: parentTr,
+    cwd: fx.ws,
+    tool_use_id: 'toolu_pref_1',
+    tool_input: { file_path: f1 },
+    tool_response: { content: 'alpha\n' },
+  });
+  assertPostToolNotice(prefNotice, 'already-prefixed agent-xyz resolves agent-xyz.jsonl');
+  assert.match(prefNotice.hookSpecificOutput.additionalContext, /~147K tokens \(stage-split threshold: 135K\)/);
+
+  // When both agent-agent-prio.jsonl and agent-prio.jsonl exist, agent-agent-prio.jsonl is probed first
+  fs.writeFileSync(
+    path.join(derivedSubDir, 'agent-prio.jsonl'),
+    JSON.stringify({
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'sub_prio_low',
+        usage: { input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 10000, output_tokens: 0 },
+      },
+    }) + '\n',
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(derivedSubDir, 'agent-agent-prio.jsonl'),
+    JSON.stringify({
+      type: 'assistant',
+      isSidechain: false,
+      message: {
+        id: 'sub_prio_high',
+        usage: { input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 147000, output_tokens: 0 },
+      },
+    }) + '\n',
+    'utf8'
+  );
+  const prioNotice = tgc.runHook(['--post-read'], {
+    session_id: 'sess-derived-99',
+    agent_id: 'agent-prio',
+    transcript_path: parentTr,
+    cwd: fx.ws,
+    tool_use_id: 'toolu_prio_1',
+    tool_input: { file_path: f1 },
+    tool_response: { content: 'alpha\n' },
+  });
+  assertPostToolNotice(prioNotice, 'agent-agent-prio.jsonl probed before agent-prio.jsonl');
+  assert.match(prioNotice.hookSpecificOutput.additionalContext, /~148K tokens \(stage-split threshold: 135K\)/);
+
+  // Symlink guard also applies to already-prefixed agent-sympref.jsonl fallback
+  const symPrefCandidate = path.join(derivedSubDir, 'agent-sympref.jsonl');
+  fs.copyFileSync(externalHighTr, symPrefCandidate);
+  const symPrefFs = {
+    ...fs,
+    lstatSync(p, options) {
+      const st = fs.lstatSync(p, options);
+      if (path.resolve(String(p)) === path.resolve(symPrefCandidate)) {
+        return {
+          ...st,
+          isSymbolicLink: () => true,
+          isFile: () => false,
+          isDirectory: () => false,
+        };
+      }
+      return st;
+    },
+  };
+  assert.deepEqual(
+    tgc.runHook(
+      ['--post-read'],
+      {
+        session_id: 'sess-derived-99',
+        agent_id: 'agent-sympref',
+        transcript_path: parentTr,
+        cwd: fx.ws,
+        tool_use_id: 'toolu_sympref_1',
+        tool_input: { file_path: f1 },
+        tool_response: { content: 'alpha\n' },
+      },
+      { fs: symPrefFs }
+    ),
+    {},
+    'Symlinked agent-<id>.jsonl fallback must be rejected'
+  );
+});

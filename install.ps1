@@ -163,14 +163,18 @@ function Get-InstalledPluginStatus {
     if ([string]::IsNullOrWhiteSpace($raw)) {
         return @{ Installed = $false; TotalCount = 0; Entry = $null }
     }
-    $parsed = $raw | ConvertFrom-Json
-    $items = if ($parsed -is [System.Collections.IEnumerable] -and $parsed -isnot [string] -and $null -eq $parsed.PSObject.Properties['plugins']) {
-        @($parsed)
-    } elseif ($null -ne $parsed.PSObject.Properties['plugins']) {
-        @($parsed.plugins)
-    } else {
-        @($parsed)
-    }
+    $parsed = $raw | ConvertFrom-Json -NoEnumerate
+    $items = @(
+        if ($null -eq $parsed) {
+            @()
+        } elseif ($parsed -is [System.Collections.IEnumerable] -and $parsed -isnot [string] -and $null -eq $parsed.PSObject.Properties['plugins']) {
+            @($parsed)
+        } elseif ($null -ne $parsed.PSObject.Properties['plugins']) {
+            if ($null -eq $parsed.plugins) { @() } else { @($parsed.plugins) }
+        } else {
+            @($parsed)
+        }
+    )
 
     $match = $null
     foreach ($item in $items) {
@@ -192,21 +196,93 @@ function Get-InstalledPluginStatus {
     }
 }
 
+function Format-CmdArgument {
+    param([string]$Value)
+    if ($null -eq $Value) {
+        return '""'
+    }
+    if ($Value -match "[\r\n\0]") {
+        throw 'Refusing to invoke Windows batch command with CR/LF/NUL control characters in argument.'
+    }
+    $escaped = [regex]::Replace($Value, '(\\*)(?=["%]|$)', '$1$1')
+    $escaped = $escaped.Replace('"', '""')
+    $escaped = $escaped.Replace('%', '"^%"')
+    return "`"$escaped`""
+}
+
 function Invoke-NativeCommandSeparated {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
-        [Parameter(Mandatory = $true)][string[]]$Arguments
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Arguments
     )
+    if ($FilePath -match "[\r\n\0]") {
+        throw 'Refusing to invoke command with CR/LF/NUL control characters in FilePath.'
+    }
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $FilePath
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
     $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-    foreach ($arg in $Arguments) {
-        [void]$psi.ArgumentList.Add($arg)
+
+    $ext = [System.IO.Path]::GetExtension($FilePath)
+    if ($ext -ieq '.ps1') {
+        $pwshPath = $null
+        try {
+            $procPath = (Get-Process -Id $PID -ErrorAction SilentlyContinue).Path
+            if (-not [string]::IsNullOrWhiteSpace($procPath) -and (Split-Path -Path $procPath -Leaf) -like 'pwsh*') {
+                $pwshPath = $procPath
+            }
+        } catch {
+            $pwshPath = $null
+        }
+        if ([string]::IsNullOrWhiteSpace($pwshPath)) {
+            $pwshCmd = Get-Command 'pwsh' -ErrorAction SilentlyContinue
+            if ($null -ne $pwshCmd -and $pwshCmd.Source) {
+                $pwshPath = $pwshCmd.Source
+            } else {
+                throw 'Could not locate pwsh executable to run .ps1 command.'
+            }
+        }
+        $psi.FileName = $pwshPath
+        [void]$psi.ArgumentList.Add('-NoProfile')
+        if ($IsWindows) {
+            $procPolicy = [string](Get-ExecutionPolicy -Scope Process)
+            if ($procPolicy -eq 'Bypass' -or $procPolicy -eq 'Unrestricted') {
+                [void]$psi.ArgumentList.Add('-ExecutionPolicy')
+                [void]$psi.ArgumentList.Add($procPolicy)
+            }
+        }
+        [void]$psi.ArgumentList.Add('-File')
+        [void]$psi.ArgumentList.Add($FilePath)
+        foreach ($arg in $Arguments) {
+            [void]$psi.ArgumentList.Add($arg)
+        }
+    } elseif ($IsWindows -and ($ext -ieq '.cmd' -or $ext -ieq '.bat')) {
+        if ($FilePath.Contains('"')) {
+            throw 'Refusing to invoke Windows batch command with embedded double quote in FilePath.'
+        }
+        $comSpec = if (-not [string]::IsNullOrWhiteSpace($env:ComSpec)) {
+            $env:ComSpec
+        } elseif (-not [string]::IsNullOrWhiteSpace($env:SystemRoot)) {
+            Join-Path $env:SystemRoot 'System32\cmd.exe'
+        } else {
+            'cmd.exe'
+        }
+        $cmdParts = [System.Collections.Generic.List[string]]::new()
+        $cmdParts.Add('"' + $FilePath.Replace('%', '"^%"') + '"')
+        foreach ($arg in $Arguments) {
+            $cmdParts.Add((Format-CmdArgument -Value $arg))
+        }
+        $innerCmd = $cmdParts -join ' '
+        $psi.FileName = $comSpec
+        $psi.Arguments = "/d /v:off /s /c `"$innerCmd`""
+    } else {
+        $psi.FileName = $FilePath
+        foreach ($arg in $Arguments) {
+            [void]$psi.ArgumentList.Add($arg)
+        }
     }
 
     $proc = [System.Diagnostics.Process]::new()
@@ -238,14 +314,18 @@ function Get-InstalledClaudePluginStatus {
     if ([string]::IsNullOrWhiteSpace($res.StdOut)) {
         return @{ Installed = $false; TotalCount = 0; Entry = $null; Matches = @() }
     }
-    $parsed = $res.StdOut | ConvertFrom-Json
-    $items = if ($parsed -is [System.Collections.IEnumerable] -and $parsed -isnot [string] -and $null -eq $parsed.PSObject.Properties['plugins']) {
-        @($parsed)
-    } elseif ($null -ne $parsed.PSObject.Properties['plugins']) {
-        @($parsed.plugins)
-    } else {
-        @($parsed)
-    }
+    $parsed = $res.StdOut | ConvertFrom-Json -NoEnumerate
+    $items = @(
+        if ($null -eq $parsed) {
+            @()
+        } elseif ($parsed -is [System.Collections.IEnumerable] -and $parsed -isnot [string] -and $null -eq $parsed.PSObject.Properties['plugins']) {
+            @($parsed)
+        } elseif ($null -ne $parsed.PSObject.Properties['plugins']) {
+            if ($null -eq $parsed.plugins) { @() } else { @($parsed.plugins) }
+        } else {
+            @($parsed)
+        }
+    )
 
     $matchesList = [System.Collections.Generic.List[object]]::new()
     foreach ($item in $items) {

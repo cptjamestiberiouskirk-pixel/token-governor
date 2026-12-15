@@ -485,7 +485,7 @@ function buildReadDescriptor(realTarget, offsetInfo, limitInfo, pagesInfo, sha25
   };
 }
 
-function resolveTranscriptSelection(payload, platform = process.platform) {
+function resolveStateAnchor(payload) {
   const isSubagent = isSubagentPayload(payload);
   const rawMain =
     isObj(payload) && typeof payload.transcript_path === 'string'
@@ -495,6 +495,68 @@ function resolveTranscriptSelection(payload, platform = process.platform) {
     isSubagent && typeof payload.agent_transcript_path === 'string'
       ? stripOuterQuotes(payload.agent_transcript_path.trim())
       : '';
+  const agentId = isSubagent ? String(payload.agent_id).trim() : '';
+  return {
+    isSubagent,
+    rawMain,
+    rawAgent,
+    agentId,
+    stateAnchorPath: isSubagent && rawAgent.length > 0 ? rawAgent : rawMain,
+  };
+}
+
+function deriveSubagentTranscriptPath(rawMain, payload, agentId, fsImpl = fs, platform = process.platform) {
+  const cleanAgent = cleanTokenId(agentId);
+  if (!rawMain || !cleanAgent) return '';
+  if (cleanAgent === '.' || cleanAgent === '..' || /[\\/]/.test(cleanAgent)) return '';
+  if (!isSafeLocalPath(rawMain, platform)) return '';
+
+  const pMod = platform === 'win32' ? path.win32 : path.posix;
+  const resolvedMain = pMod.resolve(rawMain);
+  const mainDir = pMod.dirname(resolvedMain);
+  const mainBase = pMod.basename(resolvedMain);
+
+  let sessionStem = '';
+  if (/\.jsonl$/i.test(mainBase)) {
+    sessionStem = mainBase.slice(0, -'.jsonl'.length);
+  } else {
+    const cleanSid = cleanTokenId(
+      isObj(payload) && typeof payload.session_id === 'string' ? payload.session_id.trim() : ''
+    );
+    if (cleanSid && cleanSid !== '.' && cleanSid !== '..' && !/[\\/]/.test(cleanSid)) {
+      sessionStem = cleanSid;
+    }
+  }
+
+  if (!sessionStem || sessionStem === '.' || sessionStem === '..' || /[\\/]/.test(sessionStem)) {
+    return '';
+  }
+
+  const candidateNames = [`agent-${cleanAgent}.jsonl`];
+  if (cleanAgent.startsWith('agent-')) {
+    candidateNames.push(`${cleanAgent}.jsonl`);
+  }
+
+  for (const fileName of candidateNames) {
+    const candidate = pMod.join(mainDir, sessionStem, 'subagents', fileName);
+    if (!isSafeLocalPath(candidate, platform)) continue;
+    if (!hasNoReparseDirChain(pMod.dirname(candidate), true, fsImpl, platform)) return '';
+
+    try {
+      const st = fsImpl.lstatSync(candidate, { bigint: true });
+      if (st.isSymbolicLink() || !st.isFile()) return '';
+      return candidate;
+    } catch (e) {
+      if (e && e.code === 'ENOENT') continue;
+      return '';
+    }
+  }
+
+  return '';
+}
+
+function resolveTranscriptSelection(payload, platform = process.platform, fsImpl = fs) {
+  const { isSubagent, rawMain, rawAgent, agentId, stateAnchorPath } = resolveStateAnchor(payload);
 
   if (isSubagent && rawAgent.length > 0) {
     let isDedicated = true;
@@ -510,29 +572,45 @@ function resolveTranscriptSelection(payload, platform = process.platform) {
     return {
       isSubagent: true,
       transcriptPath: rawAgent,
+      stateAnchorPath,
       hasDedicatedAgentTranscript: isDedicated,
       sidechainMode: isDedicated ? 'dedicated_subagent' : 'shared_subagent',
-      agentId: String(payload.agent_id).trim(),
+      agentId,
     };
+  }
+
+  if (isSubagent && rawMain.length > 0) {
+    const derived = deriveSubagentTranscriptPath(rawMain, payload, agentId, fsImpl, platform);
+    if (derived) {
+      return {
+        isSubagent: true,
+        transcriptPath: derived,
+        stateAnchorPath,
+        hasDedicatedAgentTranscript: true,
+        sidechainMode: 'dedicated_subagent',
+        agentId,
+      };
+    }
   }
 
   return {
     isSubagent,
     transcriptPath: rawMain,
+    stateAnchorPath,
     hasDedicatedAgentTranscript: false,
     sidechainMode: isSubagent ? 'shared_subagent' : 'coordinator',
-    agentId: isSubagent ? String(payload.agent_id).trim() : '',
+    agentId,
   };
 }
 
 function resolveSessionKey(payload, hasExplicitStateDir, platform = process.platform) {
-  const trSel = resolveTranscriptSelection(payload, platform);
+  const anchor = resolveStateAnchor(payload);
   let baseId = cleanTokenId(payload.session_id);
   if (!baseId) {
     if (typeof payload.session_id === 'string' && payload.session_id.trim().length > 0 && payload.session_id.length <= 512) {
       baseId = 'sid-' + crypto.createHash('sha256').update(payload.session_id.trim()).digest('hex').slice(0, 24);
-    } else if (trSel.transcriptPath.length > 0) {
-      const cleanedTr = trSel.transcriptPath;
+    } else if (anchor.stateAnchorPath.length > 0) {
+      const cleanedTr = anchor.stateAnchorPath;
       const normTr = isSafeLocalPath(cleanedTr, platform)
         ? normalizeComparePath(cleanedTr, platform)
         : cleanedTr;
@@ -544,11 +622,11 @@ function resolveSessionKey(payload, hasExplicitStateDir, platform = process.plat
     }
   }
 
-  if (!trSel.isSubagent) {
+  if (!anchor.isSubagent) {
     return baseId;
   }
 
-  const rawAgent = trSel.agentId;
+  const rawAgent = anchor.agentId;
   const cleanAgent = cleanTokenId(rawAgent);
   const agentSuffix =
     cleanAgent && baseId.length + cleanAgent.length <= 80
@@ -579,8 +657,8 @@ function resolveStateInfo(payload, opts = {}) {
     if (!hasNoReparseDirChain(explicitDir, false, fsImpl, platform)) return null;
     stateDir = pMod.resolve(explicitDir);
   } else {
-    const trSel = resolveTranscriptSelection(payload, platform);
-    const rawTr = trSel.transcriptPath;
+    const anchor = resolveStateAnchor(payload);
+    const rawTr = anchor.stateAnchorPath;
     if (!isSafeLocalPath(rawTr, platform)) return null;
     const resolvedTr = pMod.resolve(rawTr);
     const parentDir = pMod.dirname(resolvedTr);
@@ -1198,7 +1276,7 @@ function handlePreRead(payload, opts = {}) {
     }
 
     const stateInfo = resolveStateInfo(payload, opts);
-    const trSel = resolveTranscriptSelection(payload, platform);
+    const trSel = resolveTranscriptSelection(payload, platform, fsImpl);
     const tail =
       stateInfo && trSel.transcriptPath.length > 0
         ? scanTranscriptTail(trSel.transcriptPath, {
@@ -1385,10 +1463,11 @@ function handlePostRead(payload, opts = {}) {
   const platform = opts.platform || process.platform;
   const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
   const isErr = isToolResponseError(payload);
-  const trSel = resolveTranscriptSelection(payload, platform);
 
   const stateInfo = resolveStateInfo(payload, opts);
   if (!stateInfo) return {};
+
+  const trSel = resolveTranscriptSelection(payload, platform, fsImpl);
 
   const tail =
     trSel.isSubagent && trSel.transcriptPath.length > 0
@@ -1419,10 +1498,6 @@ function handlePostRead(payload, opts = {}) {
         shouldSave = true;
       }
 
-      if (pruneExpiredPendingInPlace(state.entries, nowMs)) {
-        shouldSave = true;
-      }
-
       if (isErr) {
         let removedById = false;
         if (toolUseId) {
@@ -1443,22 +1518,73 @@ function handlePostRead(payload, opts = {}) {
         }
       } else {
         let promotedKey = '';
+        let matchedPendingById = false;
+        let matchedPendingMismatch = false;
         if (toolUseId) {
+          const matchingPendingKeys = [];
           const keys = Object.keys(state.entries);
           for (let i = keys.length - 1; i >= 0; i--) {
             const k = keys[i];
             const entry = state.entries[k];
             if (entry.status === 'pending' && entry.toolUseId === toolUseId) {
+              matchingPendingKeys.push(k);
+            }
+          }
+          if (matchingPendingKeys.length > 0) {
+            matchedPendingById = true;
+            const desc = getFallbackDesc();
+            const matchKey = desc ? matchingPendingKeys.find(k => k === desc.key) : '';
+            if (matchKey) {
+              const entry = state.entries[matchKey];
               entry.status = 'confirmed';
               entry.tsMs = nowMs;
-              promotedKey = k;
+              promotedKey = matchKey;
               shouldSave = true;
-              break;
+              for (const k of matchingPendingKeys) {
+                if (k !== matchKey) {
+                  delete state.entries[k];
+                }
+              }
+            } else {
+              matchedPendingMismatch = true;
+              for (const k of matchingPendingKeys) {
+                delete state.entries[k];
+                shouldSave = true;
+              }
+              if (desc && evictSupersededGenerationsInPlace(state.entries, desc.key)) {
+                shouldSave = true;
+              }
+            }
+          }
+        } else {
+          const desc = getFallbackDesc();
+          if (desc) {
+            const mismatchedPendingKeys = [];
+            for (const [k, entry] of Object.entries(state.entries)) {
+              if (
+                entry.status === 'pending' &&
+                entry.toolUseId === '' &&
+                k.length === 40 &&
+                k.slice(0, 12) === desc.fileId &&
+                k.slice(12, 24) !== desc.shaPrefix
+              ) {
+                mismatchedPendingKeys.push(k);
+              }
+            }
+            if (mismatchedPendingKeys.length > 0) {
+              matchedPendingMismatch = true;
+              for (const k of mismatchedPendingKeys) {
+                delete state.entries[k];
+                shouldSave = true;
+              }
+              if (evictSupersededGenerationsInPlace(state.entries, desc.key)) {
+                shouldSave = true;
+              }
             }
           }
         }
 
-        if (!promotedKey) {
+        if (!promotedKey && !matchedPendingById && !matchedPendingMismatch) {
           const desc = getFallbackDesc();
           if (desc) {
             delete state.entries[desc.key];
@@ -1477,6 +1603,10 @@ function handlePostRead(payload, opts = {}) {
           evictSupersededGenerationsInPlace(state.entries, promotedKey);
           trimEntriesInPlace(state.entries, MAX_LEDGER_ENTRIES);
         }
+      }
+
+      if (pruneExpiredPendingInPlace(state.entries, nowMs)) {
+        shouldSave = true;
       }
 
       let message = '';
@@ -1525,7 +1655,7 @@ function handlePreCompact(payload, opts = {}) {
   const stateInfo = resolveStateInfo(payload, opts);
   if (!stateInfo) return {};
 
-  const trSel = resolveTranscriptSelection(payload, platform);
+  const trSel = resolveTranscriptSelection(payload, platform, fsImpl);
   const tail =
     trSel.transcriptPath.length > 0
       ? scanTranscriptTail(trSel.transcriptPath, {
@@ -1565,7 +1695,7 @@ function handleUserPromptSubmit(payload, opts = {}) {
   const stateInfo = resolveStateInfo(payload, opts);
   if (!stateInfo) return {};
 
-  const trSel = resolveTranscriptSelection(payload, platform);
+  const trSel = resolveTranscriptSelection(payload, platform, fsImpl);
   if (trSel.transcriptPath.length === 0) return {};
 
   const tail = scanTranscriptTail(trSel.transcriptPath, {
