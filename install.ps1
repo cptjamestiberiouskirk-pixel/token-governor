@@ -3,7 +3,9 @@
 param(
     [switch]$Check,
     [switch]$Install,
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    [switch]$InstallClaude,
+    [switch]$UninstallClaude
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,26 +13,54 @@ $ErrorActionPreference = 'Stop'
 if ($Install -and $Uninstall) {
     throw 'Pass either -Install or -Uninstall, not both.'
 }
+if ($InstallClaude -and $UninstallClaude) {
+    throw 'Pass either -InstallClaude or -UninstallClaude, not both.'
+}
+if (($Install -or $InstallClaude) -and ($Uninstall -or $UninstallClaude)) {
+    throw 'Do not combine install and uninstall switches in the same invocation.'
+}
 
-if (-not $Check -and -not $Install -and -not $Uninstall) {
+if (-not $Check -and -not $Install -and -not $Uninstall -and -not $InstallClaude -and -not $UninstallClaude) {
     $Check = $true
 }
 
 $RepoRoot = $PSScriptRoot
 $PluginDir = Join-Path $RepoRoot 'plugins\token-governor'
+$ClaudePluginDir = Join-Path $RepoRoot 'plugins\token-governor-claude'
 $TestFile = Join-Path $RepoRoot 'tests\token-governor.test.js'
+$ClaudeTestFile = Join-Path $RepoRoot 'tests\token-governor-claude.test.js'
 $GlobalPluginsDir = Join-Path $HOME '.gemini\config\plugins'
 
 function Resolve-AgyPath {
+    param([switch]$Optional)
     $cmd = Get-Command 'agy' -ErrorAction SilentlyContinue
     if ($null -ne $cmd -and $cmd.Source) {
         return $cmd.Source
     }
     $fallback = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
+    if ($fallback -and (Test-Path -LiteralPath $fallback)) {
+        return $fallback
+    }
+    if ($Optional) {
+        return $null
+    }
+    throw 'Could not locate agy CLI on PATH or at %LOCALAPPDATA%\agy\bin\agy.exe.'
+}
+
+function Resolve-ClaudePath {
+    param([switch]$Required)
+    $cmd = Get-Command 'claude' -ErrorAction SilentlyContinue
+    if ($null -ne $cmd -and $cmd.Source) {
+        return $cmd.Source
+    }
+    $fallback = Join-Path $HOME '.local\bin\claude.exe'
     if (Test-Path -LiteralPath $fallback) {
         return $fallback
     }
-    throw 'Could not locate agy CLI on PATH or at %LOCALAPPDATA%\agy\bin\agy.exe.'
+    if ($Required) {
+        throw 'Could not locate claude CLI on PATH or at ~/.local/bin/claude.exe.'
+    }
+    return $null
 }
 
 function Resolve-NodePath {
@@ -133,14 +163,18 @@ function Get-InstalledPluginStatus {
     if ([string]::IsNullOrWhiteSpace($raw)) {
         return @{ Installed = $false; TotalCount = 0; Entry = $null }
     }
-    $parsed = $raw | ConvertFrom-Json
-    $items = if ($parsed -is [System.Collections.IEnumerable] -and $parsed -isnot [string] -and $null -eq $parsed.PSObject.Properties['plugins']) {
-        @($parsed)
-    } elseif ($null -ne $parsed.PSObject.Properties['plugins']) {
-        @($parsed.plugins)
-    } else {
-        @($parsed)
-    }
+    $parsed = $raw | ConvertFrom-Json -NoEnumerate
+    $items = @(
+        if ($null -eq $parsed) {
+            @()
+        } elseif ($parsed -is [System.Collections.IEnumerable] -and $parsed -isnot [string] -and $null -eq $parsed.PSObject.Properties['plugins']) {
+            @($parsed)
+        } elseif ($null -ne $parsed.PSObject.Properties['plugins']) {
+            if ($null -eq $parsed.plugins) { @() } else { @($parsed.plugins) }
+        } else {
+            @($parsed)
+        }
+    )
 
     $match = $null
     foreach ($item in $items) {
@@ -162,49 +196,643 @@ function Get-InstalledPluginStatus {
     }
 }
 
+function Format-CmdArgument {
+    param([string]$Value)
+    if ($null -eq $Value) {
+        return '""'
+    }
+    if ($Value -match "[\r\n\0]") {
+        throw 'Refusing to invoke Windows batch command with CR/LF/NUL control characters in argument.'
+    }
+    $escaped = [regex]::Replace($Value, '(\\*)(?=["%]|$)', '$1$1')
+    $escaped = $escaped.Replace('"', '""')
+    $escaped = $escaped.Replace('%', '"^%"')
+    return "`"$escaped`""
+}
+
+function Invoke-NativeCommandSeparated {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Arguments,
+        [string]$WorkingDirectory = ''
+    )
+    if ($FilePath -match "[\r\n\0]") {
+        throw 'Refusing to invoke command with CR/LF/NUL control characters in FilePath.'
+    }
+    if ($WorkingDirectory -match "[\r\n\0]") {
+        throw 'Refusing to invoke command with CR/LF/NUL control characters in WorkingDirectory.'
+    }
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
+        $resolvedWorkingDir = $WorkingDirectory
+        if ($IsWindows -and $resolvedWorkingDir -match '^\\\\\?\\([A-Za-z]:(?:\\.*)?)$') {
+            $resolvedWorkingDir = $Matches[1]
+        }
+        $psi.WorkingDirectory = $resolvedWorkingDir
+    }
+
+    $ext = [System.IO.Path]::GetExtension($FilePath)
+    if ($ext -ieq '.ps1') {
+        $pwshPath = $null
+        try {
+            $procPath = (Get-Process -Id $PID -ErrorAction SilentlyContinue).Path
+            if (-not [string]::IsNullOrWhiteSpace($procPath) -and (Split-Path -Path $procPath -Leaf) -like 'pwsh*') {
+                $pwshPath = $procPath
+            }
+        } catch {
+            $pwshPath = $null
+        }
+        if ([string]::IsNullOrWhiteSpace($pwshPath)) {
+            $pwshCmd = Get-Command 'pwsh' -ErrorAction SilentlyContinue
+            if ($null -ne $pwshCmd -and $pwshCmd.Source) {
+                $pwshPath = $pwshCmd.Source
+            } else {
+                throw 'Could not locate pwsh executable to run .ps1 command.'
+            }
+        }
+        $psi.FileName = $pwshPath
+        [void]$psi.ArgumentList.Add('-NoProfile')
+        if ($IsWindows) {
+            $procPolicy = [string](Get-ExecutionPolicy -Scope Process)
+            if ($procPolicy -eq 'Bypass' -or $procPolicy -eq 'Unrestricted') {
+                [void]$psi.ArgumentList.Add('-ExecutionPolicy')
+                [void]$psi.ArgumentList.Add($procPolicy)
+            }
+        }
+        [void]$psi.ArgumentList.Add('-File')
+        [void]$psi.ArgumentList.Add($FilePath)
+        foreach ($arg in $Arguments) {
+            [void]$psi.ArgumentList.Add($arg)
+        }
+    } elseif ($IsWindows -and ($ext -ieq '.cmd' -or $ext -ieq '.bat')) {
+        if ($FilePath.Contains('"')) {
+            throw 'Refusing to invoke Windows batch command with embedded double quote in FilePath.'
+        }
+        $comSpec = if (-not [string]::IsNullOrWhiteSpace($env:ComSpec)) {
+            $env:ComSpec
+        } elseif (-not [string]::IsNullOrWhiteSpace($env:SystemRoot)) {
+            Join-Path $env:SystemRoot 'System32\cmd.exe'
+        } else {
+            'cmd.exe'
+        }
+        $cmdParts = [System.Collections.Generic.List[string]]::new()
+        $cmdParts.Add('"' + $FilePath.Replace('%', '"^%"') + '"')
+        foreach ($arg in $Arguments) {
+            $cmdParts.Add((Format-CmdArgument -Value $arg))
+        }
+        $innerCmd = $cmdParts -join ' '
+        $psi.FileName = $comSpec
+        $psi.Arguments = "/d /v:off /s /c `"$innerCmd`""
+    } else {
+        $psi.FileName = $FilePath
+        foreach ($arg in $Arguments) {
+            [void]$psi.ArgumentList.Add($arg)
+        }
+    }
+
+    $proc = [System.Diagnostics.Process]::new()
+    $proc.StartInfo = $psi
+    try {
+        [void]$proc.Start()
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        $stdout = $outTask.GetAwaiter().GetResult()
+        $stderr = $errTask.GetAwaiter().GetResult()
+        return @{
+            ExitCode = $proc.ExitCode
+            StdOut   = if ($null -ne $stdout) { $stdout.Trim() } else { '' }
+            StdErr   = if ($null -ne $stderr) { $stderr.Trim() } else { '' }
+        }
+    } finally {
+        $proc.Dispose()
+    }
+}
+
+function Get-InstalledClaudePluginStatus {
+    param([string]$ClaudeExe)
+    $res = Invoke-NativeCommandSeparated -FilePath $ClaudeExe -Arguments @('plugin', 'list', '--json')
+    if ($res.ExitCode -ne 0) {
+        $detail = (@($res.StdErr, $res.StdOut) | Where-Object { $_ }) -join ' '
+        throw "claude plugin list --json failed (exit $($res.ExitCode)): $detail"
+    }
+    if ([string]::IsNullOrWhiteSpace($res.StdOut)) {
+        return @{ Installed = $false; TotalCount = 0; Entry = $null; Matches = @() }
+    }
+    $parsed = $res.StdOut | ConvertFrom-Json -NoEnumerate
+    $items = @(
+        if ($null -eq $parsed) {
+            @()
+        } elseif ($parsed -is [System.Collections.IEnumerable] -and $parsed -isnot [string] -and $null -eq $parsed.PSObject.Properties['plugins']) {
+            @($parsed)
+        } elseif ($null -ne $parsed.PSObject.Properties['plugins']) {
+            if ($null -eq $parsed.plugins) { @() } else { @($parsed.plugins) }
+        } else {
+            @($parsed)
+        }
+    )
+
+    $matchesList = [System.Collections.Generic.List[object]]::new()
+    foreach ($item in $items) {
+        if ($null -eq $item) { continue }
+        $itemName = if ($null -ne $item.PSObject.Properties['name']) { [string]$item.name } else { '' }
+        $itemId = if ($null -ne $item.PSObject.Properties['id']) { [string]$item.id } else { '' }
+        if (
+            $itemName -eq 'token-governor' -or
+            $itemId -eq 'token-governor' -or
+            $itemId -eq 'token-governor@token-governor' -or
+            $itemName -eq 'token-governor@token-governor' -or
+            $itemId.StartsWith('token-governor@', [System.StringComparison]::Ordinal)
+        ) {
+            $matchesList.Add($item)
+        }
+    }
+
+    $match = if ($matchesList.Count -gt 0) { $matchesList[0] } else { $null }
+    return @{
+        Installed  = ($null -ne $match)
+        TotalCount = $items.Count
+        Entry      = $match
+        Matches    = @($matchesList)
+    }
+}
+
+function Get-NormalizedProjectPathKey {
+    param([string]$ProjectPath)
+    if ([string]::IsNullOrWhiteSpace($ProjectPath)) {
+        return ''
+    }
+    $trimmed = $ProjectPath.Trim()
+    if ($IsWindows -and $trimmed -match '^\\\\\?\\([A-Za-z]:(?:\\.*)?)$') {
+        $trimmed = $Matches[1]
+    }
+    try {
+        $full = [System.IO.Path]::GetFullPath($trimmed)
+    } catch {
+        $full = $trimmed
+    }
+    if ($IsWindows -and $full -match '^\\\\\?\\([A-Za-z]:(?:\\.*)?)$') {
+        $full = $Matches[1]
+    }
+    $root = ''
+    try {
+        $root = [System.IO.Path]::GetPathRoot($full)
+    } catch {
+        $root = ''
+    }
+    if (-not [string]::IsNullOrEmpty($root) -and $full.Length -gt $root.Length) {
+        $full = $full.TrimEnd('\', '/')
+    }
+    if ($IsWindows) {
+        return $full.ToLowerInvariant()
+    }
+    return $full
+}
+
+function Get-SkippedClaudeEntryKey {
+    param(
+        [string]$Id,
+        [string]$Scope,
+        [string]$RawProjectPath
+    )
+    $normId = if ([string]::IsNullOrWhiteSpace($Id)) { 'token-governor@token-governor' } else { $Id.Trim() }
+    $normScope = if ([string]::IsNullOrWhiteSpace($Scope)) { '' } else { $Scope.Trim().ToLowerInvariant() }
+    $normRawPath = if ([string]::IsNullOrWhiteSpace($RawProjectPath)) { '' } else { $RawProjectPath.Trim() }
+    if ($IsWindows) {
+        $normRawPath = $normRawPath.ToLowerInvariant()
+    }
+    return "$normId|$normScope|$normRawPath"
+}
+
+function Get-ClaudePluginEntryDescriptors {
+    param(
+        [AllowEmptyCollection()][object[]]$Entries = @()
+    )
+    $result = [System.Collections.Generic.List[object]]::new()
+    foreach ($entry in @($Entries)) {
+        if ($null -eq $entry) { continue }
+        $entryId = if ($null -ne $entry.PSObject.Properties['id'] -and -not [string]::IsNullOrWhiteSpace([string]$entry.id)) {
+            ([string]$entry.id).Trim()
+        } else {
+            'token-governor@token-governor'
+        }
+        $entryScope = if ($null -ne $entry.PSObject.Properties['scope'] -and -not [string]::IsNullOrWhiteSpace([string]$entry.scope)) {
+            ([string]$entry.scope).Trim().ToLowerInvariant()
+        } else {
+            ''
+        }
+        $rawProjectPath = ''
+        if (
+            $entryScope -in @('project', 'local') -and
+            $null -ne $entry.PSObject.Properties['projectPath'] -and
+            -not [string]::IsNullOrWhiteSpace([string]$entry.projectPath)
+        ) {
+            $rawProjectPath = ([string]$entry.projectPath).Trim()
+        }
+        $workingDir = ''
+        $normProjectPath = ''
+        $missingProjectPath = $false
+        if (-not [string]::IsNullOrWhiteSpace($rawProjectPath)) {
+            $hasControlChars = ($rawProjectPath -match "[\r\n\0]")
+            if (-not $hasControlChars) {
+                try {
+                    $candidatePath = $rawProjectPath
+                    if ($IsWindows -and $candidatePath -match '^\\\\\?\\([A-Za-z]:\\.*)$') {
+                        $candidatePath = $Matches[1]
+                    }
+                    if (Test-Path -LiteralPath $candidatePath -PathType Container) {
+                        $workingDir = (Get-Item -LiteralPath $candidatePath -Force).FullName
+                        if ($IsWindows -and $workingDir -match '^\\\\\?\\([A-Za-z]:\\.*)$') {
+                            $workingDir = $Matches[1]
+                        }
+                        $workingDir = [System.IO.Path]::GetFullPath($workingDir)
+                        if ($IsWindows -and $workingDir -match '^\\\\\?\\([A-Za-z]:\\.*)$') {
+                            $workingDir = $Matches[1]
+                        }
+                        $normProjectPath = Get-NormalizedProjectPathKey -ProjectPath $workingDir
+                    }
+                } catch {
+                    $workingDir = ''
+                    $normProjectPath = ''
+                }
+            }
+            if ([string]::IsNullOrWhiteSpace($workingDir)) {
+                $missingProjectPath = $true
+                Write-Warning "Claude Code plugin '$entryId' (scope '$entryScope') references missing or invalid projectPath '$rawProjectPath'; skipping entry (will not fall back to current directory)."
+            }
+        }
+        $result.Add(@{
+            Id                    = $entryId
+            Scope                 = $entryScope
+            RawProjectPath        = $rawProjectPath
+            ProjectPath           = $workingDir
+            WorkingDirectory      = $workingDir
+            NormalizedProjectPath = $normProjectPath
+            MissingProjectPath    = $missingProjectPath
+        })
+    }
+    return $result.ToArray()
+}
+
+function Invoke-ClaudePluginUninstall {
+    param(
+        [Parameter(Mandatory = $true)][string]$ClaudeExe
+    )
+    $cPre = Get-InstalledClaudePluginStatus -ClaudeExe $ClaudeExe
+    $skippedEntryKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $skippedCount = 0
+    if ($cPre.Installed) {
+        $entriesToRemove = if ($cPre.Matches -and $cPre.Matches.Count -gt 0) { @($cPre.Matches) } else { @($cPre.Entry) }
+        $descriptors = @(Get-ClaudePluginEntryDescriptors -Entries $entriesToRemove)
+        $seenUninstall = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($desc in $descriptors) {
+            if ($desc.MissingProjectPath) {
+                $skippedCount++
+                [void]$skippedEntryKeys.Add((Get-SkippedClaudeEntryKey -Id $desc.Id -Scope $desc.Scope -RawProjectPath $desc.RawProjectPath))
+                continue
+            }
+            $uninstallKey = "$($desc.Id)|$($desc.Scope)|$($desc.NormalizedProjectPath)"
+            if (-not $seenUninstall.Add($uninstallKey)) {
+                continue
+            }
+            $scopeLabel = if ($desc.Scope) { " (scope: $($desc.Scope))" } else { '' }
+            Write-Host "[INFO] Uninstalling Claude Code plugin: $($desc.Id)$scopeLabel"
+            $unArgs = @('plugin', 'uninstall', $desc.Id)
+            if (-not [string]::IsNullOrWhiteSpace($desc.Scope)) {
+                $unArgs += @('--scope', $desc.Scope)
+            }
+            $unRes = Invoke-NativeCommandSeparated -FilePath $ClaudeExe -Arguments $unArgs -WorkingDirectory $desc.WorkingDirectory
+            if ($unRes.ExitCode -ne 0) {
+                $unDetail = (@($unRes.StdErr, $unRes.StdOut) | Where-Object { $_ }) -join ' '
+                throw "claude $($unArgs -join ' ') failed (exit $($unRes.ExitCode)): $unDetail"
+            }
+        }
+    } else {
+        Write-Host '[INFO] Claude Code plugin token-governor is already absent.'
+    }
+    $cPost = Get-InstalledClaudePluginStatus -ClaudeExe $ClaudeExe
+    if ($cPost.Installed) {
+        $postRawEntries = if ($cPost.Matches -and $cPost.Matches.Count -gt 0) { @($cPost.Matches) } else { @($cPost.Entry) }
+        $remainingUnexpected = [System.Collections.Generic.List[object]]::new()
+        foreach ($entry in $postRawEntries) {
+            if ($null -eq $entry) { continue }
+            $postId = if ($null -ne $entry.PSObject.Properties['id'] -and -not [string]::IsNullOrWhiteSpace([string]$entry.id)) {
+                ([string]$entry.id).Trim()
+            } else {
+                'token-governor@token-governor'
+            }
+            $postScope = if ($null -ne $entry.PSObject.Properties['scope'] -and -not [string]::IsNullOrWhiteSpace([string]$entry.scope)) {
+                ([string]$entry.scope).Trim().ToLowerInvariant()
+            } else {
+                ''
+            }
+            $postRawProjectPath = if (
+                $postScope -in @('project', 'local') -and
+                $null -ne $entry.PSObject.Properties['projectPath'] -and
+                -not [string]::IsNullOrWhiteSpace([string]$entry.projectPath)
+            ) {
+                ([string]$entry.projectPath).Trim()
+            } else {
+                ''
+            }
+            if ($skippedEntryKeys.Count -gt 0) {
+                $postSkipKey = Get-SkippedClaudeEntryKey -Id $postId -Scope $postScope -RawProjectPath $postRawProjectPath
+                if ($skippedEntryKeys.Contains($postSkipKey)) {
+                    continue
+                }
+            }
+            $remainingUnexpected.Add($entry)
+        }
+        if ($remainingUnexpected.Count -gt 0) {
+            throw 'token-governor still appears in claude plugin list --json after uninstall.'
+        }
+        Write-Warning "Skipped $skippedCount Claude Code plugin entry(ies) with missing or invalid projectPath; they remain in claude plugin list --json and were not uninstalled from current directory."
+        return
+    }
+    Write-Host "[OK] token-governor uninstalled cleanly from Claude Code."
+}
+
+function Invoke-ClaudePluginInstall {
+    param(
+        [Parameter(Mandatory = $true)][string]$ClaudeExe,
+        [Parameter(Mandatory = $true)][string]$MarketplaceRoot,
+        [Parameter(Mandatory = $true)][string]$ExpectedVersion
+    )
+    $cPre = Get-InstalledClaudePluginStatus -ClaudeExe $ClaudeExe
+    $reinstallTargets = [System.Collections.Generic.List[object]]::new()
+    $skippedEntryKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+
+    if ($cPre.Installed) {
+        $entriesToRefresh = if ($cPre.Matches -and $cPre.Matches.Count -gt 0) { @($cPre.Matches) } else { @($cPre.Entry) }
+        $descriptors = @(Get-ClaudePluginEntryDescriptors -Entries $entriesToRefresh)
+        $validDescriptors = [System.Collections.Generic.List[object]]::new()
+        $skippedDescriptors = [System.Collections.Generic.List[object]]::new()
+
+        foreach ($desc in $descriptors) {
+            if ($desc.MissingProjectPath) {
+                $skippedDescriptors.Add($desc)
+                [void]$skippedEntryKeys.Add((Get-SkippedClaudeEntryKey -Id $desc.Id -Scope $desc.Scope -RawProjectPath $desc.RawProjectPath))
+                continue
+            }
+            $validDescriptors.Add($desc)
+        }
+
+        if ($validDescriptors.Count -eq 0) {
+            $missingSummary = ($skippedDescriptors | ForEach-Object { "'$($_.RawProjectPath)' (scope '$($_.Scope)')" }) -join ', '
+            throw "Cannot refresh Claude Code plugin: all existing installation entries reference missing or invalid projectPath ($missingSummary). Refusing to fall back to current directory; remove stale entries or install from a valid project directory."
+        }
+
+        $seenTargets = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($desc in $validDescriptors) {
+            $targetKey = "$($desc.Scope)|$($desc.NormalizedProjectPath)"
+            if ($seenTargets.Add($targetKey)) {
+                $reinstallTargets.Add(@{
+                    Scope                 = $desc.Scope
+                    ProjectPath           = $desc.ProjectPath
+                    NormalizedProjectPath = $desc.NormalizedProjectPath
+                })
+            }
+        }
+
+        $seenUninstall = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($desc in $validDescriptors) {
+            $uninstallKey = "$($desc.Id)|$($desc.Scope)|$($desc.NormalizedProjectPath)"
+            if (-not $seenUninstall.Add($uninstallKey)) {
+                continue
+            }
+            $scopeLabel = if ($desc.Scope) { ", scope: $($desc.Scope)" } else { '' }
+            Write-Host "[INFO] Uninstalling existing Claude Code plugin ($($desc.Id)$scopeLabel) to refresh local plugin cache..."
+            $unArgs = @('plugin', 'uninstall', $desc.Id)
+            if (-not [string]::IsNullOrWhiteSpace($desc.Scope)) {
+                $unArgs += @('--scope', $desc.Scope)
+            }
+            $unRes = Invoke-NativeCommandSeparated -FilePath $ClaudeExe -Arguments $unArgs -WorkingDirectory $desc.WorkingDirectory
+            if ($unRes.ExitCode -ne 0) {
+                $unDetail = (@($unRes.StdErr, $unRes.StdOut) | Where-Object { $_ }) -join ' '
+                throw "claude $($unArgs -join ' ') failed before reinstall (exit $($unRes.ExitCode)): $unDetail"
+            }
+        }
+    }
+
+    if ($reinstallTargets.Count -eq 0) {
+        $reinstallTargets.Add(@{
+            Scope                 = ''
+            ProjectPath           = ''
+            NormalizedProjectPath = ''
+        })
+    }
+
+    foreach ($target in $reinstallTargets) {
+        $instArgs = @('plugin', 'install', 'token-governor', '--marketplace', $MarketplaceRoot)
+        if (-not [string]::IsNullOrWhiteSpace($target.Scope)) {
+            $instArgs += @('--scope', $target.Scope)
+        }
+        $scopeNote = if ($target.Scope) { " (scope: $($target.Scope))" } else { '' }
+        Write-Host "[INFO] Installing Claude Code plugin (v$ExpectedVersion)$scopeNote from marketplace at $MarketplaceRoot"
+        $cInstRes = Invoke-NativeCommandSeparated -FilePath $ClaudeExe -Arguments $instArgs -WorkingDirectory $target.ProjectPath
+        if ($cInstRes.ExitCode -ne 0) {
+            $cInstDetail = (@($cInstRes.StdErr, $cInstRes.StdOut) | Where-Object { $_ }) -join ' '
+            throw "claude $($instArgs -join ' ') failed (exit $($cInstRes.ExitCode)): $cInstDetail"
+        }
+        if ($cInstRes.StdOut) {
+            Write-Host $cInstRes.StdOut
+        }
+    }
+
+    $cPost = Get-InstalledClaudePluginStatus -ClaudeExe $ClaudeExe
+    if (-not $cPost.Installed) {
+        throw 'Claude plugin install finished, but token-governor was not found in claude plugin list --json.'
+    }
+    $postRawEntries = if ($cPost.Matches -and $cPost.Matches.Count -gt 0) { @($cPost.Matches) } else { @($cPost.Entry) }
+    $postEntries = [System.Collections.Generic.List[object]]::new()
+    foreach ($entry in $postRawEntries) {
+        if ($null -eq $entry) { continue }
+        $postId = if ($null -ne $entry.PSObject.Properties['id'] -and -not [string]::IsNullOrWhiteSpace([string]$entry.id)) {
+            ([string]$entry.id).Trim()
+        } else {
+            'token-governor@token-governor'
+        }
+        $postScope = if ($null -ne $entry.PSObject.Properties['scope'] -and -not [string]::IsNullOrWhiteSpace([string]$entry.scope)) {
+            ([string]$entry.scope).Trim().ToLowerInvariant()
+        } else {
+            ''
+        }
+        $postRawProjectPath = ''
+        $postProjectPath = ''
+        if (
+            $postScope -in @('project', 'local') -and
+            $null -ne $entry.PSObject.Properties['projectPath'] -and
+            -not [string]::IsNullOrWhiteSpace([string]$entry.projectPath)
+        ) {
+            $postRawProjectPath = ([string]$entry.projectPath).Trim()
+            $postProjectPath = Get-NormalizedProjectPathKey -ProjectPath $postRawProjectPath
+        }
+        if ($skippedEntryKeys.Count -gt 0) {
+            $postSkipKey = Get-SkippedClaudeEntryKey -Id $postId -Scope $postScope -RawProjectPath $postRawProjectPath
+            if ($skippedEntryKeys.Contains($postSkipKey)) {
+                continue
+            }
+        }
+        $postVersion = if ($null -ne $entry.PSObject.Properties['version'] -and $null -ne $entry.version) {
+            [string]$entry.version
+        } else {
+            ''
+        }
+        $postEntries.Add(@{
+            Scope                 = $postScope
+            NormalizedProjectPath = $postProjectPath
+            Version               = $postVersion
+        })
+    }
+
+    if ($postEntries.Count -eq 0) {
+        throw 'Claude plugin install finished, but token-governor was not found in claude plugin list --json.'
+    }
+
+    foreach ($pe in $postEntries) {
+        if ($pe.Version -cne $ExpectedVersion) {
+            $scopeText = if ($pe.Scope) { " for scope '$($pe.Scope)'" } else { '' }
+            throw "Installed Claude plugin version mismatch$scopeText in claude plugin list --json (expected '$ExpectedVersion', got '$($pe.Version)')."
+        }
+    }
+
+    $expectedScopeCounts = [ordered]@{}
+    foreach ($target in $reinstallTargets) {
+        if (-not [string]::IsNullOrWhiteSpace($target.Scope)) {
+            if (-not $expectedScopeCounts.Contains($target.Scope)) {
+                $expectedScopeCounts[$target.Scope] = 0
+            }
+            $expectedScopeCounts[$target.Scope]++
+        }
+    }
+
+    foreach ($expectedScope in $expectedScopeCounts.Keys) {
+        $scopeMatches = @($postEntries | Where-Object { $_.Scope -ceq $expectedScope })
+        if ($scopeMatches.Count -eq 0) {
+            throw "Claude plugin install finished, but expected scope '$expectedScope' was not found in claude plugin list --json."
+        }
+        if ($scopeMatches.Count -lt $expectedScopeCounts[$expectedScope]) {
+            throw "Claude plugin install finished, but expected $($expectedScopeCounts[$expectedScope]) entries for scope '$expectedScope' and found $($scopeMatches.Count) in claude plugin list --json."
+        }
+    }
+
+    foreach ($target in $reinstallTargets) {
+        if ([string]::IsNullOrWhiteSpace($target.Scope)) {
+            continue
+        }
+        if (-not [string]::IsNullOrWhiteSpace($target.NormalizedProjectPath)) {
+            $scopeMatches = @($postEntries | Where-Object { $_.Scope -ceq $target.Scope })
+            $anyPostHasPath = @($scopeMatches | Where-Object { -not [string]::IsNullOrWhiteSpace($_.NormalizedProjectPath) }).Count -gt 0
+            if ($anyPostHasPath) {
+                $pathMatches = @($scopeMatches | Where-Object { $_.NormalizedProjectPath -ceq $target.NormalizedProjectPath })
+                if ($pathMatches.Count -eq 0) {
+                    throw "Claude plugin install finished, but expected scope '$($target.Scope)' for projectPath '$($target.ProjectPath)' was not found in claude plugin list --json."
+                }
+            }
+        }
+    }
+
+    $verifiedScopes = ($reinstallTargets | ForEach-Object { if ($_.Scope) { $_.Scope } else { 'user' } }) -join ', '
+    Write-Host "[OK] token-governor v$ExpectedVersion installed and verified in claude plugin list --json (scopes: $verifiedScopes)."
+}
+
+function Invoke-ClaudeValidation {
+    param([string]$ClaudeExe)
+    foreach ($target in @(
+        @{ Label = 'marketplace'; Path = $RepoRoot },
+        @{ Label = 'plugin'; Path = $ClaudePluginDir }
+    )) {
+        Write-Host "[INFO] Running strict Claude validation ($($target.Label)): claude plugin validate `"$($target.Path)`" --strict --json"
+        $cRes = Invoke-NativeCommandSeparated -FilePath $ClaudeExe -Arguments @('plugin', 'validate', $target.Path, '--strict', '--json')
+        if ($cRes.ExitCode -ne 0) {
+            $cDetail = (@($cRes.StdErr, $cRes.StdOut) | Where-Object { $_ }) -join ' '
+            throw "claude plugin validate --strict --json failed on $($target.Path) (exit $($cRes.ExitCode)): $cDetail"
+        }
+        $cRaw = $cRes.StdOut
+        $cObj = $cRaw | ConvertFrom-Json
+        if ($null -ne $cObj.PSObject.Properties['success'] -and $cObj.success -eq $false) {
+            throw "claude plugin validate reported success=false on $($target.Path): $cRaw"
+        }
+        $cErrs = if ($null -ne $cObj.PSObject.Properties['manifest'] -and $null -ne $cObj.manifest -and $null -ne $cObj.manifest.PSObject.Properties['errors']) {
+            @($cObj.manifest.errors)
+        } else {
+            @()
+        }
+        if ($cErrs.Count -ne 0) {
+            throw "claude plugin validate reported $($cErrs.Count) error(s) on $($target.Path): $cRaw"
+        }
+        if ($target.Label -eq 'plugin' -and $null -ne $cObj.PSObject.Properties['provides'] -and $null -ne $cObj.provides) {
+            $cHooks = @($cObj.provides.hooks).Count
+            $cAgents = @($cObj.provides.agents).Count
+            if ($cHooks -ne 6 -or $cAgents -ne 2) {
+                throw "Unexpected Claude plugin component counts (expected hooks=6, agents=2; got hooks=$cHooks, agents=$cAgents)."
+            }
+            Write-Host "[OK] claude plugin validate --strict --json passed ($($target.Label), errors=0, hooks=$cHooks, agents=$cAgents)."
+        } else {
+            Write-Host "[OK] claude plugin validate --strict --json passed ($($target.Label), errors=0)."
+        }
+    }
+}
+
 function Invoke-Checks {
-    param([string]$AgyExe, [hashtable]$NodeInfo)
-    Write-Host "[INFO] Runtime: Node.js v$($NodeInfo.Version), agy CLI at $AgyExe"
+    param([string]$AgyExe, [string]$ClaudeExe, [hashtable]$NodeInfo)
+    $agyLabel = if ($AgyExe) { $AgyExe } else { 'not found (skipped)' }
+    $claudeLabel = if ($ClaudeExe) { $ClaudeExe } else { 'not found (skipped)' }
+    Write-Host "[INFO] Runtime: Node.js v$($NodeInfo.Version), agy CLI: $agyLabel, claude CLI: $claudeLabel"
 
     Test-PureAsciiAndCrlf
     Test-EnvironmentHardening
 
-    if (-not (Test-Path -LiteralPath $TestFile)) {
-        throw "Test suite missing at $TestFile"
+    foreach ($tf in @($TestFile, $ClaudeTestFile)) {
+        if (-not (Test-Path -LiteralPath $tf)) {
+            throw "Test suite missing at $tf"
+        }
     }
-    Write-Host "[INFO] Running automated test suite: node --test $TestFile"
-    & $NodeInfo.Path --test $TestFile
+    Write-Host "[INFO] Running automated test suites: node --test $TestFile $ClaudeTestFile"
+    & $NodeInfo.Path --test $TestFile $ClaudeTestFile
     if ($LASTEXITCODE -ne 0) {
         throw "node --test failed with exit code $LASTEXITCODE."
     }
-    Write-Host "[OK] node --test passed."
+    Write-Host "[OK] node --test passed (Antigravity + Claude Code suites)."
 
-    Write-Host "[INFO] Running strict plugin validation: agy plugin validate `"$PluginDir`" --strict --json"
-    $valRaw = (& $AgyExe plugin validate $PluginDir --strict --json 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        throw "agy plugin validate --strict --json failed (exit $LASTEXITCODE): $valRaw"
-    }
-    $val = $valRaw | ConvertFrom-Json
-    if ($null -ne $val.PSObject.Properties['valid'] -and $val.valid -eq $false) {
-        throw "Plugin validation reported valid=false: $valRaw"
-    }
-    $findings = if ($null -ne $val.PSObject.Properties['findings'] -and $null -ne $val.findings) { @($val.findings) } else { @() }
-    if ($findings.Count -ne 0) {
-        throw "Strict validation returned $($findings.Count) finding(s): $valRaw"
-    }
-    if ($null -eq $val.PSObject.Properties['components'] -or $null -eq $val.components) {
-        throw "Validation output missing components summary: $valRaw"
-    }
-    $agentsCount = Get-ComponentCount $val.components.agents
-    $hooksCount = Get-ComponentCount $val.components.hooks
-    $rulesCount = Get-ComponentCount $val.components.rules
-    if ($agentsCount -ne 2 -or $hooksCount -ne 1 -or $rulesCount -ne 1) {
-        throw "Unexpected component counts (expected agents=2, hooks=1, rules=1; got agents=$agentsCount, hooks=$hooksCount, rules=$rulesCount)."
-    }
-    Write-Host "[OK] agy plugin validate --strict --json passed (findings=0, agents=$agentsCount, hooks=$hooksCount, rules=$rulesCount)."
+    if ($AgyExe) {
+        Write-Host "[INFO] Running strict plugin validation: agy plugin validate `"$PluginDir`" --strict --json"
+        $valRaw = (& $AgyExe plugin validate $PluginDir --strict --json 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) {
+            throw "agy plugin validate --strict --json failed (exit $LASTEXITCODE): $valRaw"
+        }
+        $val = $valRaw | ConvertFrom-Json
+        if ($null -ne $val.PSObject.Properties['valid'] -and $val.valid -eq $false) {
+            throw "Plugin validation reported valid=false: $valRaw"
+        }
+        $findings = if ($null -ne $val.PSObject.Properties['findings'] -and $null -ne $val.findings) { @($val.findings) } else { @() }
+        if ($findings.Count -ne 0) {
+            throw "Strict validation returned $($findings.Count) finding(s): $valRaw"
+        }
+        if ($null -eq $val.PSObject.Properties['components'] -or $null -eq $val.components) {
+            throw "Validation output missing components summary: $valRaw"
+        }
+        $agentsCount = Get-ComponentCount $val.components.agents
+        $hooksCount = Get-ComponentCount $val.components.hooks
+        $rulesCount = Get-ComponentCount $val.components.rules
+        if ($agentsCount -ne 2 -or $hooksCount -ne 1 -or $rulesCount -ne 1) {
+            throw "Unexpected component counts (expected agents=2, hooks=1, rules=1; got agents=$agentsCount, hooks=$hooksCount, rules=$rulesCount)."
+        }
+        Write-Host "[OK] agy plugin validate --strict --json passed (findings=0, agents=$agentsCount, hooks=$hooksCount, rules=$rulesCount)."
 
-    $status = Get-InstalledPluginStatus -AgyExe $AgyExe
-    Write-Host "[OK] agy plugin list --json succeeded (installed=$($status.Installed), totalPlugins=$($status.TotalCount))."
+        $status = Get-InstalledPluginStatus -AgyExe $AgyExe
+        Write-Host "[OK] agy plugin list --json succeeded (installed=$($status.Installed), totalPlugins=$($status.TotalCount))."
+    }
+
+    if ($ClaudeExe) {
+        Invoke-ClaudeValidation -ClaudeExe $ClaudeExe
+    }
 }
 
 function Assert-NonReparseDirectory {
@@ -476,23 +1104,30 @@ if ($MyInvocation.InvocationName -eq '.') {
 }
 
 $nodeInfo = Resolve-NodePath
-$agyExe = Resolve-AgyPath
+$agyOptional = (-not $Install -and -not $Uninstall -and ($InstallClaude -or $UninstallClaude))
+$agyExe = Resolve-AgyPath -Optional:$agyOptional
+$claudeExe = Resolve-ClaudePath -Required:($InstallClaude -or $UninstallClaude)
 
-if ($Uninstall) {
-    Write-Host "[INFO] Uninstalling global plugin: token-governor"
-    & $agyExe plugin uninstall token-governor
-    if ($LASTEXITCODE -ne 0) {
-        throw "agy plugin uninstall token-governor failed with exit code $LASTEXITCODE."
+if ($Uninstall -or $UninstallClaude) {
+    if ($Uninstall) {
+        Write-Host "[INFO] Uninstalling global Antigravity plugin: token-governor"
+        & $agyExe plugin uninstall token-governor
+        if ($LASTEXITCODE -ne 0) {
+            throw "agy plugin uninstall token-governor failed with exit code $LASTEXITCODE."
+        }
+        $post = Get-InstalledPluginStatus -AgyExe $agyExe
+        if ($post.Installed) {
+            throw 'token-governor still appears in agy plugin list --json after uninstall.'
+        }
+        Write-Host "[OK] token-governor uninstalled cleanly from Antigravity."
     }
-    $post = Get-InstalledPluginStatus -AgyExe $agyExe
-    if ($post.Installed) {
-        throw 'token-governor still appears in agy plugin list --json after uninstall.'
+    if ($UninstallClaude) {
+        Invoke-ClaudePluginUninstall -ClaudeExe $claudeExe
     }
-    Write-Host "[OK] token-governor uninstalled cleanly."
     exit 0
 }
 
-Invoke-Checks -AgyExe $agyExe -NodeInfo $nodeInfo
+Invoke-Checks -AgyExe $agyExe -ClaudeExe $claudeExe -NodeInfo $nodeInfo
 
 if ($Install) {
     $manifestObj = Get-Content -LiteralPath (Join-Path $PluginDir 'plugin.json') -Raw | ConvertFrom-Json
@@ -570,4 +1205,10 @@ if ($Install) {
         throw "Installed token-governor version mismatch in agy plugin list --json (expected '$expectedVersion', got '$installedVersion')."
     }
     Write-Host "[OK] token-governor v$installedVersion installed and verified in agy plugin list --json."
+}
+
+if ($InstallClaude) {
+    $cManifest = Get-Content -LiteralPath (Join-Path $ClaudePluginDir '.claude-plugin\plugin.json') -Raw | ConvertFrom-Json
+    $cExpectedVer = [string]$cManifest.version
+    Invoke-ClaudePluginInstall -ClaudeExe $claudeExe -MarketplaceRoot $RepoRoot -ExpectedVersion $cExpectedVer
 }

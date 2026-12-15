@@ -1,0 +1,28 @@
+{
+  "name": "token-governor",
+  "description": "Token Governor marketplace providing Read range guards, two-phase SHA-256 duplicate-read prevention, debounced context governance, and MCP-free lean subagents for Claude Code and Claude Desktop.",
+  "owner": {
+    "name": "Jim Burke"
+  },
+  "plugins": [
+    {
+      "name": "token-governor",
+      "source": "./plugins/token-governor-claude",
+      "version": "0.2.0",
+      "description": "Cuts Claude Code and Claude Desktop token usage via role-aware Read range guards, two-phase SHA-256 duplicate-read prevention, debounced context governance, and MCP-free lean subagents.",
+      "author": {
+        "name": "Jim Burke"
+      },
+      "homepage": "https://github.com/cptjamestiberiouskirk-pixel/token-governor#readme",
+      "repository": "https://github.com/cptjamestiberiouskirk-pixel/token-governor",
+      "license": "MIT",
+      "keywords": [
+        "token-optimization",
+        "context-governance",
+        "hooks",
+        "subagents",
+        "deduplication"
+      ]
+    }
+  ]
+}

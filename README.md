@@ -4,13 +4,14 @@
 
 # Token Governor
 
-**A plugin for the Antigravity coding editor that cuts AI token usage by 60 to 80% on Windows, macOS, and Linux. It makes the AI agent read large files in smaller pieces, stops it from reading the exact same unchanged lines twice, and uses smaller helper chats for big jobs, while keeping your chosen AI model and all normal permission prompts.**
+**A dual-bundle plugin for Google Antigravity (`agy`) and Claude Code / Claude Desktop ("Code" tab) that cuts AI token usage by 60 to 80% on Windows, macOS, and Linux. It makes the AI agent read large files in smaller pieces, stops it from reading the exact same unchanged lines twice, and uses smaller helper chats for big jobs, while keeping your chosen AI model and all normal permission prompts.**
 
 [![Tests](https://github.com/cptjamestiberiouskirk-pixel/token-governor/actions/workflows/tests.yml/badge.svg)](https://github.com/cptjamestiberiouskirk-pixel/token-governor/actions/workflows/tests.yml)
-[![Release v0.1.2](docs/badges/release-v0.1.2.svg)](https://github.com/cptjamestiberiouskirk-pixel/token-governor/releases)
+[![Release v0.2.0](docs/badges/release-v0.2.0.svg)](https://github.com/cptjamestiberiouskirk-pixel/token-governor/releases)
 [![License: MIT](docs/badges/license-mit.svg)](LICENSE)
 [![Node.js >=22](docs/badges/node-22.svg)](#what-you-need)
 [![Antigravity Plugin](docs/badges/agent-antigravity.svg)](plugins/token-governor/README.md)
+[![Claude Code Plugin](docs/badges/agent-claude-code.svg)](plugins/token-governor-claude/README.md)
 [![PowerShell 7 Installer](docs/badges/pwsh-7.svg)](#installation-and-verification)
 
 [Why](#why) | [What changes](#what-changes-with-token-governor-installed) | [Features](#features) | [How it works](#how-all-the-pieces-fit-together) | [What you need](#what-you-need) | [Install](#installation-and-verification) | [Repository layout](#repository-layout) | [Security review](#security-review) | [Troubleshooting](#troubleshooting) | [License](#license)
@@ -18,7 +19,7 @@
 </div>
 
 <div align="center">
-  <img src="docs/hero-demo.svg" alt="Animated terminal walkthrough of Token Governor 0.1.2: blocking a full read of a 68 KB file, allowing lines 1 to 600 and saving its SHA-256 fingerprint, blocking a repeat read of the unchanged lines, showing a one-time warning at 82,000 tokens, and running install.ps1 -Check" width="880">
+  <img src="docs/hero-demo.svg" alt="Animated terminal walkthrough of Token Governor 0.2.0: blocking a full read of a 68 KB file, allowing lines 1 to 600 and saving its SHA-256 fingerprint, blocking a repeat read of the unchanged lines, showing a one-time warning at 82,000 tokens, and running install.ps1 -Check" width="880">
   <p><em>Reading a large file in 600-line pieces, skipping a repeat read of unchanged lines, showing a one-time reminder when the chat passes 80,000 tokens, and running the built-in check script.</em></p>
 </div>
 
@@ -33,7 +34,7 @@ If you are new to AI coding tools, here are the four ideas behind this plugin:
 
 Written instructions alone ("please only read the lines you need") fade as a chat gets long: agents still open whole files, read the exact same unchanged file twice a few minutes apart, read files again right after a helper agent already checked them, and start helper agents loaded with long lists of extra plug-in tools they never use.
 
-Token Governor fixes those habits with three fast Node.js hooks (`scripts/token-governor.js`, finishing in under `120` milliseconds), one short routing guide (`rules/AGENTS.md`), and two lightweight helper agents (`lean-worker` and `lean-auditor`). It uses only built-in Node.js features (no downloaded `npm` packages, no background servers, and no internet calls), keeps your chosen AI model, keeps Antigravity's normal permission prompts, and works side by side with `trailmark-antigravity`.
+Token Governor fixes those habits for **both** Google Antigravity (`plugins/token-governor/`) and **Claude Code + Claude Desktop's "Code" tab** (`plugins/token-governor-claude/` + `.claude-plugin/marketplace.json`). Each bundle ships a fast pure-Node.js hook script (`< 120` milliseconds, zero `npm` dependencies, zero background servers, zero internet calls), compact routing discipline, and two MCP-free helper agents (`lean-worker` and `lean-auditor`). Both bundles preserve your chosen AI model, never weaken native permission prompts, and coexist cleanly with `trailmark`.
 
 ## What changes with Token Governor installed
 
@@ -122,15 +123,16 @@ Here is what happens during one turn in Antigravity once the plugin is installed
 
 | Requirement | What it is used for | Notes |
 |---|---|---|
-| **Node.js 22 or newer** (tested on Node 22, 24, and 26) | Runs the hook script (`token-governor.js`) and the automated test suite on Windows, macOS, and Linux | Uses built-in Node.js modules only; nothing to install with `npm` |
-| **Antigravity IDE / `agy` CLI** | Validates, installs, and runs the plugin | Installs to `~/.gemini/config/plugins/token-governor` |
-| **PowerShell 7 (`pwsh`)** | Runs `install.ps1` (`-Check`, `-Install`, `-Uninstall`) on Windows | Optional on macOS and Linux, where `agy` and `node --test` run directly |
+| **Node.js 22 or newer** (tested on Node 22, 24, and 26) | Runs `token-governor.js`, `token-governor-claude.js`, and the automated test suites on Windows, macOS, and Linux | Uses built-in Node.js modules only; nothing to install with `npm` |
+| **Antigravity IDE / `agy` CLI** *(for Antigravity bundle)* | Validates, installs, and runs `plugins/token-governor` | Installs to `~/.gemini/config/plugins/token-governor` |
+| **Claude Code CLI / Claude Desktop "Code" tab** *(for Claude bundle)* | Validates, registers marketplace, and runs `plugins/token-governor-claude` | Works in `claude` CLI, IDE extensions, and Claude Desktop's local **Code** tab (not the cloud-only Desktop **Chat** tab). On Windows, requires Git Bash (Claude Code's Windows shell prerequisite) for `"shell": "bash"` plugin hooks |
+| **PowerShell 7 (`pwsh`)** | Runs `install.ps1` (`-Check`, `-Install`, `-Uninstall`, `-InstallClaude`, `-UninstallClaude`) on Windows | Optional on macOS and Linux, where `agy`, `claude`, and `node --test` run directly |
 
 ## Installation and verification
 
-### Windows, macOS, and Linux (using the `agy` command-line tool, Node.js 22+)
+### 1. Google Antigravity (Windows, macOS, and Linux via `agy`, Node.js 22+)
 
-Download the repository with `git`, check the plugin folder, and install it into Antigravity:
+Download the repository with `git`, validate the Antigravity bundle, and install it:
 
 ```sh
 git clone https://github.com/cptjamestiberiouskirk-pixel/token-governor.git
@@ -139,47 +141,79 @@ agy plugin validate ./plugins/token-governor --strict
 agy plugin install ./plugins/token-governor
 ```
 
-### Windows PowerShell 7 (`pwsh`) installer and check script
+### 2. Claude Code and Claude Desktop "Code" tab (Windows, macOS, and Linux via `claude`, Node.js 22+)
 
-From the `token-governor` folder on Windows, run all tests and install (or update the plugin even while Antigravity is open):
+> **Claude Desktop support:** Local plugins, `Read` hooks, and custom subagents run in the **Claude Code CLI**, IDE extensions, and the **Claude Desktop "Code" tab**. The cloud-only Claude Desktop **"Chat"** tab does not run local Claude Code plugins or hooks.
 
-```powershell
-pwsh -NoProfile -File ./install.ps1 -Install
+Install directly from GitHub via the root `.claude-plugin/marketplace.json` catalog:
+
+```sh
+claude plugin marketplace add cptjamestiberiouskirk-pixel/token-governor
+claude plugin install token-governor@token-governor
 ```
 
-Run the read-only checks by themselves (verifies pure ASCII characters, `CRLF` Windows line endings on `install.ps1`, all 22 automated tests, and `agy plugin validate --strict --json`):
+Or validate and install from a local clone:
+
+```sh
+git clone https://github.com/cptjamestiberiouskirk-pixel/token-governor.git
+cd token-governor
+claude plugin validate . --strict
+claude plugin validate ./plugins/token-governor-claude --strict
+claude plugin marketplace add .
+claude plugin install token-governor@token-governor
+```
+
+### 3. Windows PowerShell 7 (`pwsh`) installer and check script
+
+From the `token-governor` folder on Windows, run all checks and install into Antigravity (updating in place even while Antigravity is open), Claude Code, or both at once:
+
+```powershell
+# Install or update Antigravity bundle
+pwsh -NoProfile -File ./install.ps1 -Install
+
+# Install or update Claude Code / Claude Desktop ("Code" tab) bundle
+pwsh -NoProfile -File ./install.ps1 -InstallClaude
+
+# Install or update both bundles together
+pwsh -NoProfile -File ./install.ps1 -Install -InstallClaude
+```
+
+Run the read-only checks by themselves (verifies pure ASCII characters across all files, `CRLF` Windows line endings on `install.ps1`, both automated test suites, `agy plugin validate --strict --json`, and `claude plugin validate --strict --json` when `claude` is installed):
 
 ```powershell
 pwsh -NoProfile -File ./install.ps1 -Check
 ```
 
-Remove the plugin from Antigravity:
+Remove the plugin from Antigravity or Claude Code:
 
 ```powershell
 pwsh -NoProfile -File ./install.ps1 -Uninstall
+pwsh -NoProfile -File ./install.ps1 -UninstallClaude
 ```
 
 ### Running the automated tests directly
 
-You can run the 22 built-in tests on Windows, macOS, or Linux without installing anything extra:
+You can run all 51 built-in tests (`22` Antigravity + `29` Claude Code) on Windows, macOS, or Linux without installing anything extra:
 
 ```sh
-node --test ./tests/token-governor.test.js
+node --test ./tests/token-governor.test.js ./tests/token-governor-claude.test.js
 ```
 
-On GitHub, `.github/workflows/tests.yml` runs automatically on every pull request and push to `main` on Ubuntu Linux and Windows across Node.js 22, 24, and 26, checking that every tracked file contains only standard ASCII characters (`<= 0x7F`), `install.ps1` keeps Windows `CRLF` line endings, no personal computer paths appear in any file, and all 22 tests pass.
+On GitHub, `.github/workflows/tests.yml` runs automatically on every pull request and push to `main` on Ubuntu Linux and Windows across Node.js 22, 24, and 26, checking that every tracked file contains only standard ASCII characters (`<= 0x7F`), `install.ps1` keeps Windows `CRLF` line endings, no personal computer paths appear in any file, and all tests in both suites pass.
 
 ## Repository layout
 
-Tests, diagrams, GitHub workflows, and `install.ps1` live at the top of the repository so `agy plugin install ./plugins/token-governor` copies only the small runtime folder (`plugins/token-governor/`) into `~/.gemini/config/plugins/token-governor/`:
+Tests, diagrams, GitHub workflows, `.claude-plugin/marketplace.json`, and `install.ps1` live at the top of the repository while runtime files are cleanly isolated per platform under `plugins/token-governor/` (Antigravity) and `plugins/token-governor-claude/` (Claude Code and Claude Desktop "Code" tab):
 
 ```text
 token-governor/
+|-- .claude-plugin/
+|   +-- marketplace.json                     # Root Claude Code marketplace catalog (v0.2.0)
 |-- .github/
 |   |-- dependabot.yml                       # Monthly update checks for GitHub Actions
 |   +-- workflows/
 |       +-- tests.yml                        # Automated Linux & Windows tests (Node 22/24/26)
-|-- .gitattributes                           # Keeps CRLF line endings on install.ps1
+|-- .gitattributes                           # Keeps CRLF on install.ps1 and LF on *.sh
 |-- .gitignore
 |-- LICENSE                                  # MIT open-source license
 |-- README.md
@@ -194,21 +228,34 @@ token-governor/
 |   |-- architecture-flow.svg                # Step-by-step diagram of how the plugin runs
 |   +-- badges/                              # Local SVG header badges
 |-- tests/
-|   +-- token-governor.test.js               # 22 automated tests (node --test)
+|   |-- token-governor.test.js               # 22 Antigravity unit, CLI & concurrency tests
+|   +-- token-governor-claude.test.js        # 29 Claude Code unit, CLI & concurrency tests
 +-- plugins/
-    +-- token-governor/                      # Runtime folder installed into Antigravity
-        |-- plugin.json                      # Plugin name, version (0.1.2), and metadata
-        |-- hooks.json                       # Connects the 3 hooks to Antigravity events
-        |-- README.md                        # Short reference bundled with the plugin
-        |-- assets/
-        |   +-- logo.svg                     # Static plugin icon
-        |-- rules/
-        |   +-- AGENTS.md                    # Short routing guide loaded by the agent
+    |-- token-governor/                      # Runtime folder installed into Antigravity
+    |   |-- plugin.json                      # Plugin name, version (0.2.0), and metadata
+    |   |-- hooks.json                       # Connects the 3 hooks to Antigravity events
+    |   |-- README.md                        # Short reference bundled with the plugin
+    |   |-- assets/
+    |   |   +-- logo.svg                     # Static plugin icon
+    |   |-- rules/
+    |   |   +-- AGENTS.md                    # Short routing guide loaded by the agent
+    |   |-- agents/
+    |   |   |-- lean-worker.md               # 6-tool helper agent for coding and tests
+    |   |   +-- lean-auditor.md              # 3-tool read-only helper agent for reviews
+    |   +-- scripts/
+    |       +-- token-governor.js            # Antigravity Node.js hook script (< 120 ms)
+    +-- token-governor-claude/               # Runtime folder installed into Claude Code
+        |-- .claude-plugin/
+        |   +-- plugin.json                  # Claude Code plugin manifest (v0.2.0)
+        |-- hooks/
+        |   +-- hooks.json                   # SessionStart, Pre/Post Read, PreCompact, UserPromptSubmit
         |-- agents/
-        |   |-- lean-worker.md               # 6-tool helper agent for coding and tests
-        |   +-- lean-auditor.md              # 3-tool read-only helper agent for reviews
-        +-- scripts/
-            +-- token-governor.js            # Node.js hook script (< 120 ms, built-in modules)
+        |   |-- lean-worker.md               # MCP-free worker subagent (model: inherit)
+        |   +-- lean-auditor.md              # MCP-free read-only auditor subagent (model: inherit)
+        |-- scripts/
+        |   |-- run-hook.sh                  # POSIX launcher pre-resolving node outside workspace
+        |   +-- token-governor-claude.js     # Claude Code Node.js hook script (zero-"allow")
+        +-- README.md                        # Reference for Claude Code & Desktop ("Code" tab)
 ```
 
 ## Security review
@@ -224,7 +271,7 @@ Send changes through pull requests. When the ChatGPT Codex connector has access 
   pwsh -NoProfile -File ./install.ps1 -Install
   ```
 - **Windows `NoDefaultCurrentDirectoryInExePath` setting:**
-  By default, older Windows command shells (`cmd.exe`) look in the current folder before `PATH` when starting a program, which is unsafe if a downloaded project folder contains a fake `node.exe`. `token-governor.js` turns on `NoDefaultCurrentDirectoryInExePath=1` automatically when it starts. To turn on the same protection for your Windows user account before `cmd.exe` even launches Node:
+  By default, older Windows command shells (`cmd.exe`) and Win32 `CreateProcess` lookups search the current folder before `PATH` when starting a bare program name, which is unsafe if a downloaded project folder contains a fake `node.exe`. The Claude Code bundle launches hooks through `scripts/run-hook.sh` (`"shell": "bash"`), which sets `NoDefaultCurrentDirectoryInExePath=1` and resolves `node`/`node.exe` outside the workspace (`$PWD` and `$CLAUDE_PROJECT_DIR`, including symlink targets) before starting Node.js; `token-governor.js` and `token-governor-claude.js` also set `NoDefaultCurrentDirectoryInExePath=1` on startup. To turn on the same protection for your Windows user account globally:
   ```powershell
   [Environment]::SetEnvironmentVariable('NoDefaultCurrentDirectoryInExePath', '1', 'User')
   ```

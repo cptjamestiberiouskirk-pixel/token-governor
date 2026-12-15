@@ -87,4 +87,4 @@ jobs:
           '
 
       - name: Run unit and integration test suite
-        run: node --test tests/token-governor.test.js
+        run: node --test tests/token-governor.test.js tests/token-governor-claude.test.js
