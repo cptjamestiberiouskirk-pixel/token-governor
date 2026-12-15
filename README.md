@@ -193,7 +193,7 @@ pwsh -NoProfile -File ./install.ps1 -UninstallClaude
 
 ### Running the automated tests directly
 
-You can run all 49 built-in tests (`22` Antigravity + `27` Claude Code) on Windows, macOS, or Linux without installing anything extra:
+You can run all 50 built-in tests (`22` Antigravity + `28` Claude Code) on Windows, macOS, or Linux without installing anything extra:
 
 ```sh
 node --test ./tests/token-governor.test.js ./tests/token-governor-claude.test.js
@@ -229,7 +229,7 @@ token-governor/
 |   +-- badges/                              # Local SVG header badges
 |-- tests/
 |   |-- token-governor.test.js               # 22 Antigravity unit, CLI & concurrency tests
-|   +-- token-governor-claude.test.js        # 27 Claude Code unit, CLI & concurrency tests
+|   +-- token-governor-claude.test.js        # 28 Claude Code unit, CLI & concurrency tests
 +-- plugins/
     |-- token-governor/                      # Runtime folder installed into Antigravity
     |   |-- plugin.json                      # Plugin name, version (0.2.0), and metadata

@@ -3551,3 +3551,408 @@ test('27. Subagent derived transcript (<session>/subagents/agent-<id>.jsonl) 135
     'Symlinked agent-<id>.jsonl fallback must be rejected'
   );
 });
+
+test('28. install.ps1 -InstallClaude preserves existing scopes, projectPath working directories, deduplicates, and verifies all refreshed scopes', t => {
+  const pwshCheck = spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], {
+    encoding: 'utf8',
+  });
+  if (pwshCheck.error || pwshCheck.status !== 0) {
+    t.skip('pwsh not available on PATH');
+    return;
+  }
+
+  const fx = makeFixture(t);
+  fs.writeFileSync(path.join(fx.root, 'package.json'), '{"type":"commonjs"}\n', 'utf8');
+
+  const stripWinPrefix = p => (process.platform === 'win32' ? String(p).replace(/^\\\\\?\\(?=[A-Za-z]:)/, '') : String(p));
+  const mkRealDir = name => {
+    const dir = path.join(fx.root, name);
+    fs.mkdirSync(dir, { recursive: true });
+    return stripWinPrefix(fs.realpathSync.native(dir));
+  };
+  const projDirA = mkRealDir('project alpha');
+  const projDirB = mkRealDir('project beta');
+  const missingProjDir = path.join(fx.root, 'missing-project-dir');
+  const mktRoot = mkRealDir('mock-marketplace');
+  const statePath = path.join(fx.root, 'mock-claude-state.json');
+  const logPath = path.join(fx.root, 'mock-claude-calls.jsonl');
+
+  const normPath = p => {
+    let raw = String(p);
+    try {
+      raw = fs.realpathSync.native(raw);
+    } catch {
+      // Non-existent path: fall back to lexical normalization
+    }
+    const resolved = path.resolve(stripWinPrefix(raw));
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+
+  const mockJs = path.join(fx.root, 'mock-claude-stateful.js');
+  fs.writeFileSync(
+    mockJs,
+    [
+      '"use strict";',
+      'const fs = require("node:fs");',
+      'const path = require("node:path");',
+      'const stateFile = process.env.TG_MOCK_STATE;',
+      'const logFile = process.env.TG_MOCK_LOG;',
+      'const argv = process.argv.slice(2);',
+      'const cwd = process.cwd();',
+      'const norm = p => {',
+      '  let raw = String(p);',
+      '  try {',
+      '    raw = fs.realpathSync.native(raw);',
+      '  } catch {',
+      '    // Non-existent path: fall back to lexical normalization',
+      '  }',
+      '  const cleaned = process.platform === "win32" ? raw.replace(/^\\\\\\\\\\?\\\\(?=[A-Za-z]:)/, "") : raw;',
+      '  const r = path.resolve(cleaned);',
+      '  return process.platform === "win32" ? r.toLowerCase() : r;',
+      '};',
+      'fs.appendFileSync(logFile, JSON.stringify({ argv, cwd }) + "\\n", "utf8");',
+      'const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));',
+      'const getScopeArg = args => {',
+      '  const idx = args.indexOf("--scope");',
+      '  return idx >= 0 && idx + 1 < args.length ? String(args[idx + 1]).trim().toLowerCase() : "";',
+      '};',
+      'if (argv[0] === "plugin" && argv[1] === "list") {',
+      '  process.stderr.write("[WARN] mock claude list stderr\\n");',
+      '  process.stdout.write(JSON.stringify(state.installed) + "\\n");',
+      '  process.exit(0);',
+      '}',
+      'if (argv[0] === "plugin" && argv[1] === "uninstall") {',
+      '  const targetId = argv[2] || "";',
+      '  const scope = getScopeArg(argv) || "user";',
+      '  const normCwd = norm(cwd);',
+      '  const hasExactPathMatch = (scope === "project" || scope === "local") && state.installed.some(e =>',
+      '    String(e.id || "") === targetId &&',
+      '    String(e.scope || "user").trim().toLowerCase() === scope &&',
+      '    e.projectPath && norm(e.projectPath) === normCwd',
+      '  );',
+      '  let removed = 0;',
+      '  state.installed = state.installed.filter(entry => {',
+      '    const eId = String(entry.id || "");',
+      '    const eScope = String(entry.scope || "user").trim().toLowerCase();',
+      '    if (eId !== targetId || eScope !== scope) return true;',
+      '    if (scope === "project" || scope === "local") {',
+      '      if (entry.projectPath) {',
+      '        if (norm(entry.projectPath) !== normCwd) return true;',
+      '      } else if (hasExactPathMatch) {',
+      '        return true;',
+      '      }',
+      '    }',
+      '    removed++;',
+      '    return false;',
+      '  });',
+      '  if (removed === 0) {',
+      '    process.stderr.write(`No matching plugin for uninstall: ${targetId} (${scope}) in ${cwd}\\n`);',
+      '    process.exit(1);',
+      '  }',
+      '  fs.writeFileSync(stateFile, JSON.stringify(state), "utf8");',
+      '  process.stdout.write(`Uninstalled ${targetId} (${scope})\\n`);',
+      '  process.exit(0);',
+      '}',
+      'if (argv[0] === "plugin" && argv[1] === "install") {',
+      '  const name = argv[2] || "token-governor";',
+      '  const explicitScope = getScopeArg(argv);',
+      '  const requestedScope = explicitScope || "user";',
+      '  const actualScope = state.collapseProjectToUser && requestedScope === "project" ? "user" : requestedScope;',
+      '  const ver = (state.versionByScope && state.versionByScope[actualScope]) || state.installVersion || "0.2.0";',
+      '  const entry = { id: `${name}@token-governor`, version: ver, scope: actualScope, enabled: true };',
+      '  if (actualScope === "project" || actualScope === "local") {',
+      '    entry.projectPath = cwd;',
+      '  }',
+      '  state.installCount = (state.installCount || 0) + 1;',
+      '  const dropInstall = Array.isArray(state.dropInstallOrdinals) && state.dropInstallOrdinals.includes(state.installCount);',
+      '  if (!dropInstall) {',
+      '    state.installed.push(entry);',
+      '  }',
+      '  fs.writeFileSync(stateFile, JSON.stringify(state), "utf8");',
+      '  process.stdout.write(`Installed ${entry.id} (${actualScope})\\n`);',
+      '  process.exit(0);',
+      '}',
+      'process.stderr.write(`Unsupported mock claude args: ${JSON.stringify(argv)}\\n`);',
+      'process.exit(2);',
+    ].join('\n') + '\n',
+    'utf8'
+  );
+
+  let mockExe;
+  if (process.platform === 'win32') {
+    mockExe = path.join(fx.root, 'mock-claude-stateful.cmd');
+    fs.writeFileSync(mockExe, `@echo off\r\n"${process.execPath}" "${mockJs}" %*\r\n`, 'utf8');
+  } else {
+    mockExe = path.join(fx.root, 'mock-claude-stateful.sh');
+    fs.writeFileSync(mockExe, `#!/bin/sh\nexec "${process.execPath}" "${mockJs}" "$@"\n`, { mode: 0o755 });
+  }
+
+  const runScenario = (initialState, psAction) => {
+    fs.writeFileSync(statePath, JSON.stringify(initialState), 'utf8');
+    fs.writeFileSync(logPath, '', 'utf8');
+    const psCmd = [
+      '$ErrorActionPreference = "Stop"',
+      '. $env:TG_INSTALL_PS1',
+      psAction,
+    ].join('\n');
+    const res = spawnSync('pwsh', ['-NoProfile', '-Command', psCmd], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        TG_INSTALL_PS1: path.join(REPO_ROOT, 'install.ps1'),
+        TG_MOCK_CLAUDE: mockExe,
+        TG_MOCK_MKT: mktRoot,
+        TG_MOCK_STATE: statePath,
+        TG_MOCK_LOG: logPath,
+      },
+    });
+    const rawLog = fs.readFileSync(logPath, 'utf8').trim();
+    const calls = rawLog ? rawLog.split(/\r?\n/).map(line => JSON.parse(line)) : [];
+    const finalState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    return { res, calls, finalState };
+  };
+
+  // 28a. Fresh -InstallClaude (empty [] pre-list) calls plugin install once with NO --scope flag (default user scope)
+  {
+    const { res, calls, finalState } = runScenario(
+      { installed: [], installVersion: '0.2.0' },
+      'Invoke-ClaudePluginInstall -ClaudeExe $env:TG_MOCK_CLAUDE -MarketplaceRoot $env:TG_MOCK_MKT -ExpectedVersion "0.2.0"'
+    );
+    assert.equal(res.status, 0, `28a fresh install failed: ${res.stdout}\n${res.stderr}`);
+    assert.equal(calls.length, 3);
+    assert.deepEqual(calls[0].argv, ['plugin', 'list', '--json']);
+    assert.deepEqual(calls[1].argv, ['plugin', 'install', 'token-governor', '--marketplace', mktRoot]);
+    assert.equal(calls[1].argv.includes('--scope'), false, 'Fresh install must NOT pass --scope');
+    assert.deepEqual(calls[2].argv, ['plugin', 'list', '--json']);
+    assert.equal(finalState.installed.length, 1);
+    assert.equal(finalState.installed[0].scope, 'user');
+    assert.equal(finalState.installed[0].version, '0.2.0');
+  }
+
+  // 28b. Refreshing a project-only existing install uninstalls and reinstalls with --scope project and preserves projectPath CWD
+  {
+    const { res, calls, finalState } = runScenario(
+      {
+        installed: [
+          {
+            id: 'token-governor@token-governor',
+            scope: 'project',
+            projectPath: projDirA,
+            version: '0.1.9',
+            enabled: true,
+          },
+        ],
+        installVersion: '0.2.0',
+      },
+      'Invoke-ClaudePluginInstall -ClaudeExe $env:TG_MOCK_CLAUDE -MarketplaceRoot $env:TG_MOCK_MKT -ExpectedVersion "0.2.0"'
+    );
+    assert.equal(res.status, 0, `28b project refresh failed: ${res.stdout}\n${res.stderr}`);
+    assert.equal(calls.length, 4);
+    assert.deepEqual(calls[1].argv, ['plugin', 'uninstall', 'token-governor@token-governor', '--scope', 'project']);
+    assert.equal(normPath(calls[1].cwd), normPath(projDirA), 'uninstall must run in projectPath');
+    assert.deepEqual(calls[2].argv, ['plugin', 'install', 'token-governor', '--marketplace', mktRoot, '--scope', 'project']);
+    assert.equal(normPath(calls[2].cwd), normPath(projDirA), 'install must run in projectPath');
+    assert.equal(finalState.installed.length, 1);
+    assert.equal(finalState.installed[0].scope, 'project');
+    assert.equal(normPath(finalState.installed[0].projectPath), normPath(projDirA));
+    assert.equal(finalState.installed[0].version, '0.2.0');
+  }
+
+  // 28c. Refreshing multi-scope (project + local + user) reinstalls all 3 scopes, checks all versions, and fails on mismatch or dropped scope
+  {
+    const multiInitial = [
+      { id: 'token-governor@token-governor', scope: 'project', projectPath: projDirA, version: '0.1.9', enabled: true },
+      { id: 'token-governor@token-governor', scope: 'local', projectPath: projDirB, version: '0.1.9', enabled: true },
+      { id: 'token-governor@token-governor', scope: 'user', version: '0.1.9', enabled: true },
+    ];
+    const okRun = runScenario(
+      { installed: multiInitial, installVersion: '0.2.0' },
+      'Invoke-ClaudePluginInstall -ClaudeExe $env:TG_MOCK_CLAUDE -MarketplaceRoot $env:TG_MOCK_MKT -ExpectedVersion "0.2.0"'
+    );
+    assert.equal(okRun.res.status, 0, `28c multi-scope refresh failed: ${okRun.res.stdout}\n${okRun.res.stderr}`);
+    const uninstallCalls = okRun.calls.filter(c => c.argv[1] === 'uninstall');
+    const installCalls = okRun.calls.filter(c => c.argv[1] === 'install');
+    assert.equal(uninstallCalls.length, 3);
+    assert.equal(installCalls.length, 3);
+    assert.deepEqual(uninstallCalls[0].argv, ['plugin', 'uninstall', 'token-governor@token-governor', '--scope', 'project']);
+    assert.equal(normPath(uninstallCalls[0].cwd), normPath(projDirA));
+    assert.deepEqual(uninstallCalls[1].argv, ['plugin', 'uninstall', 'token-governor@token-governor', '--scope', 'local']);
+    assert.equal(normPath(uninstallCalls[1].cwd), normPath(projDirB));
+    assert.deepEqual(uninstallCalls[2].argv, ['plugin', 'uninstall', 'token-governor@token-governor', '--scope', 'user']);
+    assert.deepEqual(installCalls[0].argv, ['plugin', 'install', 'token-governor', '--marketplace', mktRoot, '--scope', 'project']);
+    assert.equal(normPath(installCalls[0].cwd), normPath(projDirA));
+    assert.deepEqual(installCalls[1].argv, ['plugin', 'install', 'token-governor', '--marketplace', mktRoot, '--scope', 'local']);
+    assert.equal(normPath(installCalls[1].cwd), normPath(projDirB));
+    assert.deepEqual(installCalls[2].argv, ['plugin', 'install', 'token-governor', '--marketplace', mktRoot, '--scope', 'user']);
+    assert.equal(okRun.finalState.installed.length, 3);
+
+    // Non-index-0 version mismatch (user entry stays 0.1.9 while project & local are 0.2.0) MUST fail!
+    const mismatchRun = runScenario(
+      {
+        installed: multiInitial,
+        versionByScope: { project: '0.2.0', local: '0.2.0', user: '0.1.9' },
+      },
+      'Invoke-ClaudePluginInstall -ClaudeExe $env:TG_MOCK_CLAUDE -MarketplaceRoot $env:TG_MOCK_MKT -ExpectedVersion "0.2.0"'
+    );
+    assert.notEqual(mismatchRun.res.status, 0, 'Mismatched version on non-zero scope entry must fail verification');
+    assert.match(mismatchRun.res.stderr + mismatchRun.res.stdout, /version mismatch.*scope 'user'/i);
+
+    // Collapsed scope (project silently rewritten to user in post-list) MUST fail!
+    const collapsedRun = runScenario(
+      {
+        installed: [{ id: 'token-governor@token-governor', scope: 'project', projectPath: projDirA, version: '0.1.9' }],
+        installVersion: '0.2.0',
+        collapseProjectToUser: true,
+      },
+      'Invoke-ClaudePluginInstall -ClaudeExe $env:TG_MOCK_CLAUDE -MarketplaceRoot $env:TG_MOCK_MKT -ExpectedVersion "0.2.0"'
+    );
+    assert.notEqual(collapsedRun.res.status, 0, 'Dropped/collapsed project scope must fail verification');
+    assert.match(collapsedRun.res.stderr + collapsedRun.res.stdout, /expected scope 'project' was not found/i);
+    // Dropped second project target when post-list has path on remaining entry MUST fail unconditionally!
+    const droppedCountRun = runScenario(
+      {
+        installed: [
+          { id: 'token-governor@token-governor', scope: 'project', projectPath: projDirA, version: '0.1.9' },
+          { id: 'token-governor@token-governor', scope: 'project', version: '0.1.9' },
+        ],
+        installVersion: '0.2.0',
+        dropInstallOrdinals: [2],
+      },
+      'Invoke-ClaudePluginInstall -ClaudeExe $env:TG_MOCK_CLAUDE -MarketplaceRoot $env:TG_MOCK_MKT -ExpectedVersion "0.2.0"'
+    );
+    assert.notEqual(droppedCountRun.res.status, 0, 'Dropped scope target must fail unconditional scope count verification');
+    assert.match(droppedCountRun.res.stderr + droppedCountRun.res.stdout, /expected 2 entries for scope 'project' and found 1/i);
+  }
+
+  // 28d. Duplicate entries deduplicate cleanly, missing projectPath skips without mutating CWD while valid siblings refresh, and all-missing throws
+  {
+    const projDirADup = process.platform === 'win32' ? `\\\\?\\${projDirA}\\` : projDirA + path.sep;
+    const dupRun = runScenario(
+      {
+        installed: [
+          { id: 'token-governor@token-governor', scope: 'project', projectPath: projDirA, version: '0.1.9' },
+          { id: 'token-governor@token-governor', scope: 'PROJECT', projectPath: projDirADup, version: '0.1.9' },
+          { id: 'token-governor@legacy', scope: 'local', projectPath: projDirB, version: '0.1.8' },
+          { id: 'token-governor@token-governor', scope: 'local', projectPath: projDirB, version: '0.1.9' },
+        ],
+        installVersion: '0.2.0',
+      },
+      'Invoke-ClaudePluginInstall -ClaudeExe $env:TG_MOCK_CLAUDE -MarketplaceRoot $env:TG_MOCK_MKT -ExpectedVersion "0.2.0"'
+    );
+    assert.equal(dupRun.res.status, 0, `28d dedup refresh failed: ${dupRun.res.stdout}\n${dupRun.res.stderr}`);
+    const uninstallCalls = dupRun.calls.filter(c => c.argv[1] === 'uninstall');
+    const installCalls = dupRun.calls.filter(c => c.argv[1] === 'install');
+    // Identical (id, scope, projectPath) uninstalls once; distinct legacy + current id uninstall once each; reinstalls deduplicate to 1 project + 1 local
+    assert.equal(uninstallCalls.length, 3);
+    assert.equal(installCalls.length, 2);
+    assert.deepEqual(installCalls[0].argv, ['plugin', 'install', 'token-governor', '--marketplace', mktRoot, '--scope', 'project']);
+    assert.equal(normPath(installCalls[0].cwd), normPath(projDirA));
+    assert.deepEqual(installCalls[1].argv, ['plugin', 'install', 'token-governor', '--marketplace', mktRoot, '--scope', 'local']);
+    assert.equal(normPath(installCalls[1].cwd), normPath(projDirB));
+
+    // Missing projectPath emits warning and is skipped (NOT installed into CWD) while valid sibling scopes still refresh cleanly
+    const partialMissingRun = runScenario(
+      {
+        installed: [
+          { id: 'token-governor@token-governor', scope: 'project', projectPath: missingProjDir, version: '0.1.9' },
+          { id: 'token-governor@token-governor', scope: 'project', projectPath: projDirA, version: '0.1.9' },
+          { id: 'token-governor@token-governor', scope: 'user', version: '0.1.9' },
+        ],
+        installVersion: '0.2.0',
+      },
+      'Invoke-ClaudePluginInstall -ClaudeExe $env:TG_MOCK_CLAUDE -MarketplaceRoot $env:TG_MOCK_MKT -ExpectedVersion "0.2.0"'
+    );
+    assert.equal(partialMissingRun.res.status, 0, `28d partial missing projectPath refresh failed: ${partialMissingRun.res.stdout}\n${partialMissingRun.res.stderr}`);
+    assert.match(partialMissingRun.res.stdout + partialMissingRun.res.stderr, /WARNING:.*missing or invalid projectPath/i);
+    const partialUninstalls = partialMissingRun.calls.filter(c => c.argv[1] === 'uninstall');
+    const partialInstalls = partialMissingRun.calls.filter(c => c.argv[1] === 'install');
+    assert.equal(partialUninstalls.length, 2, 'Missing projectPath entry must be skipped on uninstall');
+    assert.equal(partialInstalls.length, 2, 'Missing projectPath entry must be skipped on install (never installed into CWD)');
+    assert.deepEqual(partialInstalls[0].argv, ['plugin', 'install', 'token-governor', '--marketplace', mktRoot, '--scope', 'project']);
+    assert.equal(normPath(partialInstalls[0].cwd), normPath(projDirA));
+    assert.deepEqual(partialInstalls[1].argv, ['plugin', 'install', 'token-governor', '--marketplace', mktRoot, '--scope', 'user']);
+    const repoCwdNorm = normPath(process.cwd());
+    assert.equal(
+      partialMissingRun.finalState.installed.some(e => e.scope === 'project' && e.projectPath && normPath(e.projectPath) === repoCwdNorm),
+      false,
+      'Must NEVER install missing projectPath entry into CWD'
+    );
+    assert.equal(partialMissingRun.finalState.installed.length, 3);
+    assert.ok(
+      partialMissingRun.finalState.installed.some(e => e.scope === 'project' && e.projectPath === missingProjDir && e.version === '0.1.9'),
+      'Untouched stale missing projectPath entry stays skipped'
+    );
+    assert.ok(
+      partialMissingRun.finalState.installed.some(e => e.scope === 'project' && e.projectPath && normPath(e.projectPath) === normPath(projDirA) && e.version === '0.2.0'),
+      'Valid sibling project scope refreshed to 0.2.0'
+    );
+    assert.ok(
+      partialMissingRun.finalState.installed.some(e => e.scope === 'user' && e.version === '0.2.0'),
+      'Valid sibling user scope refreshed to 0.2.0'
+    );
+
+    // All-missing-projectPath refresh MUST throw clearly without mutating CWD or calling uninstall/install
+    const allMissingRun = runScenario(
+      {
+        installed: [
+          { id: 'token-governor@token-governor', scope: 'project', projectPath: missingProjDir, version: '0.1.9' },
+        ],
+        installVersion: '0.2.0',
+      },
+      'Invoke-ClaudePluginInstall -ClaudeExe $env:TG_MOCK_CLAUDE -MarketplaceRoot $env:TG_MOCK_MKT -ExpectedVersion "0.2.0"'
+    );
+    assert.notEqual(allMissingRun.res.status, 0, 'All-missing-projectPath refresh must throw clearly');
+    assert.match(allMissingRun.res.stdout + allMissingRun.res.stderr, /WARNING:.*missing or invalid projectPath/i);
+    assert.match(allMissingRun.res.stdout + allMissingRun.res.stderr, /all existing installation entries reference missing or invalid projectPath/i);
+    assert.equal(allMissingRun.calls.filter(c => c.argv[1] === 'uninstall').length, 0, 'Must not uninstall when all entries have missing projectPath');
+    assert.equal(allMissingRun.calls.filter(c => c.argv[1] === 'install').length, 0, 'Must not install into CWD when all entries have missing projectPath');
+    assert.equal(allMissingRun.finalState.installed.length, 1);
+    assert.equal(allMissingRun.finalState.installed[0].projectPath, missingProjDir);
+  }
+
+  // 28e. -UninstallClaude (Invoke-ClaudePluginUninstall) preserves projectPath CWD, skips missing projectPath without touching CWD, and rejects CR/LF WorkingDirectory
+  {
+    const unRun = runScenario(
+      {
+        installed: [
+          { id: 'token-governor@token-governor', scope: 'project', projectPath: projDirA, version: '0.2.0' },
+          { id: 'token-governor@token-governor', scope: 'local', projectPath: projDirB, version: '0.2.0' },
+          { id: 'token-governor@token-governor', scope: 'user', version: '0.2.0' },
+        ],
+      },
+      [
+        'Invoke-ClaudePluginUninstall -ClaudeExe $env:TG_MOCK_CLAUDE',
+        '$wdCtrlFailed = $false',
+        'try { [void](Invoke-NativeCommandSeparated -FilePath $env:TG_MOCK_CLAUDE -Arguments @("plugin","list","--json") -WorkingDirectory ("bad`ndir")) } catch { $wdCtrlFailed = $true }',
+        'if (-not $wdCtrlFailed) { throw "Expected CR/LF WorkingDirectory rejection" }',
+      ].join('\n')
+    );
+    assert.equal(unRun.res.status, 0, `28e uninstall + WorkingDirectory guard failed: ${unRun.res.stdout}\n${unRun.res.stderr}`);
+    const unCalls = unRun.calls.filter(c => c.argv[1] === 'uninstall');
+    assert.equal(unCalls.length, 3);
+    assert.deepEqual(unCalls[0].argv, ['plugin', 'uninstall', 'token-governor@token-governor', '--scope', 'project']);
+    assert.equal(normPath(unCalls[0].cwd), normPath(projDirA));
+    assert.deepEqual(unCalls[1].argv, ['plugin', 'uninstall', 'token-governor@token-governor', '--scope', 'local']);
+    assert.equal(normPath(unCalls[1].cwd), normPath(projDirB));
+    assert.deepEqual(unCalls[2].argv, ['plugin', 'uninstall', 'token-governor@token-governor', '--scope', 'user']);
+    assert.equal(unRun.finalState.installed.length, 0);
+
+    // Missing projectPath on uninstall emits warning and skips entry (never uninstalls from CWD) while removing valid sibling scopes
+    const unMissingRun = runScenario(
+      {
+        installed: [
+          { id: 'token-governor@token-governor', scope: 'project', projectPath: missingProjDir, version: '0.2.0' },
+          { id: 'token-governor@token-governor', scope: 'user', version: '0.2.0' },
+        ],
+      },
+      'Invoke-ClaudePluginUninstall -ClaudeExe $env:TG_MOCK_CLAUDE'
+    );
+    assert.equal(unMissingRun.res.status, 0, `28e uninstall with missing projectPath failed: ${unMissingRun.res.stdout}\n${unMissingRun.res.stderr}`);
+    assert.match(unMissingRun.res.stdout + unMissingRun.res.stderr, /WARNING:.*missing or invalid projectPath/i);
+    const unMissingCalls = unMissingRun.calls.filter(c => c.argv[1] === 'uninstall');
+    assert.equal(unMissingCalls.length, 1, 'Missing projectPath entry must NOT be uninstalled from CWD');
+    assert.deepEqual(unMissingCalls[0].argv, ['plugin', 'uninstall', 'token-governor@token-governor', '--scope', 'user']);
+    assert.equal(unMissingRun.finalState.installed.length, 1);
+    assert.equal(unMissingRun.finalState.installed[0].projectPath, missingProjDir);
+  }
+});
