@@ -1,5 +1,5 @@
 {
-  "description": "Token Governor Read range guards, two-phase SHA-256 duplicate-read prevention, compaction reset, and debounced context governance.",
+  "description": "Token Governor hooks for Claude Code: line-range limits on large text files, SHA-256 hash checks to skip repeat reads of unchanged files, reset on chat compaction, and one-time chat size reminders.",
   "hooks": {
     "SessionStart": [
       {

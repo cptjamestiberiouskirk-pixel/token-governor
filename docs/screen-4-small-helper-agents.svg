@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="403" viewBox="0 0 880 403" role="img" aria-labelledby="s4Title s4Desc">
-  <title id="s4Title">4 / 4 Smaller Helper Agents &amp; Updating While Open</title>
-  <desc id="s4Desc">Keeps small tasks in the main chat, trims extra tool lists from helpers, and updates cleanly. If an error happens mid-update on Windows, install.ps1 restores the previous files from its backup and never deletes another plugin's temp folder.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="458" viewBox="0 0 880 458" role="img" aria-labelledby="s4Title s4Desc">
+  <title id="s4Title">4 / 4 Smaller Helper Sessions &amp; Updating Both Hosts</title>
+  <desc id="s4Desc">Keeps small tasks in the main session and starts lean-worker (6 tools in Antigravity, 8 tools in Claude Code) or lean-auditor (3 tools in Antigravity, 5 tools in Claude Code) without extra MCP tool lists. Measured 4-turn Antigravity comparison cuts main-session tokens by 57.7% and combined tokens by 33.0%. install.ps1 runs 51 automated tests (22 Antigravity + 29 Claude Code), updates Antigravity in place while open, and preserves Claude Code user/project/local scope via run-hook.sh.</desc>
   <defs>
     <linearGradient id="s4Bg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#080d19"/>
@@ -15,7 +15,6 @@
       <stop offset="0%" stop-color="#10b981" stop-opacity="0.08"/>
       <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
     </radialGradient>
-    
   </defs>
   <style>
     @keyframes s4Prog {
@@ -24,10 +23,9 @@
       100% { transform: scaleX(1); opacity: 0.15; }
     }
     .s4-prog {
-      transform-origin: 18px 397px;
+      transform-origin: 18px 451px;
       animation: s4Prog 12s linear infinite;
     }
-    
     @keyframes s4BarGlow {
       0%, 100% { opacity: 0.86; }
       50% { opacity: 1; }
@@ -37,142 +35,136 @@
       .s4-bar-anim, .s4-sync-hl, .s4-prog { animation: none !important; opacity: 1 !important; }
       .s4-prog-wrap { display: none !important; }
     }
-  
   </style>
 
   <!-- Outer Canvas -->
-  <rect x="0.5" y="0.5" width="879" height="402" rx="12" fill="url(#s4Bg)" stroke="#1e293b"/>
-  <rect x="1" y="1" width="878" height="401" rx="11.5" fill="url(#s4GlowA)"/>
-  <rect x="1" y="1" width="878" height="401" rx="11.5" fill="url(#s4GlowB)"/>
+  <rect x="0.5" y="0.5" width="879" height="457" rx="12" fill="url(#s4Bg)" stroke="#1e293b"/>
+  <rect x="1" y="1" width="878" height="456" rx="11.5" fill="url(#s4GlowA)"/>
+  <rect x="1" y="1" width="878" height="456" rx="11.5" fill="url(#s4GlowB)"/>
 
   <!-- Top Header -->
   <rect x="18" y="14" width="46" height="20" rx="10" fill="#0c2a44" stroke="#0284c7" stroke-width="1"/>
   <text x="41" y="27.5" text-anchor="middle" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="9.5" font-weight="700">4 / 4</text>
-  <text x="74" y="28.5" fill="#f8fafc" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="13.8" font-weight="800">Smaller Helper Agents &amp; Updating While Open</text>
-  <text x="862" y="28" text-anchor="end" fill="#94a3b8" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.1">Keeps small tasks in the main chat, trims extra tool lists from helpers, and updates cleanly</text>
+  <text x="74" y="28.5" fill="#f8fafc" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="13.8" font-weight="800">Smaller Helper Sessions &amp; Updating Both Hosts</text>
+  <text x="862" y="28" text-anchor="end" fill="#94a3b8" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0">Omits extra MCP tool lists, cuts 4-turn tokens, and runs 51 automated tests</text>
   <line x1="18" y1="42" x2="862" y2="42" stroke="#1e293b" stroke-width="1"/>
 
-  
-  <!-- Card 1: Main Chat vs Helper Agent Rules -->
-  <rect x="18" y="52" width="416" height="163" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
+  <!-- Card 1: Main Session vs Helper Routing -->
+  <rect x="18" y="52" width="416" height="170" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
   <g class="card-hdr">
-    <text class="card-hdr-title" x="29" y="72.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700" xml:space="preserve"><tspan fill="#f1f5f9">Main Chat vs Helper Guide (</tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.8" fill="#7dd3fc">rules/AGENTS.md</tspan><tspan fill="#f1f5f9">)</tspan></text>
-    <g class="card-chip">
+    <text x="29" y="72.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700"><tspan fill="#f1f5f9">Main Session vs Helper Routing (</tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.6" fill="#7dd3fc">AGENTS.md / SessionStart</tspan><tspan fill="#f1f5f9">)</tspan></text>
     <rect x="358" y="61" width="65" height="15.5" rx="7.7" fill="#0c2a44" stroke="#0284c7" stroke-width="0.9"/>
     <circle cx="366" cy="68.8" r="2.5" fill="#38bdf8"/>
-    <text x="372" y="71.6" fill="#e0f2fe" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">under 3 KB</text>
-  </g>
+    <text x="372" y="71.6" fill="#e0f2fe" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.2" font-weight="600">both hosts</text>
     <line x1="29" y1="81" x2="423" y2="81" stroke="#1e293b" stroke-width="1"/>
   </g>
-  <rect x="29" y="85" width="394" height="120" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
-  <text x="39.0" y="101.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#34d399">WORK IN MAIN CHAT (chat &lt; 60,000 tok, &lt;= 5 steps, &lt; 45,000 data):</tspan></text>
-  <text x="39.0" y="113.8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#f8fafc" font-weight="700">  - Do the task directly without starting a helper agent</tspan></text>
-  <text x="39.0" y="125.9" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#f8fafc" font-weight="700">  - Read &lt;= 600-line pieces in parallel in the same step</tspan></text>
-  <text x="39.0" y="138.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#f8fafc" font-weight="700">  - Put long command logs (&gt; 8 KB) into scratch/*.log</tspan></text>
-  <text x="39.0" y="157.1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#38bdf8">START A HELPER AGENT (60,000+ tok, big data, or 6+ step jobs):</tspan></text>
-  <text x="39.0" y="169.2" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#f8fafc" font-weight="700">  - Use lean-worker for edits/tests; lean-auditor for reviews</tspan></text>
-  <text x="39.0" y="181.3" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#f8fafc" font-weight="700">  - Run at most 2 heavy helpers at once (avoids API rate limits)</tspan></text>
-  <text x="39.0" y="193.4" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#f8fafc" font-weight="700">  - Keep your chosen AI model (Model: &quot;inherit&quot;)</tspan></text>
+  <rect x="29" y="86" width="394" height="126" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
+  <text x="39" y="103" fill="#34d399" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7" font-weight="700">STAY IN MAIN SESSION (&lt; 60,000 tok, &lt;= 5 turns, &lt; 45K data):</text>
+  <text x="39" y="117" fill="#f8fafc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">  - Finish directly without starting a helper session</text>
+  <text x="39" y="130" fill="#f8fafc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">  - Read &lt;= 600-line ranges in parallel in the same turn</text>
+  <text x="39" y="143" fill="#f8fafc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">  - Save verbose command output (&gt; 8 KB) to scratch/*.log</text>
+  <text x="39" y="163" fill="#38bdf8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7" font-weight="700">START A HELPER SESSION (60,000+ tok, big data, or 6+ turns):</text>
+  <text x="39" y="177" fill="#f8fafc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">  - lean-worker for edits/tests; lean-auditor for reviews</text>
+  <text x="39" y="190" fill="#f8fafc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">  - Run at most 2 heavy helpers at once (avoids rate limits)</text>
+  <text x="39" y="203" fill="#f8fafc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">  - Keeps your chosen AI model (model: inherit)</text>
 
-  <!-- Card 2: Stripped-Down Helper Startup Cost -->
-  <rect x="446" y="52" width="416" height="163" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
+  <!-- Card 2: Helpers Without Extra MCP Tool Lists -->
+  <rect x="446" y="52" width="416" height="170" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
   <g class="card-hdr">
-    <text class="card-hdr-title" x="457" y="72.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700" xml:space="preserve"><tspan fill="#f1f5f9">Smaller Helper Agents (Only Needed Tools)</tspan></text>
-    <g class="card-chip">
-    <rect x="773" y="61" width="78" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
-    <circle cx="781" cy="68.8" r="2.5" fill="#34d399"/>
-    <text x="787" y="71.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">same AI model</text>
-  </g>
+    <text x="457" y="72.5" fill="#f1f5f9" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700">Helpers Without Extra MCP Tool Lists</text>
+    <rect x="769" y="61" width="82" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
+    <circle cx="777" cy="68.8" r="2.5" fill="#34d399"/>
+    <text x="783" y="71.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.2" font-weight="600">same AI model</text>
     <line x1="457" y1="81" x2="851" y2="81" stroke="#1e293b" stroke-width="1"/>
   </g>
-  
-  <rect x="457" y="86" width="394" height="119" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
-  <text x="467" y="101" fill="#94a3b8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6" font-weight="700">HELPER STEP-1 TOKENS (BEFORE READING ANY PROJECT FILE)</text>
+  <rect x="457" y="86" width="394" height="126" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
+  <text x="467" y="101" fill="#94a3b8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4" font-weight="700">ANTIGRAVITY STEP-1 TOKENS (BEFORE READING PROJECT FILES)</text>
 
   <!-- Default helper -->
-  <text x="467" y="120" fill="#fca5a5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7" font-weight="700">Default (all plug-in tools)</text>
-  <rect x="635" y="110" width="204" height="13" rx="3" fill="#451219" stroke="#ef4444" stroke-width="0.9"/>
-  <text x="641" y="119.5" fill="#fecaca" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5" font-weight="700">~25,800+ tokens</text>
+  <text x="467" y="119" fill="#fca5a5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6" font-weight="700">Default (all MCP lists)</text>
+  <rect x="635" y="109" width="204" height="13" rx="3" fill="#451219" stroke="#ef4444" stroke-width="0.9"/>
+  <text x="641" y="118.5" fill="#fecaca" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4" font-weight="700">~25,800+ tokens</text>
 
   <!-- lean-worker -->
-  <text x="467" y="142" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7" font-weight="700">lean-worker (6 tools)</text>
-  <rect class="s4-bar-anim" x="635" y="132" width="116" height="13" rx="3" fill="#0c2a44" stroke="#0284c7" stroke-width="0.9"/>
-  <text x="641" y="141.5" fill="#e0f2fe" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5" font-weight="700">~14,700 tokens</text>
+  <text x="467" y="139" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6" font-weight="700">lean-worker</text>
+  <rect class="s4-bar-anim" x="635" y="129" width="116" height="13" rx="3" fill="#0c2a44" stroke="#0284c7" stroke-width="0.9"/>
+  <text x="641" y="138.5" fill="#e0f2fe" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4" font-weight="700">~14,700 tokens</text>
 
   <!-- lean-auditor -->
-  <text x="467" y="164" fill="#6ee7b7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7" font-weight="700">lean-auditor (3 tools)</text>
-  <rect class="s4-bar-anim" x="635" y="154" width="106" height="13" rx="3" fill="#063729" stroke="#10b981" stroke-width="0.9"/>
-  <text x="641" y="163.5" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5" font-weight="700">~13,500 tokens</text>
+  <text x="467" y="159" fill="#6ee7b7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6" font-weight="700">lean-auditor</text>
+  <rect class="s4-bar-anim" x="635" y="149" width="106" height="13" rx="3" fill="#063729" stroke="#10b981" stroke-width="0.9"/>
+  <text x="641" y="158.5" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4" font-weight="700">~13,500 tokens</text>
 
-  <line x1="467" y1="175" x2="841" y2="175" stroke="#1e293b" stroke-width="1"/>
-  <text x="467" y="189" fill="#cbd5e1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5"><tspan fill="#38bdf8" font-weight="700">lean-worker:</tspan> read/edit/write_file, run_command, manage_task, send_message</text>
-  <text x="467" y="202" fill="#cbd5e1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5"><tspan fill="#34d399" font-weight="700">lean-auditor:</tspan> read_file, run_command (read-only), send_message</text>
-  
+  <line x1="467" y1="169" x2="841" y2="169" stroke="#1e293b" stroke-width="1"/>
+  <text x="467" y="184" fill="#cbd5e1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4"><tspan fill="#38bdf8" font-weight="700">lean-worker :</tspan> 6 tools (Antigravity) | 8 tools (Claude Code)</text>
+  <text x="467" y="198" fill="#cbd5e1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4"><tspan fill="#34d399" font-weight="700">lean-auditor:</tspan> 3 tools (Antigravity) | 5 tools (Claude, read-only)</text>
 
-  <!-- Card 3: No Double-Reading After a Helper Finishes -->
-  <rect x="18" y="225" width="416" height="146" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
+  <!-- Card 3: Measured 4-Turn Comparison -->
+  <rect x="18" y="232" width="416" height="190" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
   <g class="card-hdr">
-    <text class="card-hdr-title" x="29" y="245.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700" xml:space="preserve"><tspan fill="#f1f5f9">No Re-Reading After a Helper Finishes</tspan></text>
-    <g class="card-chip">
-    <rect x="358" y="234" width="65" height="15.5" rx="7.7" fill="#0c2a44" stroke="#0284c7" stroke-width="0.9"/>
-    <circle cx="366" cy="241.8" r="2.5" fill="#38bdf8"/>
-    <text x="372" y="244.6" fill="#e0f2fe" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">&lt;= 650 tok</text>
+    <text x="29" y="252.5" fill="#f1f5f9" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700">Measured 4-Turn Comparison (Antigravity)</text>
+    <rect x="348" y="241" width="75" height="15.5" rx="7.7" fill="#0c2a44" stroke="#0284c7" stroke-width="0.9"/>
+    <circle cx="356" cy="248.8" r="2.5" fill="#38bdf8"/>
+    <text x="362" y="251.6" fill="#e0f2fe" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.2" font-weight="600">-33.0% all</text>
+    <rect x="266" y="241" width="77" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
+    <circle cx="274" cy="248.8" r="2.5" fill="#34d399"/>
+    <text x="280" y="251.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.2" font-weight="600">-57.7% main</text>
+    <line x1="29" y1="261" x2="423" y2="261" stroke="#1e293b" stroke-width="1"/>
   </g>
-    <g class="card-chip">
-    <rect x="279" y="234" width="74" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
-    <circle cx="287" cy="241.8" r="2.5" fill="#34d399"/>
-    <text x="293" y="244.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">-57.7% total</text>
-  </g>
-    <line x1="29" y1="254" x2="423" y2="254" stroke="#1e293b" stroke-width="1"/>
-  </g>
-  
-  <rect x="29" y="258" width="394" height="103" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
-  <text x="39" y="272.5" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5" font-weight="700">4-STEP MULTI-FILE TASK COMPARISON (MAIN CHAT TOKENS)</text>
+  <rect x="29" y="266" width="394" height="146" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
+  <text x="39" y="281" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4" font-weight="700">4-TURN MULTI-FILE TASK: WITHOUT PLUGIN VS WITH TOKEN GOVERNOR</text>
 
-  <!-- Cumulative Context -->
-  <text x="39" y="290" fill="#cbd5e1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.1" font-weight="700">Total across 4 steps</text>
-  <rect x="157" y="280" width="210" height="11" rx="2.5" fill="#361218" stroke="#ef4444" stroke-width="0.8"/>
-  <text x="163" y="288.2" fill="#fecaca" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.2">Without plugin: 858,000</text>
+  <!-- Main-session total -->
+  <text x="39" y="299" fill="#cbd5e1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.0" font-weight="700">Main-session total</text>
+  <rect x="157" y="289" width="210" height="11" rx="2.5" fill="#361218" stroke="#ef4444" stroke-width="0.8"/>
+  <text x="163" y="297.2" fill="#fecaca" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.1">Without plugin: 858,000</text>
+  <rect class="s4-bar-anim" x="157" y="303" width="89" height="12" rx="2.5" fill="#063729" stroke="#10b981" stroke-width="0.9"/>
+  <text x="252" y="312" fill="#6ee7b7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7" font-weight="700">363,000 (-57.7%)</text>
 
-  <rect class="s4-bar-anim" x="157" y="294" width="89" height="12" rx="2.5" fill="#063729" stroke="#10b981" stroke-width="0.9"/>
-  <text x="252" y="303" fill="#6ee7b7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.8" font-weight="700">363,000 (-57.7%)</text>
+  <!-- Combined main + helper -->
+  <text x="39" y="334" fill="#cbd5e1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.0" font-weight="700">Combined total</text>
+  <rect x="157" y="324" width="210" height="11" rx="2.5" fill="#361218" stroke="#ef4444" stroke-width="0.8"/>
+  <text x="163" y="332.2" fill="#fecaca" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.1">Main + helper without plugin</text>
+  <rect class="s4-bar-anim" x="157" y="338" width="141" height="12" rx="2.5" fill="#0c2a44" stroke="#38bdf8" stroke-width="0.9"/>
+  <text x="304" y="347" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7" font-weight="700">-33.0% combined</text>
 
-  <!-- Peak Context -->
-  <text x="39" y="323" fill="#cbd5e1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.1" font-weight="700">Highest single step</text>
-  <rect x="157" y="313" width="164" height="11" rx="2.5" fill="#361218" stroke="#ef4444" stroke-width="0.8"/>
-  <text x="163" y="321.2" fill="#fecaca" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.2">Without plugin: 121,000</text>
+  <!-- Peak single turn -->
+  <text x="39" y="369" fill="#cbd5e1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.0" font-weight="700">Highest single turn</text>
+  <rect x="157" y="359" width="164" height="11" rx="2.5" fill="#361218" stroke="#ef4444" stroke-width="0.8"/>
+  <text x="163" y="367.2" fill="#fecaca" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.1">Without plugin: 121,000</text>
+  <rect class="s4-bar-anim" x="157" y="373" width="99" height="12" rx="2.5" fill="#063729" stroke="#10b981" stroke-width="0.9"/>
+  <text x="262" y="382" fill="#6ee7b7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7" font-weight="700">73,000 (-39.5%)</text>
 
-  <rect class="s4-bar-anim" x="157" y="327" width="99" height="12" rx="2.5" fill="#0c2a44" stroke="#38bdf8" stroke-width="0.9"/>
-  <text x="262" y="336" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.8" font-weight="700">73,000 (-39.5%)</text>
+  <text x="39" y="401" fill="#94a3b8" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="7.7">Helper sends &lt;= 650-tok <tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' fill="#7dd3fc">file:line</tspan> summary; main session does not re-read.</text>
 
-  <text x="39" y="353" fill="#94a3b8" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="7.8">Helper sends &lt;= 650-tok <tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' fill="#7dd3fc">file:line</tspan> summary; main chat skips reading them again.</text>
-  
-
-  <!-- Card 4: Updating While Antigravity Is Open on Windows -->
-  <rect x="446" y="225" width="416" height="146" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
+  <!-- Card 4: Updating Antigravity & Claude Code -->
+  <rect x="446" y="232" width="416" height="190" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
   <g class="card-hdr">
-    <text class="card-hdr-title" x="457" y="245.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700" xml:space="preserve"><tspan fill="#f1f5f9">Updating While Open on Windows (</tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.8" fill="#7dd3fc">install.ps1</tspan><tspan fill="#f1f5f9">)</tspan></text>
-    <g class="card-chip">
-    <rect x="781" y="234" width="70" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
-    <circle cx="789" cy="241.8" r="2.5" fill="#34d399"/>
-    <text x="795" y="244.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">auto backup</text>
+    <text x="457" y="252.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700"><tspan fill="#f1f5f9">Installing &amp; Updating Both Hosts (</tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.7" fill="#7dd3fc">install.ps1</tspan><tspan fill="#f1f5f9">)</tspan></text>
+    <rect x="777" y="241" width="74" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
+    <circle cx="785" cy="248.8" r="2.5" fill="#34d399"/>
+    <text x="791" y="251.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.2" font-weight="600">51/51 tests</text>
+    <line x1="457" y1="261" x2="851" y2="261" stroke="#1e293b" stroke-width="1"/>
   </g>
-    <line x1="457" y1="254" x2="851" y2="254" stroke="#1e293b" stroke-width="1"/>
+  <rect x="457" y="266" width="394" height="146" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
+  <text x="467" y="283" fill="#60a5fa" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6" font-weight="700">$ pwsh -NoProfile -File ./install.ps1 -Install -InstallClaude</text>
+  <text x="467" y="298" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4"><tspan fill="#34d399" font-weight="700">[OK]</tspan><tspan fill="#f8fafc" font-weight="700"> 51 automated tests (22 Antigravity + 29 Claude Code)</tspan></text>
+  <text x="467" y="313" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4"><tspan fill="#34d399" font-weight="700">[OK]</tspan><tspan fill="#f8fafc" font-weight="700"> Pure ASCII (38 files), CRLF &amp; strict agy/claude checks</tspan></text>
+  <g class="s4-sync-hl">
+    <rect x="465" y="320" width="376" height="24" rx="3" fill="#063729" stroke="#047857" stroke-width="0.7"/>
+    <text x="469" y="330" fill="#a7f3d0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4" font-weight="700">[OK] -Install: updates Antigravity in place while open,</text>
+    <text x="469" y="341" fill="#a7f3d0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4" font-weight="700">     with automatic backup and .install-* temp cleanup</text>
   </g>
-  <rect x="457" y="258" width="394" height="90" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
-  <text x="467.0" y="274.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#60a5fa">$ pwsh -NoProfile -File ./install.ps1 -Install</tspan></text>
-  <text x="467.0" y="286.9" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#34d399">[OK]</tspan><tspan fill="#f8fafc" font-weight="700"> Checked ASCII text, CRLF endings &amp; 22 automated tests</tspan></text>
-  <text x="467.0" y="299.1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#34d399">[OK]</tspan><tspan fill="#f8fafc" font-weight="700"> agy plugin validate --strict --json passed (0 findings)</tspan></text>
-  <text x="467.0" y="311.3" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#fbbf24">[INFO]</tspan><tspan fill="#7c8aa5"> Antigravity has plugin folder open; copying files in place</tspan></text>
-  <g class="s4-sync-hl"><rect x="465.0" y="315.3" width="313.1" height="11.2" rx="3" fill="#063729" stroke="#047857" stroke-width="0.7"/><text x="467.0" y="323.5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#a7f3d0" font-weight="700">[OK] Backed up old files, copied update &amp; cleaned temp .install-*</tspan></text></g>
-  <text x="467.0" y="335.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#34d399">[OK]</tspan><tspan fill="#f8fafc" font-weight="700"> Turned token-governor v0.2.0 back on and verified version</tspan></text>
-  
+  <text x="467" y="360" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4"><tspan fill="#34d399" font-weight="700">[OK]</tspan><tspan fill="#f8fafc" font-weight="700"> -InstallClaude: keeps user, project, or local scope</tspan></text>
+  <text x="467" y="375" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4"><tspan fill="#34d399" font-weight="700">[OK]</tspan><tspan fill="#cbd5e1"> Claude hooks launch safely via /bin/sh launcher run-hook.sh</tspan></text>
+  <text x="467" y="390" fill="#94a3b8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4">     (works across Windows spaces/paths, macOS &amp; Linux)</text>
+  <text x="467" y="404" fill="#6ee7b7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4">[OK] Verified token-governor v0.2.0 active in both hosts</text>
 
   <!-- Footer -->
-  <text class="foot-left" x="18" y="389" fill="#7c8aa5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="7.6">If an error happens mid-update on Windows, install.ps1 restores the previous files from its backup and never deletes another plugin's temp folder.</text>
-  <text class="foot-right" x="862" y="389" text-anchor="end" fill="#64748b" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="7.5">rules/AGENTS.md, agents/lean-worker.md, agents/lean-auditor.md, install.ps1</text>
+  <text x="18" y="443" fill="#7c8aa5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="7.7">If an error happens mid-update on Windows, install.ps1 restores from backup and never deletes another plugin's temp folder.</text>
+  <text x="862" y="443" text-anchor="end" fill="#64748b" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="7.5">AGENTS.md, SessionStart, lean-worker, lean-auditor, run-hook.sh, install.ps1</text>
   <g class="s4-prog-wrap">
-    <rect x="18" y="396" width="844" height="2" rx="1" fill="#131e33"/>
-    <rect class="s4-prog" x="18" y="396" width="844" height="2" rx="1" fill="#60a5fa"/>
+    <rect x="18" y="450" width="844" height="2" rx="1" fill="#131e33"/>
+    <rect class="s4-prog" x="18" y="450" width="844" height="2" rx="1" fill="#60a5fa"/>
   </g>
 </svg>

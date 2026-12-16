@@ -1,79 +1,77 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="521" viewBox="0 0 880 521" role="img" aria-labelledby="title desc" xml:space="preserve">
-<title id="title">token-governor 0.2.0: reading in pieces, skipping repeats &amp; chat size warnings</title>
-<desc id="desc">Animated terminal session showing Token Governor 0.2.0 in Antigravity. First, the main chat tries to read all 1840 lines of src/engine.ts (68420 bytes) at once and is told to read at most 600 lines at a time. Second, reading lines 1 to 600 is allowed and its SHA-256 fingerprint 9f3c2a1b from step 14 is saved in &lt;artifactDir&gt;/scratch/.token-governor-7c4a91e0.json. Third, trying to read lines 1 to 600 again while the file has not changed on disk is blocked so the same text is not added to the chat twice. Fourth, passing 80000 tokens triggers a one-time reminder to hand larger tasks to helper agents. Finally, pwsh -NoProfile -File ./install.ps1 -Check runs the read-only checks.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="558" viewBox="0 0 880 558" role="img" aria-labelledby="title desc" xml:space="preserve">
+<title id="title">Token Governor 0.2.0: Antigravity + Claude Code</title>
+<desc id="desc">Animated terminal session showing Token Governor 0.2.0 (token-governor 0.2.0) across Google Antigravity and Anthropic Claude Code. Step 1 refuses a 68 KB file read without a line range. Step 2 allows lines 1 to 600 and saves its SHA-256 hash. Step 3 skips a repeat read of unchanged lines 1 to 600. Step 4 shows a one-time reminder after passing 80,000 tokens to keep reads small and use lean-worker or lean-auditor. Step 5 runs pwsh -NoProfile -File ./install.ps1 -Check across 38 repository files, 51/51 tests, and strict validation for both hosts.</desc>
 <style>
-text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono","DejaVu Sans Mono",monospace;font-size:11.6px;white-space:pre;font-variant-ligatures:none}
-.title{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:12px;font-weight:500;fill:#94a3b8}
-.badge{font-size:10.5px;fill:#93c5fd}
-.text{fill:#cbd5e1}.dim{fill:#64748b}.prompt{fill:#34d399;font-weight:700}.cmd{fill:#f8fafc}
-.blue{fill:#60a5fa}.red{fill:#f87171}.green{fill:#34d399}.amber{fill:#fbbf24}
+text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono","DejaVu Sans Mono",monospace;font-size:10.8px;white-space:pre;font-variant-ligatures:none}
+.title{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:12px;font-weight:600;fill:#cbd5e1}
+.badge{font-size:10.0px;fill:#93c5fd;font-weight:700}
+.text{fill:#cbd5e1}.dim{fill:#64748b}.prompt{fill:#34d399;font-weight:700}.cmd{fill:#f8fafc;font-weight:600}
+.blue{fill:#60a5fa;font-weight:700}.red{fill:#f87171;font-weight:700}.green{fill:#34d399;font-weight:700}.amber{fill:#fbbf24;font-weight:700}
 .cover{opacity:0}
 @keyframes blink{0%,49%{opacity:1}50%,100%{opacity:0}}
 .cursor{animation:blink 1.1s step-end infinite}
-@keyframes r0{0%,2.202%{opacity:0}2.831%,96.018%{opacity:1}100%{opacity:0}}.r0{animation:r0 11.3s linear infinite}
-@keyframes r1{0%,2.202%{opacity:0}2.831%,96.018%{opacity:1}100%{opacity:0}}.r1{animation:r1 11.3s linear infinite}
-@keyframes r2{0%,2.822%{opacity:0}3.451%,96.018%{opacity:1}100%{opacity:0}}.r2{animation:r2 11.3s linear infinite}
-@keyframes r3{0%,3.441%{opacity:0}4.070%,96.018%{opacity:1}100%{opacity:0}}.r3{animation:r3 11.3s linear infinite}
-@keyframes r4{0%,4.061%{opacity:0}4.690%,96.018%{opacity:1}100%{opacity:0}}.r4{animation:r4 11.3s linear infinite}
-@keyframes r5{0%,15.034%{opacity:0}15.663%,96.018%{opacity:1}100%{opacity:0}}.r5{animation:r5 11.3s linear infinite}
-@keyframes r6{0%,15.034%{opacity:0}15.663%,96.018%{opacity:1}100%{opacity:0}}.r6{animation:r6 11.3s linear infinite}
-@keyframes r7{0%,15.654%{opacity:0}16.283%,96.018%{opacity:1}100%{opacity:0}}.r7{animation:r7 11.3s linear infinite}
-@keyframes r8{0%,26.627%{opacity:0}27.256%,96.018%{opacity:1}100%{opacity:0}}.r8{animation:r8 11.3s linear infinite}
-@keyframes r9{0%,26.627%{opacity:0}27.256%,96.018%{opacity:1}100%{opacity:0}}.r9{animation:r9 11.3s linear infinite}
-@keyframes r10{0%,27.247%{opacity:0}27.876%,96.018%{opacity:1}100%{opacity:0}}.r10{animation:r10 11.3s linear infinite}
-@keyframes r11{0%,27.866%{opacity:0}28.495%,96.018%{opacity:1}100%{opacity:0}}.r11{animation:r11 11.3s linear infinite}
-@keyframes r12{0%,38.840%{opacity:0}39.469%,96.018%{opacity:1}100%{opacity:0}}.r12{animation:r12 11.3s linear infinite}
-@keyframes r13{0%,38.840%{opacity:0}39.469%,96.018%{opacity:1}100%{opacity:0}}.r13{animation:r13 11.3s linear infinite}
-@keyframes r14{0%,39.459%{opacity:0}40.088%,96.018%{opacity:1}100%{opacity:0}}.r14{animation:r14 11.3s linear infinite}
-@keyframes r15{0%,40.078%{opacity:0}40.707%,96.018%{opacity:1}100%{opacity:0}}.r15{animation:r15 11.3s linear infinite}
-@keyframes r16{0%,40.698%{opacity:0}41.327%,96.018%{opacity:1}100%{opacity:0}}.r16{animation:r16 11.3s linear infinite}
-@keyframes r17{0%,51.671%{opacity:0}52.300%,96.018%{opacity:1}100%{opacity:0}}.r17{animation:r17 11.3s linear infinite}
-@keyframes r18{0%,53.972%{opacity:0}54.601%,96.018%{opacity:1}100%{opacity:0}}.r18{animation:r18 11.3s linear infinite}
-@keyframes c18{0%,53.972%{opacity:0;transform:translateX(0)}53.982%{opacity:1;transform:translateX(0);animation-timing-function:steps(42,end)}59.977%,61.924%{opacity:1;transform:translateX(285.60px)}62.278%,100%{opacity:0;transform:translateX(285.60px)}}.c18{animation:c18 11.3s linear infinite}
-@keyframes r19{0%,62.622%{opacity:0}63.251%,96.018%{opacity:1}100%{opacity:0}}.r19{animation:r19 11.3s linear infinite}
-@keyframes r20{0%,63.241%{opacity:0}63.870%,96.018%{opacity:1}100%{opacity:0}}.r20{animation:r20 11.3s linear infinite}
-@keyframes r21{0%,63.861%{opacity:0}64.490%,96.018%{opacity:1}100%{opacity:0}}.r21{animation:r21 11.3s linear infinite}
-@keyframes r22{0%,64.480%{opacity:0}65.109%,96.018%{opacity:1}100%{opacity:0}}.r22{animation:r22 11.3s linear infinite}
-@keyframes r23{0%,68.197%{opacity:0}68.826%,96.018%{opacity:1}100%{opacity:0}}.r23{animation:r23 11.3s linear infinite}
-@keyframes prog{0%{transform:scaleX(0);opacity:0.65}96.018%{transform:scaleX(1);opacity:0.65}100%{transform:scaleX(1);opacity:0}}.prog-fill{transform-origin:14px 516px;animation:prog 11.3s linear infinite}
+@keyframes r0{0%,2.0%{opacity:0}2.6%,96.0%{opacity:1}100%{opacity:0}}.r0{animation:r0 12.2s linear infinite}
+@keyframes r1{0%,2.6%{opacity:0}3.2%,96.0%{opacity:1}100%{opacity:0}}.r1{animation:r1 12.2s linear infinite}
+@keyframes r2{0%,3.4%{opacity:0}4.0%,96.0%{opacity:1}100%{opacity:0}}.r2{animation:r2 12.2s linear infinite}
+@keyframes r3{0%,4.0%{opacity:0}4.6%,96.0%{opacity:1}100%{opacity:0}}.r3{animation:r3 12.2s linear infinite}
+@keyframes r4{0%,15.0%{opacity:0}15.6%,96.0%{opacity:1}100%{opacity:0}}.r4{animation:r4 12.2s linear infinite}
+@keyframes r5{0%,15.6%{opacity:0}16.2%,96.0%{opacity:1}100%{opacity:0}}.r5{animation:r5 12.2s linear infinite}
+@keyframes r6{0%,16.4%{opacity:0}17.0%,96.0%{opacity:1}100%{opacity:0}}.r6{animation:r6 12.2s linear infinite}
+@keyframes r7{0%,27.5%{opacity:0}28.1%,96.0%{opacity:1}100%{opacity:0}}.r7{animation:r7 12.2s linear infinite}
+@keyframes r8{0%,28.1%{opacity:0}28.7%,96.0%{opacity:1}100%{opacity:0}}.r8{animation:r8 12.2s linear infinite}
+@keyframes r9{0%,28.9%{opacity:0}29.5%,96.0%{opacity:1}100%{opacity:0}}.r9{animation:r9 12.2s linear infinite}
+@keyframes r10{0%,29.5%{opacity:0}30.1%,96.0%{opacity:1}100%{opacity:0}}.r10{animation:r10 12.2s linear infinite}
+@keyframes r11{0%,40.5%{opacity:0}41.1%,96.0%{opacity:1}100%{opacity:0}}.r11{animation:r11 12.2s linear infinite}
+@keyframes r12{0%,41.3%{opacity:0}41.9%,96.0%{opacity:1}100%{opacity:0}}.r12{animation:r12 12.2s linear infinite}
+@keyframes r13{0%,41.9%{opacity:0}42.5%,96.0%{opacity:1}100%{opacity:0}}.r13{animation:r13 12.2s linear infinite}
+@keyframes r14{0%,42.5%{opacity:0}43.1%,96.0%{opacity:1}100%{opacity:0}}.r14{animation:r14 12.2s linear infinite}
+@keyframes r15{0%,53.5%{opacity:0}54.1%,96.0%{opacity:1}100%{opacity:0}}.r15{animation:r15 12.2s linear infinite}
+@keyframes r16{0%,55.5%{opacity:0}56.1%,96.0%{opacity:1}100%{opacity:0}}.r16{animation:r16 12.2s linear infinite}
+@keyframes c16{0%,55.5%{opacity:0;transform:translateX(0)}55.52%{opacity:1;transform:translateX(0);animation-timing-function:steps(42,end)}61.8%,63.5%{opacity:1;transform:translateX(276px)}63.9%,100%{opacity:0;transform:translateX(276px)}}.c16{animation:c16 12.2s linear infinite}
+@keyframes r17{0%,64.4%{opacity:0}65.0%,96.0%{opacity:1}100%{opacity:0}}.r17{animation:r17 12.2s linear infinite}
+@keyframes r18{0%,65.4%{opacity:0}66.0%,96.0%{opacity:1}100%{opacity:0}}.r18{animation:r18 12.2s linear infinite}
+@keyframes r19{0%,66.4%{opacity:0}67.0%,96.0%{opacity:1}100%{opacity:0}}.r19{animation:r19 12.2s linear infinite}
+@keyframes r20{0%,67.4%{opacity:0}68.0%,96.0%{opacity:1}100%{opacity:0}}.r20{animation:r20 12.2s linear infinite}
+@keyframes r21{0%,68.4%{opacity:0}69.0%,96.0%{opacity:1}100%{opacity:0}}.r21{animation:r21 12.2s linear infinite}
+@keyframes r22{0%,71.5%{opacity:0}72.1%,96.0%{opacity:1}100%{opacity:0}}.r22{animation:r22 12.2s linear infinite}
+@keyframes prog{0%{transform:scaleX(0);opacity:0.65}96.0%{transform:scaleX(1);opacity:0.65}100%{transform:scaleX(1);opacity:0}}.prog-fill{transform-origin:14px 551px;animation:prog 12.2s linear infinite}
 @media (prefers-reduced-motion: reduce) { .anim-step, .cursor { animation: none !important; opacity: 1 !important; } .cover, .prog-wrap { animation: none !important; display: none !important; } }
 </style>
-<rect x="0.5" y="0.5" width="879" height="520" rx="10" fill="#0b1120" stroke="#1e293b"/>
+<rect x="0.5" y="0.5" width="879" height="557" rx="10" fill="#0b1120" stroke="#1e293b"/>
 <path d="M0.5 36V10.5A10 10 0 0 1 10.5 0.5H869.5A10 10 0 0 1 879.5 10.5V36Z" fill="#0f172a"/>
 <line x1="0.5" y1="36" x2="879.5" y2="36" stroke="#1e293b"/>
 <circle cx="20" cy="18" r="5.5" fill="#ef4444" fill-opacity="0.85"/>
 <circle cx="38" cy="18" r="5.5" fill="#f59e0b" fill-opacity="0.85"/>
 <circle cx="56" cy="18" r="5.5" fill="#22c55e" fill-opacity="0.85"/>
-<text class="title" x="440" y="22" text-anchor="middle">token-governor 0.2.0: reading in pieces, skipping repeats &amp; chat size warnings</text>
-<rect x="733" y="8" width="133" height="20" rx="5" fill="#172033" stroke="#2b3b54"/>
-<text class="badge" x="799.5" y="21.5" text-anchor="middle">Antigravity plugin</text>
-<g class="anim-step r0"><text class="dim" x="18.00" y="63.60" textLength="489.60" lengthAdjust="spacingAndGlyphs"># Main chat tries to read an entire 68 KB file at once (limit is 32 KB):</text></g>
-<g class="anim-step r1"><text class="dim" x="18.00" y="81.10" textLength="68.00" lengthAdjust="spacingAndGlyphs">PreToolUse</text><text class="cmd" x="92.80" y="81.10" textLength="61.20" lengthAdjust="spacingAndGlyphs">read_file</text><text class="dim" x="160.80" y="81.10" textLength="265.20" lengthAdjust="spacingAndGlyphs">src/engine.ts (68420 bytes, 1840 lines)</text></g>
-<g class="anim-step r2"><text class="red" x="18.00" y="98.60" textLength="34.00" lengthAdjust="spacingAndGlyphs">deny:</text><text class="text" x="58.80" y="98.60" textLength="768.40" lengthAdjust="spacingAndGlyphs">src/engine.ts is 68420 bytes (1840 lines). Pass both StartLine and EndLine (max 600-line span, e.g. StartLine: 1,</text></g>
-<g class="anim-step r3"><text class="text" x="18.00" y="116.10" textLength="775.20" lengthAdjust="spacingAndGlyphs">EndLine: 600) for targeted sections, run a scratch search script, or delegate full-file analysis to lean-auditor /</text></g>
-<g class="anim-step r4"><text class="text" x="18.00" y="133.60" textLength="81.60" lengthAdjust="spacingAndGlyphs">lean-worker.</text></g>
-<g class="anim-step r5"><text class="dim" x="18.00" y="158.10" textLength="510.00" lengthAdjust="spacingAndGlyphs"># Agent reads lines 1 to 600 instead; hook saves file fingerprint 9f3c2a1b:</text></g>
-<g class="anim-step r6"><text class="dim" x="18.00" y="175.60" textLength="68.00" lengthAdjust="spacingAndGlyphs">PreToolUse</text><text class="cmd" x="92.80" y="175.60" textLength="61.20" lengthAdjust="spacingAndGlyphs">read_file</text><text class="dim" x="160.80" y="175.60" textLength="285.60" lengthAdjust="spacingAndGlyphs">src/engine.ts (StartLine: 1, EndLine: 600)</text><text class="green" x="460.00" y="175.60" textLength="34.00" lengthAdjust="spacingAndGlyphs">allow</text></g>
-<g class="anim-step r7"><text class="dim" x="18.00" y="193.10" textLength="74.80" lengthAdjust="spacingAndGlyphs">PostToolUse</text><text class="cmd" x="99.60" y="193.10" textLength="61.20" lengthAdjust="spacingAndGlyphs">read_file</text><text class="dim" x="167.60" y="193.10" textLength="108.80" lengthAdjust="spacingAndGlyphs">-&gt; saved SHA-256</text><text class="amber" x="283.20" y="193.10" textLength="54.40" lengthAdjust="spacingAndGlyphs">9f3c2a1b</text><text class="dim" x="344.40" y="193.10" textLength="435.20" lengthAdjust="spacingAndGlyphs">(step 14) in &lt;artifactDir&gt;/scratch/.token-governor-7c4a91e0.json</text></g>
-<g class="anim-step r8"><text class="dim" x="18.00" y="217.60" textLength="516.80" lengthAdjust="spacingAndGlyphs"># Later, agent asks for lines 1 to 600 again while the file has not changed:</text></g>
-<g class="anim-step r9"><text class="dim" x="18.00" y="235.10" textLength="68.00" lengthAdjust="spacingAndGlyphs">PreToolUse</text><text class="cmd" x="92.80" y="235.10" textLength="61.20" lengthAdjust="spacingAndGlyphs">read_file</text><text class="dim" x="160.80" y="235.10" textLength="285.60" lengthAdjust="spacingAndGlyphs">src/engine.ts (StartLine: 1, EndLine: 600)</text></g>
-<g class="anim-step r10"><text class="red" x="18.00" y="252.60" textLength="34.00" lengthAdjust="spacingAndGlyphs">deny:</text><text class="text" x="58.80" y="252.60" textLength="768.40" lengthAdjust="spacingAndGlyphs">Identical content (src/engine.ts, SHA-256 9f3c2a1b, unchanged on disk) is already in active context from step 14.</text></g>
-<g class="anim-step r11"><text class="text" x="18.00" y="270.10" textLength="272.00" lengthAdjust="spacingAndGlyphs">Reuse it directly instead of re-reading.</text></g>
-<g class="anim-step r12"><text class="dim" x="18.00" y="294.60" textLength="544.00" lengthAdjust="spacingAndGlyphs"># Chat passes 80,000 tokens; hook records the warning first, then shows it once:</text></g>
-<g class="anim-step r13"><text class="blue" x="18.00" y="312.10" textLength="108.80" lengthAdjust="spacingAndGlyphs">[token-governor]</text><text class="text" x="133.60" y="312.10" textLength="686.80" lengthAdjust="spacingAndGlyphs">Context is at ~82K tokens (delegation threshold: 80K). Since Coordinator context is &gt;= 60K, keep only</text></g>
-<g class="anim-step r14"><text class="text" x="18.00" y="329.60" textLength="822.80" lengthAdjust="spacingAndGlyphs">targeted spot-checks inline via bounded StartLine/EndLine reads (&lt;= 600 lines) or consolidated scratch/ scripts, delegate</text></g>
-<g class="anim-step r15"><text class="text" x="18.00" y="347.10" textLength="782.00" lengthAdjust="spacingAndGlyphs">multi-file, &gt;= 45K-token, or multi-stage work to lean-worker, lean-auditor, or run_workflow (max 2 concurrent heavy</text></g>
-<g class="anim-step r16"><text class="text" x="18.00" y="364.60" textLength="625.60" lengthAdjust="spacingAndGlyphs">workers), and do not re-read files once a subagent returns tool-verified file:line evidence.</text></g>
-<g class="anim-step r17"><text class="dim" x="18.00" y="389.10" textLength="482.80" lengthAdjust="spacingAndGlyphs"># Run the read-only check script to test the files and plugin settings:</text></g>
-<g class="anim-step r18"><text class="prompt" x="18.00" y="406.60" textLength="6.80" lengthAdjust="spacingAndGlyphs">$</text><text class="cmd" x="31.60" y="406.60" textLength="285.60" lengthAdjust="spacingAndGlyphs">pwsh -NoProfile -File ./install.ps1 -Check</text></g>
-<g class="cover c18"><rect x="31.60" y="395.00" width="848.40" height="17.5" fill="#0b1120"/><rect x="31.60" y="396.50" width="6.80" height="14.00" fill="#e2e8f0"/></g>
-<g class="anim-step r19"><text class="green" x="18.00" y="424.10" textLength="27.20" lengthAdjust="spacingAndGlyphs">[OK]</text><text class="text" x="52.00" y="424.10" textLength="605.20" lengthAdjust="spacingAndGlyphs">Pure ASCII verified across 28 repository files; install.ps1 uses strict CRLF (573 lines).</text></g>
-<g class="anim-step r20"><text class="green" x="18.00" y="441.60" textLength="27.20" lengthAdjust="spacingAndGlyphs">[OK]</text><text class="text" x="52.00" y="441.60" textLength="550.80" lengthAdjust="spacingAndGlyphs">NoDefaultCurrentDirectoryInExePath=1 confirmed in persistent Windows environment.</text></g>
-<g class="anim-step r21"><text class="green" x="18.00" y="459.10" textLength="27.20" lengthAdjust="spacingAndGlyphs">[OK]</text><text class="text" x="52.00" y="459.10" textLength="129.20" lengthAdjust="spacingAndGlyphs">node --test passed.</text></g>
-<g class="anim-step r22"><text class="green" x="18.00" y="476.60" textLength="27.20" lengthAdjust="spacingAndGlyphs">[OK]</text><text class="text" x="52.00" y="476.60" textLength="571.20" lengthAdjust="spacingAndGlyphs">agy plugin validate --strict --json passed (findings=0, agents=2, hooks=1, rules=1).</text></g>
-<g class="anim-step r23"><text class="prompt" x="18.00" y="497.10" textLength="6.80" lengthAdjust="spacingAndGlyphs">$</text><rect class="cursor" x="31.60" y="487.00" width="6.80" height="14.00" fill="#e2e8f0"/></g>
+<text class="title" x="392" y="22.5" text-anchor="middle">Token Governor 0.2.0: Antigravity + Claude Code</text>
+<rect x="704" y="8" width="162" height="20" rx="5" fill="#172033" stroke="#2b3b54"/>
+<text class="badge" x="785" y="21.5" text-anchor="middle">token-governor 0.2.0</text>
+<g class="anim-step r0"><text class="dim" x="18" y="62"># 1. Main session tries to open a 68 KB file without a line range (limit is 32 KB / 600 lines):</text></g>
+<g class="anim-step r1"><text x="18" y="80"><tspan class="dim">PreToolUse  </tspan><tspan class="cmd">read_file / Read</tspan><tspan class="dim">  src/engine.ts (68,420 bytes, 1,840 lines)</tspan></text></g>
+<g class="anim-step r2"><text x="18" y="98"><tspan class="red">deny:</tspan><tspan class="text"> src/engine.ts is 68,420 bytes (1,840 lines). Pass a line range (&lt;= 600 lines via StartLine/EndLine</tspan></text></g>
+<g class="anim-step r3"><text class="text" x="18" y="116">      or offset/limit), run a short search script first, or start lean-auditor / lean-worker.</text></g>
+<g class="anim-step r4"><text class="dim" x="18" y="143"># 2. Bounded read of lines 1..600 opens cleanly and its SHA-256 hash is recorded:</text></g>
+<g class="anim-step r5"><text x="18" y="161"><tspan class="dim">PreToolUse  </tspan><tspan class="cmd">read_file / Read</tspan><tspan class="dim">  src/engine.ts (lines 1..600)  </tspan><tspan class="green">-&gt; allow</tspan></text></g>
+<g class="anim-step r6"><text x="18" y="179"><tspan class="dim">PostToolUse </tspan><tspan class="cmd">read_file / Read</tspan><tspan class="dim">  -&gt; confirmed SHA-256 </tspan><tspan class="amber">9f3c2a1b</tspan><tspan class="dim"> (step 14) in saved session state</tspan></text></g>
+<g class="anim-step r7"><text class="dim" x="18" y="206"># 3. Repeat read of unchanged lines 1..600 is skipped and points back to step 14:</text></g>
+<g class="anim-step r8"><text x="18" y="224"><tspan class="dim">PreToolUse  </tspan><tspan class="cmd">read_file / Read</tspan><tspan class="dim">  src/engine.ts (lines 1..600)</tspan></text></g>
+<g class="anim-step r9"><text x="18" y="242"><tspan class="red">deny:</tspan><tspan class="text"> Unchanged lines 1..600 of src/engine.ts (SHA-256 9f3c2a1b) are already in this chat from step 14.</tspan></text></g>
+<g class="anim-step r10"><text class="text" x="18" y="260">      Use the text from step 14 instead of reading the same lines again.</text></g>
+<g class="anim-step r11"><text class="dim" x="18" y="287"># 4. Session crosses 80,000 tokens; saves flag to disk first, then shows one-time reminder:</text></g>
+<g class="anim-step r12"><text x="18" y="305"><tspan class="blue">[token-governor]</tspan><tspan class="text"> Session is at ~82,000 tokens (reminder at 80,000). Keep main-session reads small</tspan></text></g>
+<g class="anim-step r13"><text class="text" x="18" y="323">      (&lt;= 600 lines), hand multi-file edits or reviews to lean-worker or lean-auditor (max 2 at once),</text></g>
+<g class="anim-step r14"><text class="text" x="18" y="341">      and do not re-read files after a helper returns its short file:line report.</text></g>
+<g class="anim-step r15"><text class="dim" x="18" y="368"># 5. Run read-only checks for pure ASCII, 51 tests, and both v0.2.0 plugin packages:</text></g>
+<g class="anim-step r16"><text x="18" y="386"><tspan class="prompt">$</tspan><tspan class="cmd"> pwsh -NoProfile -File ./install.ps1 -Check</tspan></text></g>
+<g class="cover c16"><rect x="31" y="374" width="832" height="17" fill="#0b1120"/><rect x="31" y="375.5" width="6.5" height="13.5" fill="#e2e8f0"/></g>
+<g class="anim-step r17"><text x="18" y="405"><tspan class="green">[OK]</tspan><tspan class="text"> Pure ASCII verified across 38 repository files; install.ps1 uses strict CRLF (1214 lines).</tspan></text></g>
+<g class="anim-step r18"><text x="18" y="423"><tspan class="green">[OK]</tspan><tspan class="text"> NoDefaultCurrentDirectoryInExePath=1 confirmed in persistent Windows environment.</tspan></text></g>
+<g class="anim-step r19"><text x="18" y="441"><tspan class="green">[OK]</tspan><tspan class="text"> 51/51 tests passed (22 Antigravity + 29 Claude Code) via node --test.</tspan></text></g>
+<g class="anim-step r20"><text x="18" y="459"><tspan class="green">[OK]</tspan><tspan class="text"> agy plugin validate --strict --json passed for token-governor 0.2.0 (findings=0, agents=2, hooks=1, rules=1).</tspan></text></g>
+<g class="anim-step r21"><text x="18" y="477"><tspan class="green">[OK]</tspan><tspan class="text"> claude plugin validate --strict --json passed for token-governor 0.2.0 (errors=0, hooks=6, agents=2).</tspan></text></g>
+<g class="anim-step r22"><text class="prompt" x="18" y="502">$</text><rect class="cursor" x="31" y="491" width="6.5" height="13.5" fill="#e2e8f0"/></g>
 <g class="prog-wrap">
-  <rect x="14" y="516" width="852" height="2" rx="1" fill="#162033"/>
-  <rect class="prog-fill" x="14" y="516" width="852" height="2" rx="1" fill="#34d399"/>
+  <rect x="14" y="551" width="852" height="2" rx="1" fill="#162033"/>
+  <rect class="prog-fill" x="14" y="551" width="852" height="2" rx="1" fill="#34d399"/>
 </g>
 </svg>

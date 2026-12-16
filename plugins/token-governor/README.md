@@ -1,33 +1,37 @@
-# Token Governor Plugin Reference
+# Token Governor for Google Antigravity
 
-Token Governor is a plugin for the Antigravity code editor (`agy`) that cuts AI token usage by 60 to 80% on Windows, macOS, and Linux. It uses only built-in Node.js modules (no extra `npm` packages, background servers, or internet calls), keeps your chosen AI model (`Model: "inherit"`), keeps Antigravity's normal permission prompts and terminal sandbox settings, and works side by side with `trailmark-antigravity`.
+Token Governor (`v0.2.0`) is a plugin for Google Antigravity (`agy` command-line tool and code editor) that reduces AI input token use on Windows, macOS, and Linux. It uses only built-in Node.js 22+ modules (`fs`, `path`, `crypto`, and `perf_hooks`; zero external `npm` packages, zero background programs, and zero network calls), keeps your selected AI model (`Model: "inherit"`), keeps Antigravity's built-in permission prompts and terminal sandbox rules, and runs alongside `trailmark-antigravity`. A companion bundle for Anthropic Claude Code and Claude Desktop's **Code** tab lives in `plugins/token-governor-claude/`.
 
-## Files Included in This Plugin
+In a 4-turn multi-file comparison measured in Antigravity, Token Governor reduced total input tokens in the main session by `57.7%` (`858,000` down to `363,000`), reduced the largest single turn by `39.5%` (`121,000` down to `73,000`), and reduced combined input tokens across the main session and helper sessions by `33.0%` (`1,306,000` down to `875,000`). When extra Model Context Protocol (MCP) tool servers were connected in Antigravity, helper step-1 tool-list size dropped from about `25,800` tokens to `13,500`-`14,700` tokens.
 
+## Files Included in This Bundle
+
+- `plugin.json`: Antigravity plugin manifest (`token-governor` `v0.2.0`).
 - `hooks.json` and `scripts/token-governor.js`:
   - **Before opening a file (`PreToolUse` on `read_file` and `view_file`, `--pre-read`):**
-    - Keeps Antigravity's normal permission prompts intact: returns `"allow"` only for plain single-link files sitting directly inside your open project folders (`workspacePaths`) with no shortcut links or folder junctions in their path, and returns `"ask"` for files outside your project, missing files, or linked paths.
-    - Stops repeat reads of unchanged files (`<= 5 MB`) by computing a SHA-256 fingerprint of the file bytes and combining it with the file path, `StartLine`, `EndLine`, and `ByteOffset`. Places a 15-second `pending` hold while a read runs.
-    - Requires large text files to be read in smaller pieces (`StartLine` and `EndLine` covering at most `600` lines on text files over `32,000` bytes in your main chat, and at most `800` lines on text files over `36,000` bytes in helper agents). Images, PDFs, audio/video, archives, and binary files open normally; `.svg` files are plain XML text and still use line ranges when large.
+    - **Keeps permission prompts intact:** Returns `"allow"` only for regular single-link files inside your open project folders (`workspacePaths`) when no parent folder is a symbolic link or Windows folder junction. Returns `"ask"` for files outside your project, missing files, multi-link files, or linked paths so Antigravity shows its normal approval prompt. Terminal commands (`run_command`) are not hooked.
+    - **Reads large text files in line ranges:** Text files over `32,000` bytes in your main session (which Antigravity calls the *Coordinator*) must pass `StartLine` and `EndLine` covering at most `600` lines. Helper sessions (subagents) allow up to `36,000` bytes and `800` lines per read. Images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.ico`), PDFs (`.pdf`), audio and video (`.mp3`, `.wav`, `.ogg`, `.flac`, `.mp4`, `.webm`, `.mov`), archives (`.zip`, `.gz`, `.7z`), fonts (`.woff`, `.woff2`, `.ttf`, `.otf`), executables (`.exe`, `.dll`), and any file with a zero byte (`0x00`) in its first `8 KB` (such as `.wasm`) open normally; `.svg` files are plain XML text and still require line ranges when over the byte limit.
+    - **Skips repeat reads of unchanged files:** For regular files up to `5 MB`, calculates a SHA-256 hash (a fixed-length code calculated from every byte in a file that changes if even one character changes) and combines it with the real file path, `StartLine`, `EndLine`, and `ByteOffset`. Saves a `"reads"` list (up to `512` entries, kept under `64 KB`) outside your repository in `<artifactDir>/scratch/.token-governor-<conversationId>.json` (inside Antigravity's per-session data folder for that conversation ID). If the exact same unchanged range was already confirmed in this session, or is already running within a 15-second `pending` hold, blocks the duplicate read and points to the earlier turn.
   - **After opening a file (`PostToolUse` on `read_file` and `view_file`, `--post-read`):**
-    - Always outputs `{}` and never alters the file text returned to the agent.
-    - Marks the `pending` hold as `confirmed` when the read succeeds with no error, or deletes the `pending` hold right away if the read failed or was declined so trying again is never blocked.
+    - Always outputs `{}` and never changes the file text returned to the agent.
+    - Marks the matching `callId` `pending` hold as `confirmed` when the read finishes without an error (or re-hashes the file on disk when `callId` is absent), clears older hashes for that file if it was recently edited, or deletes the `pending` hold right away if the read failed or was declined so retrying is never blocked.
   - **Before each model step (`PreInvocation`, `--pre-invocation`):**
-    - Reads the end of the session's chat log (`transcript_full.jsonl`) to check how many tokens the chat has used so far, saves the warning flag to the session's scratch `.json` file first so a reminder never repeats in a loop, and adds one reminder at `80,000` tokens and `135,000` tokens in the main chat (or `135,000` tokens in a helper agent).
-    - Clears the saved read list and warning flags automatically once after Antigravity summarizes a long chat (`# Resuming from a compaction`).
-- `agents/lean-worker.md`: Helper agent for editing files, running commands, and checking tests, loaded with only 6 built-in tools (`read_file`, `edit_file`, `write_file`, `run_command`, `manage_task`, `send_message`) and no extra plug-in (MCP) tool lists.
-- `agents/lean-auditor.md`: Read-only helper agent for searching code, reviewing diffs, and checking docs, loaded with only 3 built-in tools (`read_file`, `run_command`, `send_message`) and no extra plug-in (MCP) tool lists.
-- `rules/AGENTS.md`: Short (`< 3 KB`) guide telling the main chat when to handle quick tasks directly (`<= 5` steps and `< 45,000` tokens while the main chat is under `60,000` tokens), when to hand larger tasks to `lean-worker` or `lean-auditor` without re-reading files the helper already checked (`file:line` summary `<= 650` tokens), and which commands need host terminal access on Windows.
+    - Reads the end of `transcript_full.jsonl` (the session log file storing one JSON record per line) and adds `input_tokens + cache_read_tokens + output_tokens` from the latest model reply plus up to `25,000` estimated tokens per new message after that reply. Writes the reminder flag (`coord_80k`, `coord_135k`, or `worker_135k`) to `<artifactDir>/scratch/.token-governor-<conversationId>.json` before returning any message so reminders never repeat on later steps, and adds one reminder at `80,000` tokens and `135,000` tokens in the main session (or `135,000` tokens in a helper session).
+    - Resets the saved read list and reminder flags once after Antigravity summarizes a long chat (`# Resuming from a compaction`), and resets reminder flags if token use drops below `65,000`.
+- `agents/lean-worker.md`: Helper subagent for editing files, running scripts, and verifying tests (`Model: "inherit"`), loading only 6 built-in tools (`read_file`, `edit_file`, `write_file`, `run_command`, `manage_task`, `send_message`) without extra connected MCP server tool descriptions.
+- `agents/lean-auditor.md`: Read-only helper subagent for searching code, reviewing diffs, and checking docs (`Model: "inherit"`), loading only 3 built-in tools (`read_file`, `run_command`, `send_message`) without extra connected MCP server tool descriptions.
+- `rules/AGENTS.md`: Short (`< 3 KB`) routing instructions telling the main session when to run quick tasks directly (`< 60,000` main-session tokens, `<= 5` turns, and `< 45,000` tokens of file or command output), when to start `lean-worker` or `lean-auditor` (`<= 2` heavy helpers at once returning `<= 650`-token `file:line` summaries without re-reading every file in the main session), and which commands on Windows require host terminal access.
 
 ## Installing or Updating From the Repository
 
-From the top of the `token-governor` repository, `agy plugin install` copies `plugins/token-governor/` into `~/.gemini/config/plugins/token-governor/` on Windows, macOS, or Linux:
+From the root of a local `token-governor` clone, validate and install `plugins/token-governor/` into `~/.gemini/config/plugins/token-governor/` on Windows, macOS, or Linux:
 
 ```sh
+agy plugin validate ./plugins/token-governor --strict
 agy plugin install ./plugins/token-governor
 ```
 
-On Windows with PowerShell 7 (`pwsh`), `install.ps1 -Install` runs the ASCII, `CRLF`, `node --test`, and `agy plugin validate --strict` checks first and updates the files in place even while Antigravity is open:
+On Windows with PowerShell 7 (`pwsh`), `install.ps1 -Install` checks ASCII characters, `CRLF` (Windows two-character) line endings on `install.ps1`, both automated test suites, and `agy plugin validate --strict --json`, then installs or updates the files in place even while Antigravity is open:
 
 ```powershell
 pwsh -NoProfile -File ./install.ps1 -Install
