@@ -31,6 +31,8 @@
   --glow-crimson: rgba(232, 75, 95, 0.24);
   --input-bg: rgba(7, 17, 25, 0.82);
   --row-hover: rgba(43, 227, 198, 0.05);
+  --tip-bg: rgba(7, 18, 27, 0.94);
+  --tip-border: rgba(43, 227, 198, 0.46);
 
   --font-sans: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
   --font-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, ui-monospace, monospace;
@@ -63,6 +65,8 @@
   --glow-crimson: rgba(244, 63, 94, 0.28);
   --input-bg: rgba(7, 10, 16, 0.88);
   --row-hover: rgba(77, 243, 216, 0.055);
+  --tip-bg: rgba(10, 14, 22, 0.95);
+  --tip-border: rgba(77, 243, 216, 0.48);
 }
 
 *,
@@ -124,11 +128,17 @@ body {
 [data-low-gpu="true"] .glass-card,
 [data-low-gpu="true"] .control-toolbar,
 [data-low-gpu="true"] .ts-tooltip,
+[data-low-gpu="true"] .hud-tooltip,
 [data-low-gpu="true"] .project-popover {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   background: var(--bg-surface);
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+}
+
+[data-low-gpu="true"] .reactor-arc.arc-active,
+[data-low-gpu="true"] .savings-donut-fill {
+  filter: none;
 }
 
 [data-low-gpu="true"] .status-dot {
@@ -710,6 +720,28 @@ body {
   overflow: visible;
 }
 
+.savings-donut-track,
+.savings-donut-fill,
+.reactor-track,
+.reactor-arc {
+  cursor: help;
+}
+
+.savings-donut-fill {
+  transition: stroke-dasharray 0.28s ease, stroke-dashoffset 0.28s ease, opacity 0.18s ease;
+}
+
+.reactor-arc {
+  opacity: 0.22;
+  filter: none;
+  transition: opacity 0.22s ease;
+}
+
+.reactor-arc.arc-active {
+  opacity: 0.95;
+  filter: url(#ring-glow);
+}
+
 .reactor-center {
   position: absolute;
   inset: 0;
@@ -719,33 +751,49 @@ body {
   justify-content: center;
   text-align: center;
   pointer-events: none;
-  padding-top: 4px;
+  padding-top: 2px;
+}
+
+.reactor-donut-hit,
+.reactor-ctx-hit {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: auto;
+  cursor: help;
+  border-radius: 8px;
+  outline: none;
 }
 
 .reactor-title {
-  font-size: 10.5px;
+  font-size: 9.8px;
   font-weight: 600;
-  line-height: 1.22;
+  line-height: 1.18;
   color: var(--text-secondary);
 }
 
 .reactor-pct {
-  margin-top: 2px;
-  font-size: 32px;
+  margin-top: 1px;
+  font-size: 27px;
   font-weight: 700;
   letter-spacing: -0.03em;
-  line-height: 1.05;
+  line-height: 1.04;
   font-variant-numeric: tabular-nums;
   color: var(--text-primary);
   text-shadow: 0 0 18px var(--glow-cyan);
 }
 
+.reactor-pct.is-negative {
+  color: var(--accent-crimson);
+  text-shadow: 0 0 16px var(--glow-crimson);
+}
+
 .reactor-badge {
-  margin-top: 5px;
-  padding: 2px 9px;
+  margin-top: 4px;
+  padding: 1.5px 8px;
   border-radius: 999px;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 700;
   letter-spacing: 0.06em;
   border: 1px solid rgba(43, 227, 198, 0.45);
@@ -772,11 +820,11 @@ body {
 }
 
 .reactor-ctx {
-  margin-top: 6px;
+  margin-top: 4px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  line-height: 1.15;
+  line-height: 1.12;
 }
 
 .reactor-ctx-label {
@@ -2061,11 +2109,61 @@ body {
   }
 }
 
+/* Frosted Plain-English HUD Tooltip */
+[data-tip-title]:not(button):not(select):not(input):not(label) {
+  cursor: help;
+}
+
+[data-tip-title]:focus-visible {
+  outline: 1px solid var(--border-accent);
+  outline-offset: 2px;
+}
+
+.hud-tooltip {
+  position: fixed;
+  top: 12px;
+  left: 12px;
+  z-index: 60;
+  min-width: 210px;
+  max-width: 344px;
+  padding: 10px 13px;
+  border-radius: 11px;
+  border: 1px solid var(--tip-border);
+  background: var(--tip-bg);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: inset 0 1px 0 var(--glass-inset), 0 14px 34px rgba(0, 0, 0, 0.62);
+  pointer-events: none;
+  color: var(--text-primary);
+}
+
+.hud-tip-title {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  line-height: 1.3;
+  color: var(--accent-cyan);
+  margin-bottom: 4px;
+}
+
+.hud-tip-body {
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.44;
+  color: var(--text-primary);
+  opacity: 0.94;
+  white-space: pre-line;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .status-dot {
     animation: none;
   }
 
+  .savings-donut-fill,
+  .reactor-arc,
   .bar-seg,
   .mech-seg,
   .mode-btn,

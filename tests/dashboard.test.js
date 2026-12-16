@@ -1913,3 +1913,544 @@ test('upgrade 4: --port <busyPort> --port-fallback binds ephemeral port while ex
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('codex P2 regressions: sweepOnce inactive reactivation, ungoverned 1e exclusion, epoch-scoped fullBytes, and SSE onopen refresh', async () => {
+  // (a) sweepOnce() reactivates and ingests new turns appended to an inactive (> 2h old) conversation without telemetry.
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-p2-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+  const CONV_OLD = '99999999-0000-4000-8000-000000000001';
+  const oldFile = writeTranscript(brain, CONV_OLD, [planner(1, 10, { input: 5000 })]);
+  const oldTime = new Date(Date.now() - (ACTIVE_WINDOW_MS + 3600 * 1000));
+  fs.utimesSync(oldFile, oldTime, oldTime);
+
+  const changeBatches = [];
+  const idx = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    telemetryDir: tel,
+    watchTelemetry: false,
+    onChange: (ids) => changeBatches.push(ids),
+  });
+  try {
+    idx.sweepOnce();
+    assert.equal(idx.listConversations().find((c) => c.convId === CONV_OLD).records, 1);
+    assert.equal(idx.getActiveConvIds().includes(CONV_OLD), false, 'older than 2h conversation starts inactive');
+
+    // Append a new turn without any hook telemetry.
+    fs.appendFileSync(oldFile, JSON.stringify(planner(2, 20, { input: 9000 })) + '\n');
+    assert.deepEqual(idx.pollOnce(), [], 'pollOnce only checks activeConvSet before sweepOnce reactivation');
+    assert.equal(idx.listConversations().find((c) => c.convId === CONV_OLD).records, 1);
+
+    changeBatches.length = 0;
+    const swept = idx.sweepOnce();
+    assert.deepEqual(swept, [CONV_OLD], 'sweepOnce detects transcript growth on inactive conversation');
+    assert.deepEqual(changeBatches, [[CONV_OLD]], 'sweepOnce fires onChange for reactivated conversation');
+    assert.equal(idx.listConversations().find((c) => c.convId === CONV_OLD).records, 2);
+    assert.equal(idx.getTrees().find((t) => t.rootId === CONV_OLD).turnCount, 2);
+    assert.equal(idx.getActiveConvIds().includes(CONV_OLD), true, 'sweepOnce reactivates conversation into activeConvSet');
+
+    // Once reactivated, pollOnce immediately picks up subsequent turns.
+    fs.appendFileSync(oldFile, JSON.stringify(planner(3, 30, { input: 11000 })) + '\n');
+    assert.deepEqual(idx.pollOnce(), [CONV_OLD]);
+    assert.equal(idx.listConversations().find((c) => c.convId === CONV_OLD).records, 3);
+  } finally {
+    idx.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // (b) analyzeTree() produces 0 events (0 1b and 0 1e) on an ungoverned cold coordinator + research tree,
+  //     while still producing negative 1e on a governed cold coordinator + lean-worker tree.
+  const ROOT_U = '99999999-0000-4000-8000-000000000010';
+  const SUB_R = '99999999-0000-4000-8000-000000000011';
+  const ungovRoot = E.analyzeConversation([
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'pre-plugin' },
+    planner(1, 10, { input: 18000, calls: [readCall('/w/pre.js', 1, 100)] }),
+    generic(2, 11, listing(1, 100, 1200, () => 'p'.repeat(55))),
+    planner(3, 20, { input: 20000, calls: [{ name: 'invoke_subagent', args: { Model: 'm', Prompt: 'check', Role: 'researcher', TypeName: 'research' } }] }),
+    generic(4, 21, `Created the following subagent:\n{"conversationId": "${SUB_R}"}`),
+    planner(5, 30, { input: 21000 }),
+  ], { convId: ROOT_U });
+  const ungovSub = E.analyzeConversation([
+    planner(1, 22, { input: 30000 }),
+    planner(2, 24, { input: 30000 }),
+    planner(3, 26, { input: 30000 }),
+  ], { convId: SUB_R, role: 'sub' });
+  assert.ok(ungovRoot.events.some((e) => e.tier === '1b'), 'raw conversation has candidate 1b before tree governance gate');
+  assert.ok(E.overDelegationEvents(ungovRoot, [ungovSub]).length > 0, 'pure overDelegationEvents stays unchanged');
+  const ungovTree = E.analyzeTree(
+    { rootId: ROOT_U, members: [ROOT_U, SUB_R], parentOf: { [SUB_R]: ROOT_U } },
+    new Map([[ROOT_U, ungovRoot], [SUB_R, ungovSub]]),
+  );
+  assert.equal(ungovTree.isGoverned, false);
+  assert.deepEqual(ungovTree.events, [], 'ungoverned cold coordinator + research tree emits 0 1b and 0 1e events');
+  assert.equal(E.aggregate(E.filterTrees([ungovTree]), 1).saved, 0);
+
+  const ROOT_G = '99999999-0000-4000-8000-000000000012';
+  const SUB_L = '99999999-0000-4000-8000-000000000013';
+  const govRoot = E.analyzeConversation([
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'governed' },
+    planner(1, 10, { input: 20000, calls: [{ name: 'invoke_subagent', args: { Model: 'm', Prompt: 'work', Role: 'worker', TypeName: 'lean-worker' } }] }),
+    generic(2, 11, `Created the following subagent:\n{"conversationId": "${SUB_L}"}`),
+    planner(3, 20, { input: 21000 }),
+  ], { convId: ROOT_G });
+  const govSub = E.analyzeConversation([
+    planner(1, 12, { input: 30000 }),
+    planner(2, 14, { input: 30000 }),
+    planner(3, 16, { input: 30000 }),
+  ], { convId: SUB_L, role: 'sub' });
+  const govTree = E.analyzeTree(
+    { rootId: ROOT_G, members: [ROOT_G, SUB_L], parentOf: { [SUB_L]: ROOT_G } },
+    new Map([[ROOT_G, govRoot], [SUB_L, govSub]]),
+  );
+  assert.equal(govTree.isGoverned, true);
+  const gov1e = govTree.events.filter((e) => e.tier === '1e');
+  assert.equal(gov1e.length, 3, 'governed cold coordinator + lean-worker tree retains 1e penalty');
+  assert.ok(gov1e.reduce((s, e) => s + e.uncached + e.cached, 0) < 0);
+
+  // (c) analyzeConversation() keeps epoch 0's 1b saved tokens unchanged when epoch 1 reads a larger 400,000-byte version.
+  const ep0Records = [
+    planner(1, 10, { input: 10000, calls: [readCall('/w/grow.js', 1, 200), readCall('/w/grow.js', 801, 950)] }),
+    generic(2, 11, listing(1, 200, 1000, () => 'a'.repeat(50))),
+    generic(3, 11, listing(801, 950, 1000, () => 'a'.repeat(50))),
+    planner(4, 12, { input: 2000, cacheRead: 12000 }),
+  ];
+  const ep0Only = E.analyzeConversation(ep0Records, { convId: 'ep-grow' });
+  const ep0EventsBefore = ep0Only.events.filter((e) => e.tier === '1b');
+  assert.equal(ep0EventsBefore.length, 1);
+  assert.ok(ep0EventsBefore[0].uncached > 0);
+  assert.equal(ep0EventsBefore[0].enforced, false);
+
+  const ep0And1Records = [
+    ...ep0Records,
+    { step_index: 5, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', created_at: iso(20), content: '# Resuming from a compaction\nCompacted state' },
+    planner(6, 21, { input: 5000, calls: [readCall('/w/grow.js')] }),
+    denied(7, 22, rangeMsg('grow.js', 400000, 6000, 600)),
+    planner(8, 23, { input: 5200, calls: [readCall('/w/grow.js', 1, 200), readCall('/w/grow.js', 801, 950)] }),
+    generic(9, 24, listing(1, 200, 6000, () => 'a'.repeat(50))),
+    generic(10, 24, listing(801, 950, 6000, () => 'a'.repeat(50))),
+    planner(11, 25, { input: 1000, cacheRead: 9000 }),
+  ];
+  const epBoth = E.analyzeConversation(ep0And1Records, {
+    convId: 'ep-grow',
+    telemetry: [{ stepIdx: 9, fullBytes: 400000 }],
+  });
+  const epBoth1b = epBoth.events.filter((e) => e.tier === '1b');
+  assert.equal(epBoth1b.length, 2);
+  assert.deepEqual(epBoth1b[0], ep0EventsBefore[0], 'epoch 0 1b savings and enforced flag stay strictly unchanged');
+  assert.equal(epBoth1b[1].enforced, true, 'epoch 1 1b reflects epoch 1 deny_range enforcement');
+  assert.ok(epBoth1b[1].uncached > epBoth1b[0].uncached, 'epoch 1 uses its own 400,000-byte fullBytes');
+
+  // (d) app.js es.onopen triggers scheduleRefresh() on initial attach and SSE reconnect.
+  const vm = require('node:vm');
+  const appCode = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'app.js'), 'utf8');
+  const makeEl = () => ({
+    style: {},
+    textContent: '',
+    className: '',
+    value: 'all',
+    width: 0,
+    height: 0,
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return true; } },
+    setAttribute() {},
+    getAttribute() { return ''; },
+    addEventListener() {},
+    appendChild() {},
+    replaceChildren() {},
+    getBoundingClientRect() { return { width: 320, height: 200, left: 0, top: 0 }; },
+    getContext() { return null; },
+  });
+  const timers = new Map();
+  let nextTimerId = 1;
+  const esInstances = [];
+  let snapshotFetches = 0;
+
+  function MockEventSource(url) {
+    this.url = url;
+    this.readyState = 0;
+    this.listeners = {};
+    esInstances.push(this);
+  }
+  MockEventSource.prototype.addEventListener = function (name, fn) { this.listeners[name] = fn; };
+  MockEventSource.prototype.close = function () { this.readyState = 2; };
+
+  const mockSnap = {
+    generatedAtMs: TS0,
+    meta: { mode: 1, tier: 'verified', firewallZone: 'COLD', liveContextTokens: 0, totalTrees: 0, governedTrees: 0 },
+    overall: { treeCount: 0, netSavedTokens: 0, actualTokens: 0, savingsPct: 0, p50Tokens: 0, p90Tokens: 0, calibratedTokens: 0 },
+    kpis: { totalSavedTokens: 0, totalActualTokens: 0, savingsPct: 0, p50Tokens: 0, p90Tokens: 0, peakContextSavedTokens: 0, ceilingBreaches: 0 },
+    projects: [],
+    mechanisms: [],
+    mechanismsDetailed: [],
+    gateHealth: [],
+  };
+  const mockTs = { bucket: 'hour', autoCoarsened: false, buckets: [], summary: { netTokens: 0 } };
+  const mockWindow = {
+    localStorage: { getItem() { return null; }, setItem() {} },
+    matchMedia() { return { matches: false }; },
+    EventSource: MockEventSource,
+    devicePixelRatio: 1,
+    addEventListener() {},
+  };
+  const sandbox = {
+    window: mockWindow,
+    location: { search: '', pathname: '/' },
+    history: { replaceState() {} },
+    document: {
+      hidden: false,
+      documentElement: makeEl(),
+      body: makeEl(),
+      getElementById() { return makeEl(); },
+      querySelectorAll() { return []; },
+      createElement() { return makeEl(); },
+      createElementNS() { return makeEl(); },
+      createTextNode(s) { return { textContent: s }; },
+      addEventListener() {},
+    },
+    getComputedStyle() { return { getPropertyValue() { return ''; } }; },
+    EventSource: MockEventSource,
+    URLSearchParams,
+    setTimeout(fn, ms) { const id = nextTimerId++; timers.set(id, { fn, ms }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    setInterval() { return 999; },
+    clearInterval() {},
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.startsWith('/api/snapshot')) {
+        snapshotFetches += 1;
+        return { status: 200, ok: true, json: async () => mockSnap };
+      }
+      if (u.startsWith('/api/timeseries')) {
+        return { status: 200, ok: true, json: async () => mockTs };
+      }
+      return { status: 200, ok: true, json: async () => ({ projects: [] }) };
+    },
+  };
+  vm.runInNewContext(appCode, sandbox);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(esInstances.length, 1);
+  assert.equal(snapshotFetches, 1, 'initial bootstrap issues 1 snapshot refresh');
+  assert.equal(timers.size, 0);
+
+  // SSE open schedules a debounced refresh to reconcile the startup gap.
+  esInstances[0].readyState = 1;
+  esInstances[0].onopen();
+  assert.equal(timers.size, 1, 'es.onopen calls scheduleRefresh()');
+  const firstOpenTimer = [...timers.values()][0];
+  timers.clear();
+  firstOpenTimer.fn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotFetches, 2, 'es.onopen scheduled refresh fetches fresh snapshot');
+
+  // SSE disconnect + reconnect triggers another scheduleRefresh().
+  esInstances[0].readyState = 0;
+  esInstances[0].onerror();
+  esInstances[0].readyState = 1;
+  esInstances[0].onopen();
+  assert.equal(timers.size, 1, 'reconnect es.onopen calls scheduleRefresh() again');
+  const reconnectTimer = [...timers.values()][0];
+  timers.clear();
+  reconnectTimer.fn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotFetches, 3, 'reconnect es.onopen reconciles missed updates');
+});
+
+test('upgrades 2 & 3: 0-100% savings donut ring, uniform single-active LIVE CTX halo, asymptotic 340K needle, additive meta, and plain-English frosted tooltips', async () => {
+  // 1. Additive snapshot.meta fields (preserving existing liveContextTokens & firewallZone).
+  const fx = makeTempServerFixture();
+  try {
+    const info = await fx.srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+    const snapRes = await httpReq(info.port, '/api/snapshot?mode=1&tier=verified&cohort=has_reads&window=all', { headers: auth });
+    assert.equal(snapRes.status, 200);
+    const meta = snapRes.json.meta;
+    assert.equal(meta.liveContextTokens, 140000);
+    assert.equal(meta.firewallZone, 'FIREWALL');
+    assert.equal(meta.maxActiveContextTokens, 140000);
+    assert.equal(meta.mostRecentContextTokens, 3000);
+    assert.equal(meta.mostRecentFirewallZone, 'COLD');
+    assert.equal(meta.liveContextProjName, E.UNASSIGNED.projName);
+  } finally {
+    await fx.srv.stop();
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+
+  const synthDetails = S.computeLiveContextDetails([
+    {
+      rootId: 'r1',
+      members: ['r1'],
+      project: { projId: 'alpha', projName: 'Project Alpha' },
+      turns: [{ isRoot: true, tsMs: TS0 + 1000, turnIdx: 4, ctx: 165000 }],
+    },
+    {
+      rootId: 'r2',
+      members: ['r2'],
+      project: { projId: 'beta', projName: 'Project Beta' },
+      turns: [{ isRoot: true, tsMs: TS0 + 9000, turnIdx: 2, ctx: 72000 }],
+    },
+  ], new Set(['r1', 'r2']));
+  assert.equal(synthDetails.mostRecentContextTokens, 72000);
+  assert.equal(synthDetails.mostRecentFirewallZone, 'WARM');
+  assert.equal(synthDetails.maxActiveContextTokens, 165000);
+  assert.equal(synthDetails.liveContextProjName, 'Project Beta');
+
+  // 2. Static index.html geometry & tooltip attribute coverage.
+  const pubDir = path.join(__dirname, '..', 'dashboard', 'public');
+  const html = fs.readFileSync(path.join(pubDir, 'index.html'), 'utf8');
+  assert.match(html, /id="savings-donut-track"[^>]*r="80"[^>]*stroke-width="10"/);
+  assert.match(html, /id="savings-donut-fill"[^>]*r="80"[^>]*stroke-width="10"/);
+  for (const arcId of ['arc-cold', 'arc-warm', 'arc-delegate', 'arc-firewall']) {
+    const re = new RegExp(`id="${arcId}"[^>]*stroke-width="5"`);
+    assert.match(html, re, `${arcId} must use uniform 5px stroke-width`);
+  }
+  assert.match(html, /id="hud-tooltip"[^>]*role="tooltip"/);
+  assert.ok(html.includes('id="hud-tooltip-title"') && html.includes('id="hud-tooltip-body"'));
+
+  // 3. VM test of app.js donut math, single-active outer arc, asymptotic 340K needle, and delegated tooltips (no .closest/.dataset).
+  const vm = require('node:vm');
+  const appCode = fs.readFileSync(path.join(pubDir, 'app.js'), 'utf8');
+  const byId = new Map();
+  const docListeners = new Map();
+
+  function makeRichEl(id = '') {
+    const attrs = new Map();
+    const classes = new Set(id === 'hud-tooltip' ? ['hud-tooltip', 'hidden'] : []);
+    const el = {
+      id,
+      style: {},
+      textContent: '',
+      className: '',
+      value: 'all',
+      width: 0,
+      height: 0,
+      parentNode: null,
+      parentElement: null,
+      firstChild: null,
+      children: [],
+      classList: {
+        add(...names) { for (const n of names) classes.add(n); },
+        remove(...names) { for (const n of names) classes.delete(n); },
+        toggle(name, force) {
+          const next = force === undefined ? !classes.has(name) : !!force;
+          if (next) classes.add(name);
+          else classes.delete(name);
+          return next;
+        },
+        contains(name) { return classes.has(name); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : ''; },
+      addEventListener() {},
+      appendChild(child) {
+        if (child && typeof child === 'object') {
+          child.parentNode = el;
+          child.parentElement = el;
+          el.children.push(child);
+          el.firstChild = el.children[0] || null;
+        }
+      },
+      removeChild(child) {
+        const idx = el.children.indexOf(child);
+        if (idx >= 0) el.children.splice(idx, 1);
+        el.firstChild = el.children[0] || null;
+      },
+      replaceChildren() {
+        el.children.length = 0;
+        el.firstChild = null;
+      },
+      getBoundingClientRect() { return { width: 260, height: 88, left: 100, top: 80 }; },
+      getContext() { return null; },
+    };
+    return el;
+  }
+
+  function getEl(id) {
+    if (!byId.has(id)) byId.set(id, makeRichEl(id));
+    return byId.get(id);
+  }
+
+  let currentSnap = {
+    generatedAtMs: TS0,
+    meta: {
+      mode: 1,
+      tier: 'verified',
+      firewallZone: 'COLD',
+      liveContextTokens: 0,
+      mostRecentContextTokens: 0,
+      mostRecentFirewallZone: 'COLD',
+      maxActiveContextTokens: 0,
+      liveContextProjName: 'Project Alpha',
+      activeConversations: 1,
+      totalTrees: 4,
+      governedTrees: 2,
+    },
+    overall: { treeCount: 4, netSavedTokens: 0, actualTokens: 100000, savingsPct: 0, p50Tokens: 0, p90Tokens: 18500, calibratedTokens: 0 },
+    kpis: { totalSavedTokens: 0, totalActualTokens: 100000, savingsPct: 0, p50Tokens: 0, p90Tokens: 18500, peakSavedTokens: 0, ceilingMarginTokens: 135000 },
+    projects: [],
+    mechanisms: [],
+    mechanismsDetailed: [],
+    gateHealth: [],
+  };
+
+  function MockES() { this.readyState = 1; }
+  MockES.prototype.addEventListener = function () {};
+  MockES.prototype.close = function () {};
+
+  let openEs = null;
+  function CapturingES() {
+    this.readyState = 1;
+    this.listeners = {};
+    openEs = this;
+  }
+  CapturingES.prototype.addEventListener = function (n, fn) { this.listeners[n] = fn; };
+  CapturingES.prototype.close = function () {};
+
+  const timers = [];
+  const sandbox = {
+    window: {
+      localStorage: { getItem() { return null; }, setItem() {} },
+      matchMedia() { return { matches: false }; },
+      EventSource: CapturingES,
+      devicePixelRatio: 1,
+      addEventListener() {},
+    },
+    location: { search: '', pathname: '/' },
+    history: { replaceState() {} },
+    document: {
+      hidden: false,
+      documentElement: makeRichEl('html'),
+      body: makeRichEl('body'),
+      getElementById: getEl,
+      querySelectorAll() { return []; },
+      createElement(tag) { return makeRichEl(tag); },
+      createElementNS(_ns, tag) { return makeRichEl(tag); },
+      createTextNode(s) { return { textContent: s }; },
+      addEventListener(name, fn) { docListeners.set(name, fn); },
+    },
+    getComputedStyle() { return { getPropertyValue() { return ''; } }; },
+    EventSource: CapturingES,
+    URLSearchParams,
+    setTimeout(fn) { timers.push(fn); return timers.length; },
+    clearTimeout() {},
+    setInterval() { return 1; },
+    clearInterval() {},
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.startsWith('/api/snapshot')) return { status: 200, ok: true, json: async () => currentSnap };
+      if (u.startsWith('/api/timeseries')) return { status: 200, ok: true, json: async () => ({ autoCoarsened: false, buckets: [] }) };
+      return { status: 200, ok: true, json: async () => ({ projects: [{ projId: 'alpha', projName: 'Project Alpha', treeCount: 4 }] }) };
+    },
+  };
+
+  vm.runInNewContext(appCode, sandbox);
+  await new Promise((r) => setImmediate(r));
+
+  const donutFill = getEl('savings-donut-fill');
+  const circ = 2 * Math.PI * 80;
+  const outerArcs = [
+    ['COLD', getEl('arc-cold')],
+    ['WARM', getEl('arc-warm')],
+    ['DELEGATE', getEl('arc-delegate')],
+    ['FIREWALL', getEl('arc-firewall')],
+  ];
+
+  async function pushSnapshot(patchMeta, patchKpis) {
+    currentSnap = {
+      ...currentSnap,
+      meta: { ...currentSnap.meta, ...patchMeta },
+      overall: { ...currentSnap.overall, ...patchKpis },
+      kpis: { ...currentSnap.kpis, ...patchKpis },
+    };
+    openEs.listeners.update();
+    const fn = timers.pop();
+    fn();
+    await new Promise((r) => setImmediate(r));
+  }
+
+  // (a) 0% savings -> clean empty donut track (0 dash, opacity 0) and single COLD .arc-active.
+  assert.equal(donutFill.getAttribute('opacity'), '0');
+  assert.ok(donutFill.getAttribute('stroke-dasharray').startsWith('0.00 '));
+  assert.deepEqual(
+    outerArcs.filter(([, el]) => el.classList.contains('arc-active')).map(([k]) => k),
+    ['COLD'],
+  );
+  assert.equal(getEl('arc-warm').getAttribute('opacity'), '0.22');
+  assert.equal(getEl('arc-warm').getAttribute('filter'), 'none');
+
+  // (b) 5.8% savings + DELEGATE zone -> ~5.8% of circumference glows, only DELEGATE outer arc active.
+  await pushSnapshot(
+    { firewallZone: 'DELEGATE', liveContextTokens: 92000, mostRecentContextTokens: 92000, mostRecentFirewallZone: 'DELEGATE', maxActiveContextTokens: 92000 },
+    { savingsPct: 5.8, totalSavedTokens: 5800 },
+  );
+  assert.equal(donutFill.getAttribute('opacity'), '1');
+  const dash58 = parseFloat(donutFill.getAttribute('stroke-dasharray').split(' ')[0]);
+  assert.ok(Math.abs(dash58 - (0.058 * circ)) < 0.05, `expected ~${(0.058 * circ).toFixed(2)} at 5.8%, got ${dash58}`);
+  assert.deepEqual(
+    outerArcs.filter(([, el]) => el.classList.contains('arc-active')).map(([k]) => k),
+    ['DELEGATE'],
+  );
+
+  // (c) 32.4% savings + 340K FIREWALL zone -> ~32.4% donut fill, single FIREWALL .arc-active, asymptotic needle < RING_END_DEG - 2 (398).
+  await pushSnapshot(
+    {
+      firewallZone: 'FIREWALL',
+      liveContextTokens: 340000,
+      mostRecentContextTokens: 18400,
+      mostRecentFirewallZone: 'COLD',
+      maxActiveContextTokens: 340000,
+      liveContextProjName: 'Project Alpha',
+    },
+    { savingsPct: 32.4, totalSavedTokens: 48000, p50Tokens: 0, p90Tokens: 42500 },
+  );
+  const dash324 = parseFloat(donutFill.getAttribute('stroke-dasharray').split(' ')[0]);
+  assert.ok(Math.abs(dash324 - (0.324 * circ)) < 0.05, `expected ~${(0.324 * circ).toFixed(2)} at 32.4%, got ${dash324}`);
+  assert.deepEqual(
+    outerArcs.filter(([, el]) => el.classList.contains('arc-active')).map(([k]) => k),
+    ['FIREWALL'],
+  );
+  assert.equal(getEl('arc-firewall').getAttribute('opacity'), '0.95');
+  assert.equal(getEl('arc-firewall').getAttribute('filter'), 'url(#ring-glow)');
+  assert.equal(getEl('arc-cold').getAttribute('opacity'), '0.22');
+  assert.equal(getEl('arc-delegate').getAttribute('opacity'), '0.22');
+
+  const needleDeg340k = parseFloat(getEl('reactor-needle-line').getAttribute('data-angle-deg'));
+  assert.ok(needleDeg340k > 362 + 2 && needleDeg340k < 400 - 2, `340K needle angle ${needleDeg340k} must sit cleanly inside (364, 398)`);
+
+  // (d) Delegated #hud-tooltip population via child node parentNode walk (no .closest / .dataset) on P50, P90, and FIREWALL >= 135K.
+  const hudTip = getEl('hud-tooltip');
+  const hudTitle = getEl('hud-tooltip-title');
+  const hudBody = getEl('hud-tooltip-body');
+  const onMouseOver = docListeners.get('mouseover');
+  const onKeyDown = docListeners.get('keydown');
+
+  const p50Child = makeRichEl('p50-child');
+  getEl('kpi-p50-col').appendChild(p50Child);
+  onMouseOver({ target: p50Child, clientX: 600, clientY: 200 });
+  assert.equal(hudTip.classList.contains('hidden'), false);
+  assert.equal(hudTip.getAttribute('aria-hidden'), 'false');
+  assert.match(hudTitle.textContent, /P50/);
+  assert.match(hudBody.textContent, /50th percentile/i);
+  assert.match(hudBody.textContent, /Governed/);
+
+  onMouseOver({ target: getEl('kpi-p90-col'), clientX: 1260, clientY: 790 });
+  assert.match(hudTitle.textContent, /P90/);
+  assert.match(hudBody.textContent, /90th percentile/i);
+  const clampedLeft = parseInt(hudTip.style.left, 10);
+  const clampedTop = parseInt(hudTip.style.top, 10);
+  assert.ok(clampedLeft >= 12 && clampedLeft <= 1280 - 260 - 12, `tooltip left ${clampedLeft} clamped >= 12px inside viewport`);
+  assert.ok(clampedTop >= 12 && clampedTop <= 800 - 88 - 12, `tooltip top ${clampedTop} clamped >= 12px inside viewport`);
+
+  onMouseOver({ target: getEl('zone-pill-firewall'), clientX: 300, clientY: 90 });
+  assert.match(hudTitle.textContent, /FIREWALL/);
+  assert.match(hudBody.textContent, /18\.4K/);
+  assert.match(hudBody.textContent, /\b340K\b/);
+  assert.ok(
+    hudBody.textContent.includes('Run /compact in the large chat to summarize history below 60K, or start a fresh chat tab for your next task.'),
+    'FIREWALL tooltip explains how to return to green COLD < 60K',
+  );
+
+  onKeyDown({ key: 'Escape' });
+  assert.equal(hudTip.classList.contains('hidden'), true);
+  assert.equal(hudTip.getAttribute('aria-hidden'), 'true');
+});

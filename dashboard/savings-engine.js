@@ -588,14 +588,16 @@ function analyzeConversation(records, opts = {}) {
   const totalByFile = new Map();
   const deniedRangeFilesInConv = new Set();
   for (const r of conv.reads) {
+    const k = r.epoch + '|' + r.fileKey;
     if (r.outcome === 'deny_range') {
-      const k = r.epoch + '|' + r.fileKey;
-      fullBytesByFile.set(r.fileKey, r.denial.fullBytes);
-      totalByFile.set(k, r.denial.totalLines);
-      if (r.fileKey) deniedRangeFilesInConv.add(r.fileKey);
+      if (r.fileKey) {
+        fullBytesByFile.set(k, r.denial.fullBytes);
+        totalByFile.set(k, r.denial.totalLines);
+        deniedRangeFilesInConv.add(k);
+      }
     }
     const fb = telFullBytes.get(r.stepIndex) ?? telFullBytes.get(r.plannerStep);
-    if (fb !== undefined && r.fileKey) fullBytesByFile.set(r.fileKey, fb);
+    if (fb !== undefined && r.fileKey) fullBytesByFile.set(k, fb);
   }
   const groups = new Map();
   for (const r of conv.reads) {
@@ -608,7 +610,7 @@ function analyzeConversation(records, opts = {}) {
   const roleMaxBytes = ROLE_MAX_BYTES[role];
   for (const [k, fileReads] of groups) {
     const first = fileReads[0];
-    const fullBytes = fullBytesByFile.has(first.fileKey) ? fullBytesByFile.get(first.fileKey) : undefined;
+    const fullBytes = fullBytesByFile.has(k) ? fullBytesByFile.get(k) : undefined;
     const total = fileReads.reduce((m, r) => Math.max(m, num(r.parsed.total)), totalByFile.get(k) || 0);
     if (fullBytes !== undefined ? !(fullBytes > roleMaxBytes) : !(total > roleMaxSpan)) continue;
     let fp = { value: null };
@@ -623,7 +625,7 @@ function analyzeConversation(records, opts = {}) {
     if (fp.value === null) continue;
     if (!avgBpl && total > 0) avgBpl = fp.value / total;
     const turns = conv.turns.filter((t) => t.epoch === first.epoch && t.recIdx > first.recIdx);
-    const enforced = Boolean(deniedRangeFilesInConv.has(first.fileKey));
+    const enforced = Boolean(deniedRangeFilesInConv.has(k));
     for (const s of telescopeRangeSlicing(fileReads, turns, { fullPrefixedBytes: fp.value, avgBytesPerLine: avgBpl, totalLines: total }, bpt)) {
       push('1b', conv.turns[s.turnIdx], s.uncached, s.cached, 0, { enforced });
     }
@@ -847,12 +849,6 @@ function analyzeTree(tree, convs, opts = {}) {
     const bl = opts.baselines ? opts.baselines[env] || null : null;
     for (const e of headerSheddingEvents(s, parent ? parent.turn1Ctx : 0, bl)) events.push(e);
   }
-  for (const e of overDelegationEvents(root, resolvedSubs, root ? root.bytesPerToken : DEFAULT_BYTES_PER_TOKEN)) events.push(e);
-  const turns = [];
-  for (const c of nodes) for (const t of c.turns) {
-    turns.push({ convId: c.convId, turnIdx: t.idx, tsMs: t.tsMs, input: t.input, cacheRead: t.cacheRead, output: t.output, ctx: t.ctx, isRoot: c.convId === tree.rootId });
-  }
-  const ts = turns.map((t) => t.tsMs).filter(Number.isFinite);
   const hasLeanSubagent = resolvedSubs.some((s) => isLeanSubType(s.subType)) ||
     Object.entries(memberChildTypes).some(([cid, st]) => cid !== tree.rootId && isLeanSubType(st));
   const hasTelemetry = nodes.some((c) => Boolean(c.hasTelemetry) || num(c.telemetryEvents, 0) > 0);
@@ -861,9 +857,16 @@ function analyzeTree(tree, convs, opts = {}) {
     events.some((e) => e && (e.tier === '1a' || e.tier === '1c'));
   const hasTokenGovernorSystemNotice = nodes.some((c) => Boolean(c.hasTokenGovernorSystemNotice));
   const isGoverned = Boolean(hasTelemetry || hasLeanSubagent || hasHookDenial || hasTokenGovernorSystemNotice);
-  if (!isGoverned) {
-    events = events.filter((e) => e.tier !== '1b');
+  if (isGoverned) {
+    for (const e of overDelegationEvents(root, resolvedSubs, root ? root.bytesPerToken : DEFAULT_BYTES_PER_TOKEN)) events.push(e);
+  } else {
+    events = events.filter((e) => e.tier !== '1b' && e.tier !== '1e');
   }
+  const turns = [];
+  for (const c of nodes) for (const t of c.turns) {
+    turns.push({ convId: c.convId, turnIdx: t.idx, tsMs: t.tsMs, input: t.input, cacheRead: t.cacheRead, output: t.output, ctx: t.ctx, isRoot: c.convId === tree.rootId });
+  }
+  const ts = turns.map((t) => t.tsMs).filter(Number.isFinite);
   const transcriptReadCount = nodes.reduce((s, c) => s + (Array.isArray(c.reads) ? c.reads.length : 0), 0);
   const totalUncachedInput = turns.reduce((s, t) => s + t.input, 0);
   const totalCachedInput = turns.reduce((s, t) => s + t.cacheRead, 0);

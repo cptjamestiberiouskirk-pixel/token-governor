@@ -5,10 +5,16 @@ if (location.search) history.replaceState(null, '', location.pathname);
   var FIREWALL_CEILING = 135000;
   var RING_CX = 130;
   var RING_CY = 130;
-  var RING_R = 96;
+  var DONUT_R = 80;
+  var DONUT_CIRC = 2 * Math.PI * DONUT_R;
+  var RING_R = 103;
+  var RING_NEEDLE_INNER_R = 92;
   var RING_START_DEG = 140;
   var RING_FIREWALL_DEG = 362;
   var RING_END_DEG = 400;
+
+  var COMPACT_RECOVERY_NOTE =
+    'Run /compact in the large chat to summarize history below 60K, or start a fresh chat tab for your next task.';
 
   var MODE_META = {
     1: { savedLabel: 'Total Saved Tokens', ringTitle: 'Token-Weighted\nSavings %', short: 'Mode 1' },
@@ -26,6 +32,50 @@ if (location.search) history.replaceState(null, '', location.pathname);
     '2': 'Calibrated routing (local A/B)',
     '1c_1e': 'Retry tax & over-delegation',
   };
+
+  var MECH_TIPS = {
+    '1a': 'Tokens saved when PreToolUse matched a file SHA-256 hash + line range already in active chat context and blocked re-reading identical text.',
+    '1b': 'Tokens avoided by reading bounded line ranges of large text files instead of loading the full file into context.',
+    '1b_enforced': 'Causal hook savings: tokens avoided on large files (> 32 KB main / > 36 KB helper) after PreToolUse denied an unbounded read and forced <= 600/800-line slices.',
+    '1b_guided': 'Rule-guided voluntary savings: tokens avoided when the agent proactively passed StartLine/EndLine on a large file in a governed session without needing a denial first.',
+    '1d': 'Tokens saved on every subagent turn by running lean-worker or lean-auditor (built-in tools only) instead of loading full MCP server tool schemas.',
+    '2': 'Estimated main-session replay savings from delegating multi-file work, shown only when local A/B benchmark calibration summaries exist on disk (0 otherwise).',
+    '1c_1e': 'Honest negative deduction for extra tokens spent recovering from a hook denial (1c) or spawning a subagent on a small cold chat where startup overhead exceeded inline work (1e).',
+  };
+
+  var HEALTH_TIPS = {
+    'GATE': {
+      title: 'Gate Health: Nominal',
+      body: 'No context-ceiling breaches, hook-retry penalties, or cold over-delegations occurred in the active filter window.',
+    },
+    'FIREWALL': {
+      title: 'FIREWALL Alert (>= 135K Context)',
+      body: 'A root Coordinator chat crossed 135,000 tokens in a single turn (high context replay cost). ' + COMPACT_RECOVERY_NOTE,
+    },
+    'DELEGATE': {
+      title: 'DELEGATE Alert (80K-135K Context)',
+      body: 'A root Coordinator chat entered the 80,000+ token delegation zone. Keep inline reads <= 600 lines and route multi-file edits or audits to lean-worker or lean-auditor.',
+    },
+    'RETRY_TAX': {
+      title: 'RETRY_TAX (Hook Denial Turn Cost)',
+      body: 'A PreToolUse hook denied an unbounded or duplicate read, costing one extra model turn. Deducted honestly from net saved tokens.',
+    },
+    'DENY_DUP': {
+      title: 'DENY_DUP (Duplicate Read Avoided)',
+      body: 'PreToolUse matched the file SHA-256 hash and line range against active chat context and skipped re-reading unchanged lines.',
+    },
+    'OVER_DELEGATE': {
+      title: 'OVER_DELEGATE (Cold Subagent Overhead)',
+      body: 'A subagent was spawned from a small cold main session (< 60K tokens, <= 5 turns) where subagent startup tokens cost more than inline work. Deducted honestly from net savings.',
+    },
+  };
+
+  var P50_EXPLAIN =
+    '50th percentile: half of matching root conversation trees saved at least this many tokens and half saved less (resists marathon outliers). ' +
+    "Why can P50 be 0 in '>= 1 read'? Pre-plugin ungoverned chats truthfully record 0 saved tokens; when they outnumber governed chats, the median tree is 0. Click 'Governed' to see typical governed savings.";
+
+  var P90_EXPLAIN =
+    '90th percentile: top-10% heavy multi-file or multi-agent session trees saved at least this many tokens (90% saved this amount or less).';
 
   function readStorage(key, fallback) {
     try {
@@ -101,23 +151,31 @@ if (location.search) history.replaceState(null, '', location.pathname);
     gpuLabelCinema: document.getElementById('gpu-label-cinema'),
     gpuLabelLow: document.getElementById('gpu-label-low'),
     authBanner: document.getElementById('auth-banner'),
+    kpiSavedCard: document.getElementById('kpi-saved-card'),
     kpiSavedLabel: document.getElementById('kpi-saved-label'),
     kpiSavedValue: document.getElementById('kpi-saved-value'),
     kpiSavedPill: document.getElementById('kpi-saved-pill'),
     kpiSavedSub: document.getElementById('kpi-saved-sub'),
+    kpiP50Col: document.getElementById('kpi-p50-col'),
     kpiP50Value: document.getElementById('kpi-p50-value'),
+    kpiP90Col: document.getElementById('kpi-p90-col'),
     kpiP90Value: document.getElementById('kpi-p90-value'),
     kpiCeilingStrip: document.getElementById('kpi-ceiling-strip'),
     kpiCeilingValue: document.getElementById('kpi-ceiling-value'),
+    savingsDonutTrack: document.getElementById('savings-donut-track'),
+    savingsDonutFill: document.getElementById('savings-donut-fill'),
     reactorTrack: document.getElementById('reactor-track'),
     arcCold: document.getElementById('arc-cold'),
     arcWarm: document.getElementById('arc-warm'),
     arcDelegate: document.getElementById('arc-delegate'),
     arcFirewall: document.getElementById('arc-firewall'),
     reactorTicks: document.getElementById('reactor-ticks'),
+    needleGroup: document.getElementById('reactor-needle-group'),
     needleLine: document.getElementById('reactor-needle-line'),
     needleHalo: document.getElementById('reactor-needle-halo'),
     needleDot: document.getElementById('reactor-needle-dot'),
+    reactorDonutTip: document.getElementById('reactor-donut-tip'),
+    reactorCtxTip: document.getElementById('reactor-ctx-tip'),
     reactorTitle: document.getElementById('reactor-title'),
     reactorPct: document.getElementById('reactor-pct'),
     reactorBadge: document.getElementById('reactor-badge'),
@@ -144,6 +202,9 @@ if (location.search) history.replaceState(null, '', location.pathname);
     mechList: document.getElementById('mech-list'),
     healthCount: document.getElementById('health-count'),
     healthList: document.getElementById('health-list'),
+    hudTooltip: document.getElementById('hud-tooltip'),
+    hudTooltipTitle: document.getElementById('hud-tooltip-title'),
+    hudTooltipBody: document.getElementById('hud-tooltip-body'),
   };
 
   var tsPlot = {
@@ -249,6 +310,118 @@ if (location.search) history.replaceState(null, '', location.pathname);
     return projName || 'General / No Workspace';
   }
 
+  function resolveLiveProjDisplay(rawProjName) {
+    var raw = typeof rawProjName === 'string' ? rawProjName.trim() : '';
+    if (!raw) return '';
+    if (!state.streamerMode) return raw;
+    var pool = state.allProjects || [];
+    for (var i = 0; i < pool.length; i++) {
+      if (pool[i] && pool[i].projName === raw) {
+        return displayProjName(pool[i].projId, raw);
+      }
+    }
+    var snapProjs = state.snapshot && Array.isArray(state.snapshot.projects) ? state.snapshot.projects : [];
+    for (var j = 0; j < snapProjs.length; j++) {
+      if (snapProjs[j] && snapProjs[j].projName === raw) {
+        return displayProjName(snapProjs[j].projId, raw);
+      }
+    }
+    if (raw === 'General / No Workspace') {
+      return displayProjName('__unassigned__', raw);
+    }
+    return 'Masked Workspace';
+  }
+
+  // --- Frosted Plain-English HUD Tooltip Controller ---
+
+  var activeTipTarget = null;
+
+  function setTipAttrs(el, titleText, bodyText) {
+    if (!el || typeof el.setAttribute !== 'function') return;
+    el.setAttribute('data-tip-title', titleText || '');
+    el.setAttribute('data-tip-body', bodyText || '');
+    if (activeTipTarget === el && els.hudTooltipTitle && els.hudTooltipBody) {
+      els.hudTooltipTitle.textContent = titleText || '';
+      els.hudTooltipBody.textContent = bodyText || '';
+    }
+  }
+
+  function findTipTarget(startNode) {
+    var node = startNode;
+    var depth = 0;
+    while (node && depth < 16) {
+      if (typeof node.getAttribute === 'function') {
+        var t = node.getAttribute('data-tip-title');
+        if (t) return node;
+      }
+      node = node.parentElement || node.parentNode || null;
+      depth++;
+    }
+    return null;
+  }
+
+  function positionHudTooltip(clientX, clientY, targetEl) {
+    if (!els.hudTooltip || !els.hudTooltip.style) return;
+    var vw = Number(window.innerWidth) || 1280;
+    var vh = Number(window.innerHeight) || 800;
+    var tipRect = typeof els.hudTooltip.getBoundingClientRect === 'function'
+      ? els.hudTooltip.getBoundingClientRect()
+      : { width: 280, height: 96 };
+    var tipW = Number(tipRect && tipRect.width) || Number(els.hudTooltip.offsetWidth) || 280;
+    var tipH = Number(tipRect && tipRect.height) || Number(els.hudTooltip.offsetHeight) || 96;
+
+    var x;
+    var y;
+    if (Number.isFinite(clientX) && Number.isFinite(clientY)) {
+      x = clientX + 14;
+      y = clientY + 16;
+      if (x + tipW > vw - 12) {
+        x = clientX - tipW - 14;
+      }
+      if (y + tipH > vh - 12) {
+        y = clientY - tipH - 14;
+      }
+    } else if (targetEl && typeof targetEl.getBoundingClientRect === 'function') {
+      var r = targetEl.getBoundingClientRect();
+      x = (Number(r.left) || 0) + ((Number(r.width) || 0) * 0.5) - (tipW * 0.5);
+      y = (Number(r.top) || 0) + (Number(r.height) || 0) + 10;
+      if (y + tipH > vh - 12) {
+        y = (Number(r.top) || 0) - tipH - 10;
+      }
+    } else {
+      x = 24;
+      y = 24;
+    }
+
+    var clampedX = Math.max(12, Math.min(Math.max(12, vw - tipW - 12), Math.round(x)));
+    var clampedY = Math.max(12, Math.min(Math.max(12, vh - tipH - 12), Math.round(y)));
+    els.hudTooltip.style.left = clampedX + 'px';
+    els.hudTooltip.style.top = clampedY + 'px';
+  }
+
+  function showHudTooltip(targetEl, clientX, clientY) {
+    if (!els.hudTooltip || !els.hudTooltipTitle || !els.hudTooltipBody || !targetEl) return;
+    var title = typeof targetEl.getAttribute === 'function' ? targetEl.getAttribute('data-tip-title') : '';
+    var body = typeof targetEl.getAttribute === 'function' ? targetEl.getAttribute('data-tip-body') : '';
+    if (!title) {
+      hideHudTooltip();
+      return;
+    }
+    activeTipTarget = targetEl;
+    els.hudTooltipTitle.textContent = title;
+    els.hudTooltipBody.textContent = body || '';
+    els.hudTooltip.classList.remove('hidden');
+    els.hudTooltip.setAttribute('aria-hidden', 'false');
+    positionHudTooltip(clientX, clientY, targetEl);
+  }
+
+  function hideHudTooltip() {
+    activeTipTarget = null;
+    if (!els.hudTooltip) return;
+    els.hudTooltip.classList.add('hidden');
+    els.hudTooltip.setAttribute('aria-hidden', 'true');
+  }
+
   // --- Reactor SVG Geometry ---
 
   function polarToXY(cx, cy, r, deg) {
@@ -275,8 +448,8 @@ if (location.search) history.replaceState(null, '', location.pathname);
     var svgNs = els.reactorTicks.namespaceURI;
     while (els.reactorTicks.firstChild) els.reactorTicks.removeChild(els.reactorTicks.firstChild);
     for (var i = 0; i < tickAngles.length; i++) {
-      var p1 = polarToXY(RING_CX, RING_CY, 105, tickAngles[i]);
-      var p2 = polarToXY(RING_CX, RING_CY, 111, tickAngles[i]);
+      var p1 = polarToXY(RING_CX, RING_CY, 109, tickAngles[i]);
+      var p2 = polarToXY(RING_CX, RING_CY, 115, tickAngles[i]);
       var line = document.createElementNS(svgNs, 'line');
       line.setAttribute('x1', p1.x.toFixed(2));
       line.setAttribute('y1', p1.y.toFixed(2));
@@ -286,24 +459,67 @@ if (location.search) history.replaceState(null, '', location.pathname);
       line.setAttribute('stroke-width', '1.2');
       els.reactorTicks.appendChild(line);
     }
+    updateSavingsDonut(0);
+    renderFirewallZone('COLD');
+    updateReactorNeedle(0, 'COLD');
+  }
+
+  function updateSavingsDonut(savingsPct) {
+    var pct = Number.isFinite(savingsPct) ? savingsPct : 0;
+    if (els.reactorPct) {
+      els.reactorPct.classList.toggle('is-negative', pct < 0);
+    }
+    if (!els.savingsDonutFill) return;
+    if (Math.abs(pct) < 0.05) {
+      els.savingsDonutFill.setAttribute('stroke-dasharray', '0.00 ' + DONUT_CIRC.toFixed(2));
+      els.savingsDonutFill.setAttribute('stroke-dashoffset', '0');
+      els.savingsDonutFill.setAttribute('stroke', 'url(#grad-cold)');
+      els.savingsDonutFill.setAttribute('opacity', '0');
+      els.savingsDonutFill.setAttribute('data-savings-pct', '0.0');
+      return;
+    }
+    if (pct > 0) {
+      var clampedPos = Math.min(100, Math.max(0, pct));
+      var dashPos = (clampedPos / 100) * DONUT_CIRC;
+      var gapPos = Math.max(0, DONUT_CIRC - dashPos);
+      els.savingsDonutFill.setAttribute('stroke-dasharray', dashPos.toFixed(2) + ' ' + gapPos.toFixed(2));
+      els.savingsDonutFill.setAttribute('stroke-dashoffset', '0');
+      els.savingsDonutFill.setAttribute('stroke', 'url(#grad-cold)');
+      els.savingsDonutFill.setAttribute('opacity', '1');
+      els.savingsDonutFill.setAttribute('data-savings-pct', clampedPos.toFixed(1));
+      return;
+    }
+    var clampedNeg = Math.min(100, Math.abs(pct));
+    var dashNeg = (clampedNeg / 100) * DONUT_CIRC;
+    var gapNeg = Math.max(0, DONUT_CIRC - dashNeg);
+    els.savingsDonutFill.setAttribute('stroke-dasharray', dashNeg.toFixed(2) + ' ' + gapNeg.toFixed(2));
+    els.savingsDonutFill.setAttribute('stroke-dashoffset', dashNeg.toFixed(2));
+    els.savingsDonutFill.setAttribute('stroke', 'url(#grad-firewall)');
+    els.savingsDonutFill.setAttribute('opacity', '1');
+    els.savingsDonutFill.setAttribute('data-savings-pct', (-clampedNeg).toFixed(1));
+  }
+
+  function computeNeedleDeg(liveTokens) {
+    var ctx = Math.max(0, Number.isFinite(liveTokens) ? liveTokens : 0);
+    if (ctx <= FIREWALL_CEILING) {
+      return RING_START_DEG + (ctx / FIREWALL_CEILING) * (RING_FIREWALL_DEG - RING_START_DEG);
+    }
+    var overRatio = 1 - Math.exp(-(ctx - FIREWALL_CEILING) / 180000);
+    var minOverDeg = RING_FIREWALL_DEG + 3;
+    var maxOverDeg = RING_END_DEG - 4;
+    return minOverDeg + overRatio * (maxOverDeg - minOverDeg);
   }
 
   function updateReactorNeedle(liveTokens, zone) {
-    var ctx = Math.max(0, Number.isFinite(liveTokens) ? liveTokens : 0);
-    var deg;
-    if (ctx <= FIREWALL_CEILING) {
-      deg = RING_START_DEG + (ctx / FIREWALL_CEILING) * (RING_FIREWALL_DEG - RING_START_DEG);
-    } else {
-      var overRatio = Math.min(1, (ctx - FIREWALL_CEILING) / 65000);
-      deg = RING_FIREWALL_DEG + overRatio * (RING_END_DEG - RING_FIREWALL_DEG);
-    }
+    var deg = computeNeedleDeg(liveTokens);
 
-    var inner = polarToXY(RING_CX, RING_CY, 80, deg);
+    var inner = polarToXY(RING_CX, RING_CY, RING_NEEDLE_INNER_R, deg);
     var tip = polarToXY(RING_CX, RING_CY, RING_R, deg);
     els.needleLine.setAttribute('x1', inner.x.toFixed(2));
     els.needleLine.setAttribute('y1', inner.y.toFixed(2));
     els.needleLine.setAttribute('x2', tip.x.toFixed(2));
     els.needleLine.setAttribute('y2', tip.y.toFixed(2));
+    els.needleLine.setAttribute('data-angle-deg', deg.toFixed(2));
     els.needleHalo.setAttribute('cx', tip.x.toFixed(2));
     els.needleHalo.setAttribute('cy', tip.y.toFixed(2));
     els.needleDot.setAttribute('cx', tip.x.toFixed(2));
@@ -353,6 +569,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     els.toggleStreamer.setAttribute('aria-checked', state.streamerMode ? 'true' : 'false');
     renderProjectFilter();
     if (state.snapshot) {
+      renderHero(state.snapshot);
       renderChart1(state.snapshot);
       renderGateHealth(state.snapshot);
     }
@@ -439,6 +656,21 @@ if (location.search) history.replaceState(null, '', location.pathname);
     els.zoneDelegate.classList.toggle('active', z === 'DELEGATE');
     els.zoneFirewall.classList.toggle('active', z === 'FIREWALL');
 
+    var arcMap = [
+      { el: els.arcCold, key: 'COLD' },
+      { el: els.arcWarm, key: 'WARM' },
+      { el: els.arcDelegate, key: 'DELEGATE' },
+      { el: els.arcFirewall, key: 'FIREWALL' },
+    ];
+    for (var i = 0; i < arcMap.length; i++) {
+      var item = arcMap[i];
+      if (!item.el) continue;
+      var isAct = item.key === z;
+      item.el.classList.toggle('arc-active', isAct);
+      item.el.setAttribute('opacity', isAct ? '0.95' : '0.22');
+      item.el.setAttribute('filter', isAct ? 'url(#ring-glow)' : 'none');
+    }
+
     els.reactorBadge.classList.remove('zone-cold', 'zone-warm', 'zone-delegate', 'zone-firewall');
     if (z === 'FIREWALL') {
       els.reactorBadge.classList.add('zone-firewall');
@@ -483,7 +715,15 @@ if (location.search) history.replaceState(null, '', location.pathname);
       'Actual context: ' + fmtCompact(kpis.totalActualTokens, false) + ' | ' +
       modeInfo.short + cwNote + ' | ' + tierNote;
 
-    // Reactor Ring
+    setTipAttrs(
+      els.kpiSavedCard,
+      modeInfo.savedLabel + ' (' + modeInfo.short + ')',
+      'Net saved tokens: ' + fmtInt(heroVal) + ' | Actual context: ' + fmtInt(kpis.totalActualTokens || 0) + '.\n' +
+      'Savings % formula: Net Saved / (Actual + Net Saved) = ' + fmtPct(kpis.savingsPct) + '.\n' +
+      'Coverage: ' + activeConvs + ' active chats (2h), ' + governedTrees + ' governed of ' + treeCount + ' matching trees.'
+    );
+
+    // Reactor Ring: Inner 0-100% Savings Donut + Separated Outer LIVE CTX Halo
     var lines = modeInfo.ringTitle.split('\n');
     while (els.reactorTitle.firstChild) els.reactorTitle.removeChild(els.reactorTitle.firstChild);
     els.reactorTitle.appendChild(document.createTextNode(lines[0]));
@@ -491,13 +731,76 @@ if (location.search) history.replaceState(null, '', location.pathname);
     els.reactorTitle.appendChild(document.createTextNode(lines[1] || ''));
 
     els.reactorPct.textContent = fmtPct(kpis.savingsPct);
-    els.reactorCtxVal.textContent = fmtCompact(meta.liveContextTokens || 0, false) + ' / 135K';
-    renderFirewallZone(meta.firewallZone);
-    updateReactorNeedle(meta.liveContextTokens || 0, meta.firewallZone || 'COLD');
+    updateSavingsDonut(kpis.savingsPct);
+
+    var donutTitle = 'Inner Ring: ' + lines.join(' ') + ' (' + fmtPct(kpis.savingsPct) + ')';
+    var donutBody =
+      '360-degree savings donut fills 0% to 100% by exact rate: Net Saved / (Actual + Net Saved).\n' +
+      'Net saved: ' + fmtInt(heroVal) + ' tokens | Governed coverage: ' + governedTrees + ' of ' + treeCount + ' trees.\n' +
+      'Visually separated from the outer LIVE CTX context-size halo.';
+    setTipAttrs(els.savingsDonutTrack, donutTitle, donutBody);
+    setTipAttrs(els.savingsDonutFill, donutTitle, donutBody);
+    setTipAttrs(els.reactorDonutTip, donutTitle, donutBody);
+
+    var liveCtx = Number.isFinite(meta.liveContextTokens) ? meta.liveContextTokens : 0;
+    var liveZone = String(meta.firewallZone || 'COLD').toUpperCase();
+    var recentCtx = Number.isFinite(meta.mostRecentContextTokens) ? meta.mostRecentContextTokens : liveCtx;
+    var recentZone = String(meta.mostRecentFirewallZone || liveZone).toUpperCase();
+    var peakActiveCtx = Number.isFinite(meta.maxActiveContextTokens) ? meta.maxActiveContextTokens : liveCtx;
+    var recentProj = resolveLiveProjDisplay(meta.liveContextProjName);
+    var projSuffix = recentProj ? ' (' + recentProj + ')' : '';
+
+    els.reactorCtxVal.textContent = fmtCompact(liveCtx, false) + ' / 135K';
+    renderFirewallZone(liveZone);
+    updateReactorNeedle(liveCtx, liveZone);
+
+    var liveSummaryLines =
+      'Most-recent active chat: ' + fmtCompact(recentCtx, false) + ' tokens [' + recentZone + ']' + projSuffix + '.\n' +
+      '2h peak active chat: ' + fmtCompact(peakActiveCtx, false) + ' / 135K ceiling [' + liveZone + '].\n' +
+      'To return to green COLD < 60K: ' + COMPACT_RECOVERY_NOTE;
+
+    var outerGaugeTitle = 'Outer Halo: LIVE CTX Firewall Gauge (' + liveZone + ')';
+    var outerGaugeBody =
+      'Every AI turn re-sends prior chat history (context replay).\n' + liveSummaryLines;
+
+    setTipAttrs(els.reactorTrack, outerGaugeTitle, outerGaugeBody);
+    setTipAttrs(els.needleGroup, outerGaugeTitle, outerGaugeBody);
+    setTipAttrs(els.reactorCtxTip, outerGaugeTitle, outerGaugeBody);
+    setTipAttrs(
+      els.zoneFirewall,
+      'FIREWALL Zone (>= 135K Context)',
+      'Active Coordinator chat in the last 2 hours reached >= 135,000 tokens (stage-split ceiling).\n' + liveSummaryLines
+    );
+    setTipAttrs(
+      els.zoneDelegate,
+      'DELEGATE Zone (80K-135K Context)',
+      'Crossed the 80,000-token delegation reminder milestone; route multi-file work to lean-worker or lean-auditor.\n' + liveSummaryLines
+    );
+    setTipAttrs(
+      els.zoneWarm,
+      'WARM Zone (60K-80K Context)',
+      'Main-session context is between 60,000 and 79,999 tokens; prefer lean helpers for multi-file tasks.\n' + liveSummaryLines
+    );
+    setTipAttrs(
+      els.zoneCold,
+      'COLD Zone (< 60K Context)',
+      'Healthy main-session size (< 60,000 tokens replayed per turn); handle <= 5-turn tasks inline with <= 600-line reads.\n' +
+      'Most-recent active chat: ' + fmtCompact(recentCtx, false) + ' tokens [' + recentZone + ']' + projSuffix + ' | 2h peak: ' + fmtCompact(peakActiveCtx, false) + '.'
+    );
 
     // Right KPI Card
     els.kpiP50Value.textContent = fmtInt(kpis.p50Tokens);
     els.kpiP90Value.textContent = fmtInt(kpis.p90Tokens);
+    setTipAttrs(
+      els.kpiP50Col,
+      'P50 Median: ' + fmtInt(kpis.p50Tokens) + ' tokens / tree',
+      P50_EXPLAIN
+    );
+    setTipAttrs(
+      els.kpiP90Col,
+      'P90 Top-10%: ' + fmtInt(kpis.p90Tokens) + ' tokens / tree',
+      P90_EXPLAIN
+    );
     if (state.mode === 4) {
       els.kpiCeilingStrip.classList.remove('hidden');
       els.kpiCeilingValue.textContent = fmtInt(kpis.ceilingMarginTokens) + ' tokens';
@@ -506,12 +809,12 @@ if (location.search) history.replaceState(null, '', location.pathname);
     }
   }
 
-  function createBarSegment(cls, widthPct, labelText, titleText, showInside) {
+  function createBarSegment(cls, widthPct, labelText, tipTitle, tipBody, showInside) {
     var seg = document.createElement('div');
     var inside = typeof showInside === 'boolean' ? showInside : widthPct >= 11;
     seg.className = 'bar-seg ' + cls + (inside ? '' : ' bar-seg-narrow');
     seg.style.width = Math.max(0.8, Math.min(100, widthPct)).toFixed(2) + '%';
-    seg.title = titleText;
+    setTipAttrs(seg, tipTitle, tipBody);
     if (inside) {
       seg.textContent = labelText;
     }
@@ -560,12 +863,17 @@ if (location.search) history.replaceState(null, '', location.pathname);
 
         var nameCell = document.createElement('div');
         nameCell.className = 'proj-name-cell';
+        setTipAttrs(
+          nameCell,
+          label,
+          (p.treeCount || 0) + ' matching root session trees | ' + (p.readCount || 0) + ' file reads.\n' +
+          'Net saved: ' + fmtInt(p.netSavedTokens || 0) + ' tokens (' + fmtPct(p.savingsPct || 0) + ').'
+        );
         var dot = document.createElement('span');
         dot.className = 'proj-dot' + (p.netSavedTokens < 0 ? ' is-neg' : '');
         var nameSpan = document.createElement('span');
         nameSpan.className = 'proj-name-text';
         nameSpan.textContent = label;
-        nameSpan.title = label + ' (' + p.treeCount + ' root trees)';
         nameCell.appendChild(dot);
         nameCell.appendChild(nameSpan);
         row.appendChild(nameCell);
@@ -586,7 +894,8 @@ if (location.search) history.replaceState(null, '', location.pathname);
             'bar-seg-verified',
             vPct,
             fmtCompact(ver, false),
-            'Verified direct: ' + fmtInt(ver) + ' tokens',
+            label + ' - Verified Direct Savings',
+            fmtInt(ver) + ' tokens avoided directly via duplicate-read blocks (1a), line-range slicing (1b), and lean subagent header shedding (1d).',
             vInside
           ));
         }
@@ -598,7 +907,8 @@ if (location.search) history.replaceState(null, '', location.pathname);
             'bar-seg-calibrated',
             cPct,
             fmtCompact(cal, false),
-            'Calibrated routing: ' + fmtInt(cal) + ' tokens',
+            label + ' - Calibrated Local A/B Routing',
+            fmtInt(cal) + ' tokens estimated from local A/B benchmark calibration summaries on disk.',
             cInside
           ));
         }
@@ -606,20 +916,22 @@ if (location.search) history.replaceState(null, '', location.pathname);
           var nPct = (neg / maxBar) * barScale;
           var nInside = nPct >= 12;
           var negCompact = fmtCompact(-neg, false);
-          var negTitle = 'Retry tax & over-delegation: ' + fmtInt(-neg) + ' tokens';
+          var negTipTitle = label + ' - Retry Tax & Over-Delegation';
+          var negTipBody = fmtInt(-neg) + ' tokens deducted for hook-denial retry turns (1c) or cold-session subagent startup overhead (1e).';
           if (nInside) shownAnyLabel = true;
           barLane.appendChild(createBarSegment(
             'bar-seg-negative',
             nPct,
             negCompact,
-            negTitle,
+            negTipTitle,
+            negTipBody,
             nInside
           ));
           if (!nInside) {
             var negOut = document.createElement('span');
             negOut.className = 'bar-neg-outside';
             negOut.textContent = negCompact;
-            negOut.title = negTitle;
+            setTipAttrs(negOut, negTipTitle, negTipBody);
             barLane.appendChild(negOut);
             shownNegOutside = true;
             if (ver === 0 && cal === 0) shownAnyLabel = true;
@@ -629,6 +941,11 @@ if (location.search) history.replaceState(null, '', location.pathname);
           var fallback = document.createElement('span');
           fallback.className = 'bar-inline-fallback';
           fallback.textContent = fmtCompact(p.netSavedTokens, true);
+          setTipAttrs(
+            fallback,
+            label + ' - Net Saved Tokens',
+            fmtInt(p.netSavedTokens || 0) + ' net saved tokens across ' + (p.treeCount || 0) + ' matching trees (0 tokens on pre-plugin ungoverned trees).'
+          );
           barLane.appendChild(fallback);
         }
         row.appendChild(barLane);
@@ -654,11 +971,13 @@ if (location.search) history.replaceState(null, '', location.pathname);
         }
 
         var splitDiamonds = Math.abs(p90Pos - p50Pos) < 2.5;
+        var projP50Title = label + ' - P50 Median: ' + fmtInt(p.p50Tokens) + ' tokens';
+        var projP90Title = label + ' - P90 Top-10%: ' + fmtInt(p.p90Tokens) + ' tokens';
 
         var m50 = document.createElement('div');
         m50.className = 'whisker-marker marker-p50' + (splitDiamonds ? ' whisker-split-p50' : '');
         m50.style.left = p50Pos.toFixed(2) + '%';
-        m50.title = 'P50: ' + fmtInt(p.p50Tokens) + ' tokens';
+        setTipAttrs(m50, projP50Title, P50_EXPLAIN);
         var s50 = document.createElement('span');
         s50.className = 'whisker-stem';
         var d50 = document.createElement('span');
@@ -670,7 +989,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
         var m90 = document.createElement('div');
         m90.className = 'whisker-marker marker-p90' + (splitDiamonds ? ' whisker-split-p90' : '');
         m90.style.left = p90Pos.toFixed(2) + '%';
-        m90.title = 'P90: ' + fmtInt(p.p90Tokens) + ' tokens';
+        setTipAttrs(m90, projP90Title, P90_EXPLAIN);
         var s90 = document.createElement('span');
         s90.className = 'whisker-stem';
         var d90 = document.createElement('span');
@@ -684,16 +1003,23 @@ if (location.search) history.replaceState(null, '', location.pathname);
         var p50Col = document.createElement('span');
         p50Col.className = 'proj-num-val';
         p50Col.textContent = fmtInt(p.p50Tokens);
+        setTipAttrs(p50Col, projP50Title, P50_EXPLAIN);
         row.appendChild(p50Col);
 
         var p90Col = document.createElement('span');
         p90Col.className = 'proj-num-val';
         p90Col.textContent = fmtInt(p.p90Tokens);
+        setTipAttrs(p90Col, projP90Title, P90_EXPLAIN);
         row.appendChild(p90Col);
 
         var pctCol = document.createElement('span');
         pctCol.className = 'proj-pct-val' + (p.savingsPct < 0 ? ' is-neg' : '');
         pctCol.textContent = fmtPct(p.savingsPct);
+        setTipAttrs(
+          pctCol,
+          label + ' - Savings Rate: ' + fmtPct(p.savingsPct),
+          'Net Saved / (Actual + Net Saved) = ' + fmtInt(p.netSavedTokens || 0) + ' saved vs ' + fmtInt(p.actualTokens || 0) + ' actual context tokens.'
+        );
         row.appendChild(pctCol);
 
         els.projRows.appendChild(row);
@@ -731,12 +1057,16 @@ if (location.search) history.replaceState(null, '', location.pathname);
       var item = rows[r];
       var share = gross > 0 ? (Math.abs(item.tokens || 0) / gross) * 100 : 0;
       var label = MECH_LABELS[item.key] || item.label || item.key;
+      var mechTipTitle = label + ' (' + fmtPct(share) + ' share)';
+      var mechTipBody =
+        (MECH_TIPS[item.key] || 'Measured mechanism attribution share.') +
+        '\nImpact: ' + fmtInt(item.tokens || 0) + ' tokens.';
 
       if (share > 0.2) {
         var seg = document.createElement('div');
         seg.className = 'mech-seg mech-seg-' + item.key;
         seg.style.width = share.toFixed(2) + '%';
-        seg.title = label + ': ' + fmtInt(item.tokens) + ' tokens (' + fmtPct(share) + ')';
+        setTipAttrs(seg, mechTipTitle, mechTipBody);
         if (share >= 9.5) {
           seg.textContent = fmtPct(share);
         }
@@ -745,6 +1075,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
 
       var line = document.createElement('div');
       line.className = 'mech-row';
+      setTipAttrs(line, mechTipTitle, mechTipBody);
 
       var sw = document.createElement('span');
       sw.className = 'mech-swatch mech-seg-' + item.key;
@@ -774,6 +1105,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     if (alerts.length === 0) {
       var okRow = document.createElement('div');
       okRow.className = 'health-row sev-info';
+      setTipAttrs(okRow, HEALTH_TIPS.GATE.title, HEALTH_TIPS.GATE.body);
 
       var okDot = document.createElement('span');
       okDot.className = 'health-dot';
@@ -804,29 +1136,34 @@ if (location.search) history.replaceState(null, '', location.pathname);
     for (var i = 0; i < alerts.length; i++) {
       var a = alerts[i];
       var sev = a.severity === 'critical' ? 'critical' : (a.severity === 'warn' ? 'warn' : 'info');
+      var tagKey = a.tag || 'GATE';
+      var tipInfo = HEALTH_TIPS[tagKey] || HEALTH_TIPS.GATE;
+      var projLabel = displayProjName(a.projId, a.projName);
       var row = document.createElement('div');
       row.className = 'health-row sev-' + sev;
+      setTipAttrs(
+        row,
+        tipInfo.title + ' - ' + projLabel,
+        (a.message ? a.message + '\n' : '') + tipInfo.body
+      );
 
       var dot = document.createElement('span');
       dot.className = 'health-dot';
       var tag = document.createElement('span');
       tag.className = 'health-tag';
-      tag.textContent = a.tag || 'GATE';
+      tag.textContent = tagKey;
 
-      var projLabel = displayProjName(a.projId, a.projName);
       var msgWrap = document.createElement('div');
       msgWrap.className = 'health-msg-wrap';
       var msg = document.createElement('span');
       msg.className = 'health-msg';
       msg.textContent = a.message || '';
-      msg.title = (a.tag || 'GATE') + ' - ' + projLabel + ': ' + (a.message || '');
 
       var metaRow = document.createElement('div');
       metaRow.className = 'health-meta';
       var projBadge = document.createElement('span');
       projBadge.className = 'health-proj';
       projBadge.textContent = projLabel;
-      projBadge.title = projLabel;
       var ts = document.createElement('span');
       ts.className = 'health-ts';
       ts.textContent = fmtHms(a.tsMs);
@@ -1354,6 +1691,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
       if (state.authFailed) return;
       setSseStatus('live');
       showBanner('');
+      scheduleRefresh();
     };
 
     es.addEventListener('update', function () {
@@ -1538,8 +1876,47 @@ if (location.search) history.replaceState(null, '', location.pathname);
 
     document.addEventListener('click', closePopover);
     document.addEventListener('keydown', function (ev) {
-      if (ev.key === 'Escape') closePopover();
+      if (ev && ev.key === 'Escape') {
+        closePopover();
+        hideHudTooltip();
+      }
     });
+
+    // Delegated plain-English HUD tooltip listeners
+    document.addEventListener('mouseover', function (ev) {
+      var target = findTipTarget(ev && ev.target);
+      if (target) {
+        showHudTooltip(target, ev ? ev.clientX : NaN, ev ? ev.clientY : NaN);
+      } else if (activeTipTarget) {
+        hideHudTooltip();
+      }
+    });
+    document.addEventListener('mousemove', function (ev) {
+      if (!activeTipTarget) return;
+      var target = findTipTarget(ev && ev.target);
+      if (target) {
+        if (target !== activeTipTarget) {
+          showHudTooltip(target, ev ? ev.clientX : NaN, ev ? ev.clientY : NaN);
+        } else {
+          positionHudTooltip(ev ? ev.clientX : NaN, ev ? ev.clientY : NaN, target);
+        }
+      } else {
+        hideHudTooltip();
+      }
+    });
+    document.addEventListener('mouseleave', function () {
+      hideHudTooltip();
+    });
+    document.addEventListener('focusin', function (ev) {
+      var target = findTipTarget(ev && ev.target);
+      if (target) {
+        showHudTooltip(target, NaN, NaN);
+      }
+    });
+    document.addEventListener('focusout', function () {
+      hideHudTooltip();
+    });
+    window.addEventListener('scroll', hideHudTooltip, { passive: true });
 
     // Timeseries canvas hover interaction
     els.tsCanvas.addEventListener('mousemove', function (ev) {

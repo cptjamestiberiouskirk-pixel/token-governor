@@ -454,6 +454,101 @@ function computeLiveContextTokens(allTrees, activeSet) {
   return maxCtx;
 }
 
+function computeLiveContextDetails(allTrees, activeSet) {
+  let maxCtx = 0;
+  let foundRoot = false;
+  let bestRootTs = -Infinity;
+  let bestRootTurnIdx = -1;
+  let bestRootCtx = 0;
+  let bestRootProjName = engine.UNASSIGNED.projName;
+
+  let foundAny = false;
+  let bestAnyTs = -Infinity;
+  let bestAnyTurnIdx = -1;
+  let bestAnyCtx = 0;
+  let bestAnyProjName = engine.UNASSIGNED.projName;
+
+  for (const t of allTrees) {
+    const isActive = activeSet.has(t.rootId) || (Array.isArray(t.members) && t.members.some((m) => activeSet.has(m)));
+    if (!isActive) continue;
+    const projName = safeProjName(t.project && t.project.projName);
+
+    let hasRoot = false;
+    let latestTs = -Infinity;
+    let latestTurnIdx = -1;
+    let latestCtx = 0;
+
+    let hasAny = false;
+    let anyLatestTs = -Infinity;
+    let anyLatestTurnIdx = -1;
+    let anyLatestCtx = 0;
+
+    for (const u of Array.isArray(t.turns) ? t.turns : []) {
+      const ts = Number.isFinite(u.tsMs) ? u.tsMs : -Infinity;
+      const idx = Number.isFinite(u.turnIdx) ? u.turnIdx : -1;
+      const ctx = Number.isFinite(u.ctx) ? u.ctx : 0;
+      if (ts > anyLatestTs || (ts === anyLatestTs && idx >= anyLatestTurnIdx)) {
+        hasAny = true;
+        anyLatestTs = ts;
+        anyLatestTurnIdx = idx;
+        anyLatestCtx = ctx;
+      }
+      if (!u.isRoot) continue;
+      if (ts > latestTs || (ts === latestTs && idx >= latestTurnIdx)) {
+        hasRoot = true;
+        latestTs = ts;
+        latestTurnIdx = idx;
+        latestCtx = ctx;
+      }
+    }
+
+    if (latestCtx > maxCtx) maxCtx = latestCtx;
+
+    if (hasRoot) {
+      if (
+        !foundRoot ||
+        latestTs > bestRootTs ||
+        (latestTs === bestRootTs && latestTurnIdx > bestRootTurnIdx) ||
+        (latestTs === bestRootTs && latestTurnIdx === bestRootTurnIdx && latestCtx > bestRootCtx)
+      ) {
+        foundRoot = true;
+        bestRootTs = latestTs;
+        bestRootTurnIdx = latestTurnIdx;
+        bestRootCtx = latestCtx;
+        bestRootProjName = projName;
+      }
+    }
+
+    if (hasAny) {
+      if (
+        !foundAny ||
+        anyLatestTs > bestAnyTs ||
+        (anyLatestTs === bestAnyTs && anyLatestTurnIdx > bestAnyTurnIdx) ||
+        (anyLatestTs === bestAnyTs && anyLatestTurnIdx === bestAnyTurnIdx && anyLatestCtx > bestAnyCtx)
+      ) {
+        foundAny = true;
+        bestAnyTs = anyLatestTs;
+        bestAnyTurnIdx = anyLatestTurnIdx;
+        bestAnyCtx = anyLatestCtx;
+        bestAnyProjName = projName;
+      }
+    }
+  }
+
+  const mostRecentContextTokens = foundRoot ? bestRootCtx : (foundAny ? bestAnyCtx : 0);
+  const maxActiveContextTokens = foundRoot ? maxCtx : (foundAny ? Math.max(maxCtx, bestAnyCtx) : 0);
+  const liveContextProjName = foundRoot
+    ? bestRootProjName
+    : (foundAny ? bestAnyProjName : engine.UNASSIGNED.projName);
+
+  return {
+    mostRecentContextTokens,
+    mostRecentFirewallZone: firewallZoneFor(mostRecentContextTokens),
+    maxActiveContextTokens,
+    liveContextProjName,
+  };
+}
+
 function computeMechanismTotals(filtered, params) {
   const evalMode = params.mode === 4 ? 3 : params.mode;
   const cw = params.cachedWeight;
@@ -637,6 +732,7 @@ function buildSnapshotPayload(indexer, params, nowMs) {
   const activeSet = new Set(activeIds);
   const liveContextTokens = computeLiveContextTokens(allTrees, activeSet);
   const firewallZone = firewallZoneFor(liveContextTokens);
+  const liveContextDetails = computeLiveContextDetails(allTrees, activeSet);
 
   const overall = summarizeGroup(filtered, '__overall__', 'Overall', params, convById);
   const mode4Agg = engine.aggregate(filtered, 4, { cachedWeight: params.cachedWeight });
@@ -674,6 +770,10 @@ function buildSnapshotPayload(indexer, params, nowMs) {
       endMs,
       firewallZone,
       liveContextTokens,
+      mostRecentContextTokens: liveContextDetails.mostRecentContextTokens,
+      mostRecentFirewallZone: liveContextDetails.mostRecentFirewallZone,
+      maxActiveContextTokens: liveContextDetails.maxActiveContextTokens,
+      liveContextProjName: liveContextDetails.liveContextProjName,
       activeConversations: activeIds.length,
       governedTrees: allTrees.reduce((s, t) => s + (t && t.isGoverned ? 1 : 0), 0),
       totalTrees: allTrees.length,
@@ -1400,6 +1500,8 @@ module.exports = {
   safeProjId,
   safeProjName,
   firewallZoneFor,
+  computeLiveContextTokens,
+  computeLiveContextDetails,
   snapBucketStep,
   parseQueryParams,
   buildSnapshotPayload,

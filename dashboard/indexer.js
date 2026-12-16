@@ -325,6 +325,7 @@ function createIndexer(options = {}) {
   function sweepOnce() {
     const changed = [];
     const seen = new Set();
+    const tNow = now();
     for (const root of roots) {
       const rs = lstatSafe(root.path);
       if (!rs || rs.isSymbolicLink() || !rs.isDirectory()) continue;
@@ -336,6 +337,24 @@ function createIndexer(options = {}) {
         if (!convs.has(d.name)) {
           const e = discover(root, d.name);
           if (e && ingestConv(e) > 0) changed.push(e.convId);
+        } else if (!activeConvSet.has(d.name)) {
+          const e = convs.get(d.name);
+          if (e && e.root === root.path) {
+            const t = safeTranscript(e.root, e.convId);
+            if (t) {
+              const stSize = Number(t.st.size) || 0;
+              const stMtime = Number(t.st.mtimeMs) || 0;
+              const prevCursor = e.state.cursor;
+              const withinWin = (tNow - stMtime <= activeWindowMs);
+              if (stSize !== prevCursor || stMtime > e.mtimeMs || withinWin) {
+                const n = ingestConv(e);
+                e.mtimeMs = Math.max(e.mtimeMs, stMtime);
+                if (stSize !== prevCursor || n > 0) e.reactivatedAtMs = tNow;
+                if (withinWin || stSize !== prevCursor || n > 0) activeConvSet.add(e.convId);
+                if (n > 0) changed.push(e.convId);
+              }
+            }
+          }
         }
       }
     }
@@ -356,6 +375,7 @@ function createIndexer(options = {}) {
 
   function isWithinActiveWindow(t, e, id) {
     if (e && (t - e.mtimeMs <= activeWindowMs)) return true;
+    if (e && Number.isFinite(e.reactivatedAtMs) && (t - e.reactivatedAtMs <= activeWindowMs)) return true;
     const telTs = telemetryLatestTs.get(id);
     if (Number.isFinite(telTs) && (t - telTs <= activeWindowMs)) return true;
     return false;
@@ -387,13 +407,17 @@ function createIndexer(options = {}) {
 
   function pollOnce() {
     const changed = [];
+    const tNow = now();
     for (const id of activeConvSet) {
       const e = convs.get(id);
       if (!e) continue;
       const st = lstatSafe(e.file);
       if (!st || st.isSymbolicLink()) continue;
       if (Number(st.size) === e.state.cursor && Number(st.mtimeMs) === e.mtimeMs) continue;
-      if (ingestConv(e) > 0) changed.push(id);
+      if (ingestConv(e) > 0) {
+        e.reactivatedAtMs = tNow;
+        changed.push(id);
+      }
     }
     if (changed.length) notify(changed);
     return changed;
