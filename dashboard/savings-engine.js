@@ -287,7 +287,14 @@ function extractConversation(records, opts = {}) {
         input: num(rec.input_tokens),
         cacheRead: num(rec.cache_read_tokens),
         output: num(rec.output_tokens),
-        calls: calls.map((c) => ({ name: c && typeof c.name === 'string' ? c.name : '', args: c && c.args && typeof c.args === 'object' ? c.args : {} })),
+        calls: calls.map((c) => {
+          const rawId = c && (c.id || c.call_id || c.callId || c.tool_call_id || '');
+          return {
+            name: c && typeof c.name === 'string' ? c.name : '',
+            args: c && c.args && typeof c.args === 'object' ? c.args : {},
+            callId: typeof rawId === 'string' ? rawId.trim() : '',
+          };
+        }),
         results: [],
         hasSubagentSpawn: false,
       };
@@ -307,7 +314,14 @@ function extractConversation(records, opts = {}) {
       continue;
     }
     if (rec.type === 'GENERIC') {
-      const p = pending.shift();
+      const rawRecId = rec.tool_call_id || rec.call_id || rec.callId || '';
+      const recCallId = typeof rawRecId === 'string' ? rawRecId.trim() : '';
+      let p = null;
+      if (recCallId) {
+        const matchIdx = pending.findIndex((item) => item.call.callId === recCallId);
+        if (matchIdx >= 0) p = pending.splice(matchIdx, 1)[0];
+      }
+      if (!p) p = pending.shift();
       if (!p) continue;
       const content = typeof rec.content === 'string' ? rec.content : '';
       const resBytes = Buffer.byteLength(stripTimestampHeaders(content), 'utf8');
@@ -332,6 +346,7 @@ function extractConversation(records, opts = {}) {
         turnIdx: p.turn.idx,
         stepIndex: num(rec.step_index, i),
         plannerStep: p.turn.stepIndex,
+        callId: p.call.callId || recCallId,
         tsMs: parseTsMs(rec.created_at),
         epoch: epochs[i],
         targetPath,
@@ -441,11 +456,237 @@ function binaryClamp(ext) {
   return [64, 16384];
 }
 
+function isReadOutcome(outcome) {
+  return outcome === 'read' || outcome === 'read_raw' || outcome === 'deny_dup' || outcome === 'deny_range';
+}
+
+function isTelemetryOutcomeCompatible(ev, read) {
+  if (!ev || typeof ev !== 'object' || !read || !isReadOutcome(read.outcome)) return false;
+  const kind = typeof ev.ev === 'string' ? ev.ev.trim() : '';
+  if (!kind) return true;
+  if (kind === 'confirm_read') return read.outcome === 'read' || read.outcome === 'read_raw';
+  if (kind === 'deny_dup') return read.outcome === 'deny_dup';
+  if (kind === 'deny_range') return read.outcome === 'deny_range';
+  return false;
+}
+
+function normOptLine(v) {
+  if (v === null || v === undefined) return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function normByteOff(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function checkTelemetryAttrs(ev, r) {
+  if (!isTelemetryOutcomeCompatible(ev, r)) return { ok: false, attrCount: 0 };
+  const evCid = typeof ev.callId === 'string' ? ev.callId.trim() : '';
+  if (evCid && r.callId && evCid !== r.callId) return { ok: false, attrCount: 0 };
+  let attrCount = 0;
+  if (typeof ev.ext === 'string' && ev.ext.length > 0) {
+    attrCount += 1;
+    if (r.ext) {
+      if (ev.ext.toLowerCase() !== r.ext.toLowerCase()) return { ok: false, attrCount };
+    } else if (r.targetPath) {
+      return { ok: false, attrCount };
+    }
+  }
+  if (ev.startLine !== undefined) {
+    attrCount += 1;
+    if (normOptLine(ev.startLine) !== normOptLine(r.X_req)) return { ok: false, attrCount };
+  }
+  if (ev.endLine !== undefined) {
+    attrCount += 1;
+    if (normOptLine(ev.endLine) !== normOptLine(r.Y_req)) return { ok: false, attrCount };
+  }
+  if (ev.bounded !== undefined && ev.bounded !== null && ev.startLine === undefined && ev.endLine === undefined) {
+    attrCount += 1;
+    const evBounded = ev.bounded === 1 || ev.bounded === true;
+    if (evBounded !== Boolean(r.bounded)) return { ok: false, attrCount };
+  }
+  if (ev.byteOff !== undefined && ev.byteOff !== null) {
+    attrCount += 1;
+    if (normByteOff(ev.byteOff) !== normByteOff(r.byteOffReq)) return { ok: false, attrCount };
+  }
+  if (num(ev.lineCount, 0) > 0) {
+    attrCount += 1;
+    if (r.parsed && num(r.parsed.total, 0) > 0) {
+      if (num(ev.lineCount) !== num(r.parsed.total)) return { ok: false, attrCount };
+    } else if (r.denial && num(r.denial.totalLines, 0) > 0) {
+      if (num(ev.lineCount) !== num(r.denial.totalLines)) return { ok: false, attrCount };
+    }
+  }
+  if (r.outcome === 'deny_range' && r.denial && num(ev.fullBytes, -1) >= 0 && num(r.denial.fullBytes, -1) >= 0) {
+    attrCount += 1;
+    if (num(ev.fullBytes) !== num(r.denial.fullBytes)) return { ok: false, attrCount };
+  }
+  if (r.outcome === 'deny_dup' && r.denial && r.denial.sha8 && typeof ev.shaId === 'string' && /^[0-9a-f]{8,12}$/i.test(ev.shaId)) {
+    attrCount += 1;
+    if (ev.shaId.slice(0, 8).toLowerCase() !== r.denial.sha8.toLowerCase()) return { ok: false, attrCount };
+  }
+  return { ok: true, attrCount };
+}
+
+// One-to-one matcher mapping each transcript read to at most one unconsumed
+// hook telemetry event so parallel reads in one PLANNER_RESPONSE never
+// overwrite or broadcast a sibling read's fullBytes / bin metadata.
+function matchTelemetryToReads(reads, telemetry) {
+  const matched = new Map();
+  const readList = Array.isArray(reads) ? reads : [];
+  for (const r of readList) matched.set(r, null);
+  const telList = Array.isArray(telemetry) ? telemetry : [];
+  if (!readList.length || !telList.length) return matched;
+
+  const eligibleReads = readList.filter((r) => r && isReadOutcome(r.outcome));
+  const usedEv = new Set();
+
+  // Priority 1: non-empty exact callId + compatible outcome.
+  for (const r of eligibleReads) {
+    if (!r.callId) continue;
+    for (let ei = 0; ei < telList.length; ei++) {
+      if (usedEv.has(ei)) continue;
+      const ev = telList[ei];
+      if (!isTelemetryOutcomeCompatible(ev, r)) continue;
+      const evCid = typeof ev.callId === 'string' ? ev.callId.trim() : '';
+      if (evCid && evCid === r.callId) {
+        usedEv.add(ei);
+        matched.set(r, ev);
+        break;
+      }
+    }
+  }
+
+  // Priority 2: step (stepIndex or plannerStep) + matching call attributes.
+  const sameTelPayload = (indices) => {
+    if (indices.length <= 1) return true;
+    const fb0 = num(telList[indices[0]].fullBytes, -1);
+    const bin0 = telList[indices[0]].bin === 1 ? 1 : (telList[indices[0]].bin === 0 ? 0 : -1);
+    for (let i = 1; i < indices.length; i++) {
+      const ev = telList[indices[i]];
+      const fb = num(ev.fullBytes, -1);
+      const bin = ev.bin === 1 ? 1 : (ev.bin === 0 ? 0 : -1);
+      if (fb !== fb0 || bin !== bin0) return false;
+    }
+    return true;
+  };
+  const sameReadFile = (cands) => {
+    if (cands.length <= 1) return true;
+    const k0 = cands[0].epoch + '|' + cands[0].fileKey;
+    for (let i = 1; i < cands.length; i++) {
+      if ((cands[i].epoch + '|' + cands[i].fileKey) !== k0) return false;
+    }
+    return true;
+  };
+
+  for (const exactStepOnly of [true, false]) {
+    const scorePair = (ev, r) => {
+      if (!ev || !Number.isFinite(ev.stepIdx)) return 0;
+      if (exactStepOnly) {
+        if (ev.stepIdx !== r.stepIndex || r.stepIndex === r.plannerStep) return 0;
+      } else if (ev.stepIdx !== r.stepIndex && ev.stepIdx !== r.plannerStep) {
+        return 0;
+      }
+      const c = checkTelemetryAttrs(ev, r);
+      return c.ok && c.attrCount > 0 ? c.attrCount : 0;
+    };
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const r of eligibleReads) {
+        if (matched.get(r) !== null) continue;
+        let maxScore = 0;
+        let evCands = [];
+        for (let ei = 0; ei < telList.length; ei++) {
+          if (usedEv.has(ei)) continue;
+          const sc = scorePair(telList[ei], r);
+          if (sc > maxScore) {
+            maxScore = sc;
+            evCands = [ei];
+          } else if (sc > 0 && sc === maxScore) {
+            evCands.push(ei);
+          }
+        }
+        if (!evCands.length || !sameTelPayload(evCands)) continue;
+        const chosenEi = evCands[0];
+        const readCands = eligibleReads.filter((r2) => matched.get(r2) === null && scorePair(telList[chosenEi], r2) >= maxScore);
+        if (sameReadFile(readCands) || evCands.length >= readCands.length) {
+          usedEv.add(chosenEi);
+          matched.set(r, telList[chosenEi]);
+          progressed = true;
+        }
+      }
+      if (!progressed) {
+        for (let ei = 0; ei < telList.length; ei++) {
+          if (usedEv.has(ei)) continue;
+          const readCands = eligibleReads.filter((r2) => matched.get(r2) === null && scorePair(telList[ei], r2) > 0);
+          if (readCands.length !== 1) continue;
+          const targetRead = readCands[0];
+          const exclusiveEvs = [];
+          for (let ei2 = 0; ei2 < telList.length; ei2++) {
+            if (usedEv.has(ei2) || scorePair(telList[ei2], targetRead) <= 0) continue;
+            const rc2 = eligibleReads.filter((r2) => matched.get(r2) === null && scorePair(telList[ei2], r2) > 0);
+            if (rc2.length === 1 && rc2[0] === targetRead) exclusiveEvs.push(ei2);
+          }
+          if (sameTelPayload(exclusiveEvs)) {
+            usedEv.add(ei);
+            matched.set(targetRead, telList[ei]);
+            progressed = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Priority 3: unique single-read step fallback for minimal synthetic telemetry
+  // fixtures that omitted call attributes (ext / startLine / endLine).
+  for (const r of eligibleReads) {
+    if (matched.get(r) !== null) continue;
+    for (let ei = 0; ei < telList.length; ei++) {
+      if (usedEv.has(ei)) continue;
+      const ev = telList[ei];
+      if (!ev || !Number.isFinite(ev.stepIdx)) continue;
+      if (!checkTelemetryAttrs(ev, r).ok) continue;
+      const isUniqueDirectStep = ev.stepIdx === r.stepIndex &&
+        eligibleReads.filter((r2) => r2.stepIndex === ev.stepIdx && isTelemetryOutcomeCompatible(ev, r2)).length === 1 &&
+        (r.stepIndex !== r.plannerStep ||
+          eligibleReads.filter((r2) => r2.plannerStep === ev.stepIdx && isTelemetryOutcomeCompatible(ev, r2)).length === 1);
+      const isUniquePlannerStep = ev.stepIdx === r.plannerStep &&
+        eligibleReads.filter((r2) => r2.plannerStep === ev.stepIdx && isTelemetryOutcomeCompatible(ev, r2)).length === 1;
+      if (isUniqueDirectStep || isUniquePlannerStep) {
+        usedEv.add(ei);
+        matched.set(r, ev);
+        break;
+      }
+    }
+  }
+
+  return matched;
+}
+
+function resolveReadTelemetry(telemetryLookup, read) {
+  if (!telemetryLookup || !read) return null;
+  if (telemetryLookup instanceof Map) {
+    if (telemetryLookup.has(read)) return telemetryLookup.get(read) || null;
+    return telemetryLookup.get(read.stepIndex) || telemetryLookup.get(read.plannerStep) || null;
+  }
+  return null;
+}
+
+function isBinaryReadWithTelemetry(read, telemetryLookup) {
+  if (!read) return false;
+  const tel = resolveReadTelemetry(telemetryLookup, read);
+  if (tel && (tel.bin === 0 || tel.bin === 1)) return tel.bin === 1;
+  return IMAGE_EXTS.has(read.ext) || MEDIA_EXTS.has(read.ext);
+}
+
 // Tier 1a for one deny_dup read; returns per-token delta T (before compounding).
-function duplicateDeltaTokens(conv, read, bpt, telemetryByStep) {
+function duplicateDeltaTokens(conv, read, bpt, telemetryLookup) {
   const d = read.denial;
-  const tel = telemetryByStep ? telemetryByStep.get(read.stepIndex) || telemetryByStep.get(read.plannerStep) : null;
-  const isBin = tel ? tel.bin === 1 : (IMAGE_EXTS.has(read.ext) || MEDIA_EXTS.has(read.ext));
+  const readTel = resolveReadTelemetry(telemetryLookup, read);
   const readByteOff = (r) => num(r.byteOffReq !== undefined ? r.byteOffReq : r.byteOff, 0);
   // Locate the prior confirmed read.
   let prev = null;
@@ -467,6 +708,9 @@ function duplicateDeltaTokens(conv, read, bpt, telemetryByStep) {
     prev = same.find((r) => r.X_req === read.X_req && r.Y_req === read.Y_req && readByteOff(r) === readByteOff(read)) ||
       same[same.length - 1] || null;
   }
+  const isBin = (readTel && (readTel.bin === 0 || readTel.bin === 1))
+    ? readTel.bin === 1
+    : (isBinaryReadWithTelemetry(read, telemetryLookup) || (prev ? isBinaryReadWithTelemetry(prev, telemetryLookup) : false));
   if (!isBin) {
     if (!prev || !prev.parsed) return { tokens: 0, bin: 0 };
     return { tokens: Math.max(0, Math.round((prev.parsed.prefixedBodyBytes - d.denyMsgBytes) / bpt)), bin: 0 };
@@ -479,7 +723,7 @@ function duplicateDeltaTokens(conv, read, bpt, telemetryByStep) {
   const nextTurn = prevTurn ? conv.turns[prevTurn.idx + 1] : null;
   if (prevTurn && nextTurn && nextTurn.epoch === prevTurn.epoch) {
     const jump = nextTurn.ctx - prevTurn.ctx - prevTurn.output;
-    const binResults = prevTurn.results.filter((r) => r.read && (IMAGE_EXTS.has(r.read.ext) || MEDIA_EXTS.has(r.read.ext)));
+    const binResults = prevTurn.results.filter((r) => r.read && isBinaryReadWithTelemetry(r.read, telemetryLookup));
     const other = prevTurn.results.filter((r) => !binResults.includes(r)).reduce((s, r) => s + Math.ceil(r.bytes / bpt), 0);
     const share = Math.max(0, jump - other) / Math.max(1, binResults.length);
     if (share > 0) est = Math.min(hi, Math.max(lo, Math.round(share)));
@@ -578,12 +822,7 @@ function analyzeConversation(records, opts = {}) {
   const telemetry = Array.isArray(opts.telemetry) ? opts.telemetry : [];
   conv.telemetryEvents = telemetry.length;
   conv.hasTelemetry = Boolean(opts.hasTelemetry) || telemetry.length > 0;
-  const telemetryByStep = new Map();
-  const telFullBytes = new Map(); // baseName(lower) -> fullBytes from hook telemetry is unavailable (no path); keyed by stepIdx.
-  for (const ev of telemetry) {
-    if (ev && Number.isFinite(ev.stepIdx)) telemetryByStep.set(ev.stepIdx, ev);
-    if (ev && Number.isFinite(ev.stepIdx) && num(ev.fullBytes, -1) >= 0) telFullBytes.set(ev.stepIdx, ev.fullBytes);
-  }
+  const telemetryByRead = matchTelemetryToReads(conv.reads, telemetry);
   const events = [];
   const push = (tier, t, uncached, cached, retryOutput = 0, extra = null) => {
     if (!uncached && !cached && !retryOutput) return;
@@ -595,7 +834,7 @@ function analyzeConversation(records, opts = {}) {
   // 1a duplicate-read blocks compounded over surviving turns.
   for (const r of conv.reads) {
     if (r.outcome !== 'deny_dup') continue;
-    const { tokens } = duplicateDeltaTokens(conv, r, bpt, telemetryByStep);
+    const { tokens } = duplicateDeltaTokens(conv, r, bpt, telemetryByRead);
     if (tokens <= 0) continue;
     turnsAfter(conv, r.recIdx, r.epoch).forEach((t, k) => {
       if (k === 0) push('1a', t, tokens, 0); else push('1a', t, 0, tokens);
@@ -617,8 +856,10 @@ function analyzeConversation(records, opts = {}) {
         }
       }
     }
-    const fb = telFullBytes.get(r.stepIndex) ?? telFullBytes.get(r.plannerStep);
-    if (fb !== undefined && r.fileKey) fullBytesByFile.set(k, fb);
+    const matchedTel = telemetryByRead.get(r);
+    if (matchedTel && num(matchedTel.fullBytes, -1) >= 0 && r.fileKey) {
+      fullBytesByFile.set(k, num(matchedTel.fullBytes));
+    }
   }
   const groups = new Map();
   for (const r of conv.reads) {
@@ -1159,6 +1400,7 @@ module.exports = {
   tier1PositiveSavings,
   extractConversation,
   textOnlyTurnPairs,
+  matchTelemetryToReads,
   duplicateDeltaTokens,
   telescopeRangeSlicing,
   analyzeConversation,

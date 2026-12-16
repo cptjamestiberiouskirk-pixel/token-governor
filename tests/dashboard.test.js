@@ -2997,3 +2997,164 @@ test('codex round-4 P2 regressions: 1e spawn-time ctx gate, 1c intervening USER_
     'only turns after the post-denial bounded read enters context are marked enforced: true',
   );
 });
+
+test('codex round-5 P2 regression: parallel read_file calls sharing stepIdx match 1-to-1 regardless of telemetry order or identical attributes', () => {
+  const bigBody100 = listing(1, 100, 2000, () => 'b'.repeat(48));
+  const smallBody50 = listing(1, 50, 80, () => 's'.repeat(60));
+  const bigBody50 = listing(1, 50, 2000, () => 'b'.repeat(48));
+
+  // Reference single-file baselines: big.js (100,000 bytes, 2,000 lines) earns 1b savings;
+  // small.js (5,000 bytes, 80 lines) is well under 32 KB / 600 lines and earns 0 savings.
+  const bigOnly100 = E.analyzeConversation([
+    planner(1, 10, { input: 10000, calls: [readCall('/w/big.js', 1, 100)] }),
+    generic(2, 11, bigBody100),
+    planner(4, 13, { input: 2000, cacheRead: 12000 }),
+  ], {
+    convId: 'ref-big-100',
+    telemetry: [{
+      ev: 'confirm_read', stepIdx: 1, fullBytes: 100000, bin: 0,
+      ext: '.js', bounded: 1, startLine: 1, endLine: 100, byteOff: -1,
+    }],
+  });
+  const expectedBig100 = bigOnly100.events.filter((e) => e.tier === '1b');
+  assert.equal(expectedBig100.length, 1);
+  assert.ok(expectedBig100[0].uncached > 0, '100,000-byte big.js earns positive 1b savings');
+
+  const smallOnly50 = E.analyzeConversation([
+    planner(1, 10, { input: 10000, calls: [readCall('/w/small.js', 1, 50)] }),
+    generic(2, 11, smallBody50),
+    planner(4, 13, { input: 2000, cacheRead: 12000 }),
+  ], {
+    convId: 'ref-small-50',
+    telemetry: [{
+      ev: 'confirm_read', stepIdx: 1, fullBytes: 5000, bin: 0,
+      ext: '.js', bounded: 1, startLine: 1, endLine: 50, byteOff: -1,
+    }],
+  });
+  assert.equal(smallOnly50.events.filter((e) => e.tier === '1b').length, 0, '5,000-byte small.js earns 0 savings');
+
+  // (a) Single PLANNER_RESPONSE with two parallel bounded read_file calls sharing stepIdx: 1
+  //     (big.js 1-100 of 2000 + small.js 1-50 of 80), tested in BOTH telemetry event orders.
+  const parallelRecords = [
+    planner(1, 10, {
+      input: 10000,
+      calls: [readCall('/w/big.js', 1, 100), readCall('/w/small.js', 1, 50)],
+    }),
+    generic(2, 11, bigBody100),
+    generic(3, 12, smallBody50),
+    planner(4, 13, { input: 2000, cacheRead: 12000 }),
+  ];
+  const telBig = {
+    ev: 'confirm_read', callId: 'hook-only-big', stepIdx: 1, fullBytes: 100000, bin: 0,
+    ext: '.js', bounded: 1, startLine: 1, endLine: 100, byteOff: -1,
+  };
+  const telSmall = {
+    ev: 'confirm_read', callId: 'hook-only-small', stepIdx: 1, fullBytes: 5000, bin: 0,
+    ext: '.js', bounded: 1, startLine: 1, endLine: 50, byteOff: -1,
+  };
+
+  const forwardConv = E.analyzeConversation(parallelRecords, {
+    convId: 'par-fwd',
+    telemetry: [telBig, telSmall],
+  });
+  const reverseConv = E.analyzeConversation(parallelRecords, {
+    convId: 'par-rev',
+    telemetry: [telSmall, telBig],
+  });
+  const fwd1b = forwardConv.events.filter((e) => e.tier === '1b');
+  const rev1b = reverseConv.events.filter((e) => e.tier === '1b');
+  assert.equal(fwd1b.length, 1, '[telBig, telSmall] credits only big.js (0 phantom events on small.js)');
+  assert.equal(rev1b.length, 1, '[telSmall, telBig] credits only big.js (0 phantom events on small.js)');
+  assert.equal(fwd1b[0].uncached, expectedBig100[0].uncached, '[telBig, telSmall] matches exact big.js 100,000-byte savings');
+  assert.equal(rev1b[0].uncached, expectedBig100[0].uncached, '[telSmall, telBig] matches exact big.js 100,000-byte savings');
+
+  // (b) Identical call attributes (both .js, both lines 1-50, both stepIdx: 1) matched 1-to-1 by callId
+  //     (via PLANNER_RESPONSE tool_calls[].id or GENERIC tool_call_id) in both telemetry orders.
+  const bigOnly50 = E.analyzeConversation([
+    planner(1, 10, { input: 10000, calls: [readCall('/w/big.js', 1, 50)] }),
+    generic(2, 11, bigBody50),
+    planner(4, 13, { input: 2000, cacheRead: 12000 }),
+  ], {
+    convId: 'ref-big-50',
+    telemetry: [{
+      ev: 'confirm_read', stepIdx: 1, fullBytes: 100000, bin: 0,
+      ext: '.js', bounded: 1, startLine: 1, endLine: 50, byteOff: -1,
+    }],
+  });
+  const expectedBig50Uncached = bigOnly50.events.filter((e) => e.tier === '1b')[0].uncached;
+
+  const sameAttrToolCalls = [
+    planner(1, 10, {
+      input: 10000,
+      calls: [
+        { id: 'call-big', ...readCall('/w/big.js', 1, 50) },
+        { id: 'call-small', ...readCall('/w/small.js', 1, 50) },
+      ],
+    }),
+    generic(2, 11, bigBody50),
+    generic(3, 12, smallBody50),
+    planner(4, 13, { input: 2000, cacheRead: 12000 }),
+  ];
+  const telBigCid = {
+    ev: 'confirm_read', callId: 'call-big', stepIdx: 1, fullBytes: 100000, bin: 0,
+    ext: '.js', bounded: 1, startLine: 1, endLine: 50, byteOff: -1,
+  };
+  const telSmallCid = {
+    ev: 'confirm_read', callId: 'call-small', stepIdx: 1, fullBytes: 5000, bin: 0,
+    ext: '.js', bounded: 1, startLine: 1, endLine: 50, byteOff: -1,
+  };
+
+  for (const [label, telOrder] of [['fwd', [telBigCid, telSmallCid]], ['rev', [telSmallCid, telBigCid]]]) {
+    const res = E.analyzeConversation(sameAttrToolCalls, { convId: 'cid-' + label, telemetry: telOrder });
+    const ev1b = res.events.filter((e) => e.tier === '1b');
+    assert.equal(ev1b.length, 1, `callId ${label}: credits only big.js even with identical ext/startLine/endLine`);
+    assert.equal(ev1b[0].uncached, expectedBig50Uncached, `callId ${label}: exact 100,000-byte big.js savings`);
+  }
+
+  const sameAttrGenericIds = [
+    planner(1, 10, {
+      input: 10000,
+      calls: [readCall('/w/big.js', 1, 50), readCall('/w/small.js', 1, 50)],
+    }),
+    generic(2, 11, bigBody50, { tool_call_id: 'gen-big' }),
+    generic(3, 12, smallBody50, { tool_call_id: 'gen-small' }),
+    planner(4, 13, { input: 2000, cacheRead: 12000 }),
+  ];
+  const genRes = E.analyzeConversation(sameAttrGenericIds, {
+    convId: 'cid-generic-rev',
+    telemetry: [
+      { ...telSmallCid, callId: 'gen-small' },
+      { ...telBigCid, callId: 'gen-big' },
+    ],
+  });
+  const gen1b = genRes.events.filter((e) => e.tier === '1b');
+  assert.equal(gen1b.length, 1);
+  assert.equal(gen1b[0].uncached, expectedBig50Uncached, 'GENERIC tool_call_id matches reversed telemetry 1-to-1');
+
+  // (c) Parallel deny_dup calls sharing stepIdx preserve per-read bin metadata in duplicateDeltaTokens.
+  const dupBinMsg = dupMsg('custom.dat', '11223344', 2);
+  const dupTxtMsg = dupMsg('small.js', '55667788', 3);
+  const parDupRecs = [
+    planner(1, 10, { input: 10000, output: 50, calls: [readCall('/w/custom.dat'), readCall('/w/small.js', 1, 50)] }),
+    generic(2, 11, '[raw binary blob]'),
+    generic(3, 12, smallBody50),
+    planner(4, 13, { input: 1000, cacheRead: 11200, output: 50, calls: [readCall('/w/custom.dat'), readCall('/w/small.js', 1, 50)] }),
+    denied(5, 14, dupBinMsg),
+    denied(6, 15, dupTxtMsg),
+    planner(7, 16, { input: 800, cacheRead: 12000 }),
+  ];
+  const telDupBin = {
+    ev: 'deny_dup', stepIdx: 4, shaId: '11223344aabb', fullBytes: 18000, bin: 1,
+    ext: '.dat', bounded: 0, startLine: -1, endLine: -1, byteOff: -1,
+  };
+  const telDupTxt = {
+    ev: 'deny_dup', stepIdx: 4, shaId: '55667788ccdd', fullBytes: 5000, bin: 0,
+    ext: '.js', bounded: 1, startLine: 1, endLine: 50, byteOff: -1,
+  };
+  const dupFwd = E.analyzeConversation(parDupRecs, { convId: 'dup-fwd', telemetry: [telDupBin, telDupTxt] });
+  const dupRev = E.analyzeConversation(parDupRecs, { convId: 'dup-rev', telemetry: [telDupTxt, telDupBin] });
+  const dupFwd1a = dupFwd.events.filter((e) => e.tier === '1a').map((e) => e.uncached);
+  const dupRev1a = dupRev.events.filter((e) => e.tier === '1a').map((e) => e.uncached);
+  assert.equal(dupFwd1a.length, 2, 'both binary .dat and text .js parallel deny_dup calls earn 1a savings');
+  assert.deepEqual(dupRev1a, dupFwd1a, 'parallel deny_dup 1a savings are order-independent');
+});
