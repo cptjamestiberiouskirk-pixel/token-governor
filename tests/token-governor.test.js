@@ -1,5 +1,7 @@
 'use strict';
 
+process.env.TOKEN_GOVERNOR_TELEMETRY = '0';
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -1894,11 +1896,62 @@ test('19. Post-read fallback key promotion/rollback, post-compaction PreInvocati
   assert.deepEqual(oversizedOut, {});
 });
 
-test('20. Plugin v0.2.0 metadata, AGENTS.md < 3 KB routing invariants, and exact 32000/32001 Coordinator byte boundary', t => {
+test('20. Plugin v0.3.0 metadata, docs SVG pure-ASCII version sync, AGENTS.md < 3 KB routing invariants, and exact 32000/32001 Coordinator byte boundary', t => {
   const pluginManifest = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_DIR, 'plugin.json'), 'utf8')
   );
-  assert.equal(pluginManifest.version, '0.2.0');
+  assert.equal(pluginManifest.version, '0.3.0');
+  assert.equal(
+    fs.existsSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.3.0.svg')),
+    true,
+    'docs/badges/release-v0.3.0.svg must exist'
+  );
+  for (const staleBadge of ['release-v0.1.2.svg', 'release-v0.2.0.svg']) {
+    assert.equal(
+      fs.existsSync(path.join(REPO_ROOT, 'docs', 'badges', staleBadge)),
+      false,
+      `Obsolete docs/badges/${staleBadge} must be removed`
+    );
+  }
+  const docsSvgs = [];
+  const walkDocsSvgs = dir => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walkDocsSvgs(full);
+      } else if (entry.name.toLowerCase().endsWith('.svg')) {
+        docsSvgs.push(full);
+      }
+    }
+  };
+  walkDocsSvgs(path.join(REPO_ROOT, 'docs'));
+  assert.equal(docsSvgs.length > 0, true, 'Expected SVG files under docs/');
+  for (const svgPath of docsSvgs) {
+    const rel = path.relative(REPO_ROOT, svgPath).replace(/\\/g, '/');
+    const buf = fs.readFileSync(svgPath);
+    for (let i = 0; i < buf.length; i++) {
+      assert.equal(buf[i] <= 0x7f, true, `Non-ASCII byte 0x${buf[i].toString(16)} at offset ${i} in ${rel}`);
+    }
+    const text = buf.toString('utf8');
+    assert.equal(text.includes('0.1.2'), false, `${rel} must not contain stale 0.1.2`);
+    assert.equal(text.includes('0.2.0'), false, `${rel} must not contain stale 0.2.0`);
+  }
+  assert.match(
+    fs.readFileSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.3.0.svg'), 'utf8'),
+    /v0\.3\.0/
+  );
+  assert.match(
+    fs.readFileSync(path.join(REPO_ROOT, 'docs', 'hero-demo.svg'), 'utf8'),
+    /Token Governor 0\.3\.0/
+  );
+  assert.match(
+    fs.readFileSync(path.join(REPO_ROOT, 'docs', 'architecture-flow.svg'), 'utf8'),
+    /v0\.3\.0/
+  );
+  assert.match(
+    fs.readFileSync(path.join(REPO_ROOT, 'docs', 'screen-4-small-helper-agents.svg'), 'utf8'),
+    /v0\.3\.0/
+  );
   assert.equal(
     pluginManifest.repository,
     'https://github.com/cptjamestiberiouskirk-pixel/token-governor'
@@ -2186,3 +2239,417 @@ test('22. Public release hygiene: MIT LICENSE, portable paths, and zero personal
 });
 
 
+
+test('23. Telemetry: opt-out, os.tmpdir() suppression, PII-safe project identity, priority stripping, branch order, TOCTOU append guards, and latency', t => {
+  const fx = makeFixture(t);
+  const realTmp = fs.realpathSync(os.tmpdir());
+  const telDir = fs.mkdtempSync(path.join(realTmp, 'tg-tel-'));
+  const prevTel = process.env.TOKEN_GOVERNOR_TELEMETRY;
+  const prevTelDir = process.env.TOKEN_GOVERNOR_TELEMETRY_DIR;
+
+  // Snapshot the real home telemetry dir so we can prove 0 bytes were written there.
+  const homeTelDir = path.join(os.homedir(), '.gemini', 'token-governor-telemetry');
+  const snapshotHome = () => {
+    try {
+      return fs.readdirSync(homeTelDir).map(n => `${n}:${fs.statSync(path.join(homeTelDir, n)).size}`).sort().join('|');
+    } catch {
+      return '<absent>';
+    }
+  };
+  const homeBefore = snapshotHome();
+
+  t.after(() => {
+    if (prevTel === undefined) delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+    else process.env.TOKEN_GOVERNOR_TELEMETRY = prevTel;
+    if (prevTelDir === undefined) delete process.env.TOKEN_GOVERNOR_TELEMETRY_DIR;
+    else process.env.TOKEN_GOVERNOR_TELEMETRY_DIR = prevTelDir;
+    fs.rmSync(telDir, { recursive: true, force: true });
+  });
+
+  const readEvents = dir => {
+    const out = [];
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch { return out; }
+    for (const n of names.filter(x => /^events-\d{4}-\d{2}\.jsonl$/.test(x)).sort()) {
+      const text = fs.readFileSync(path.join(dir, n), 'utf8');
+      assert.equal(/[^\x00-\x7F]/.test(text), false, 'telemetry must be pure ASCII');
+      for (const line of text.split('\n')) if (line) out.push(JSON.parse(line));
+    }
+    return out;
+  };
+  const loadState = convId =>
+    JSON.parse(fs.readFileSync(path.join(fx.artDir, 'scratch', `.token-governor-${convId}.json`), 'utf8'));
+
+  // 23a. Opt-out parsing (case-insensitive, trimmed)
+  delete process.env.TOKEN_GOVERNOR_TELEMETRY_DIR;
+  for (const v of ['0', 'false', 'OFF', '  Off  ', 'FALSE']) {
+    process.env.TOKEN_GOVERNOR_TELEMETRY = v;
+    assert.equal(tg.isTelemetryDisabled(), true, `"${v}" disables telemetry`);
+    assert.equal(tg.resolveTelemetryDir({}, { telemetryDir: telDir }), '');
+  }
+  for (const v of ['1', 'on', '']) {
+    process.env.TOKEN_GOVERNOR_TELEMETRY = v;
+    assert.equal(tg.isTelemetryDisabled(), false, `"${v}" keeps telemetry enabled`);
+  }
+  delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+  assert.equal(tg.isTelemetryDisabled(), false);
+
+  // 23b. os.tmpdir() auto-suppression of the default homedir sink (incl. non-existent paths)
+  const tmpPayload = {
+    conversationId: 'conv-tel-tmp',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+  };
+  assert.equal(tg.isTmpTestPayload(tmpPayload), true);
+  assert.equal(tg.isTmpTestPayload({ workspacePaths: [path.join(realTmp, 'no-such-dir-xyz', 'deeper', 'leaf')] }), true);
+  assert.equal(tg.isTmpTestPayload({ workspacePaths: [path.join(os.tmpdir(), 'missing-raw-tmp-child')] }), true);
+  assert.equal(tg.isTmpTestPayload({}), false);
+  assert.equal(tg.resolveTelemetryDir(tmpPayload, {}), '');
+  assert.equal(tg.resolveTelemetryDir(tmpPayload, { telemetryDir: telDir }), telDir);
+  process.env.TOKEN_GOVERNOR_TELEMETRY_DIR = telDir;
+  assert.equal(tg.resolveTelemetryDir(tmpPayload, {}), telDir);
+
+  // 23c. PII-safe project identity
+  const U = { projId: 'unassigned', projName: 'General / No Workspace' };
+  assert.deepEqual(tg.resolveSafeProjectIdentity([os.homedir()]), U);
+  assert.deepEqual(tg.resolveSafeProjectIdentity([path.join(os.homedir(), '.gemini', 'antigravity')]), U);
+  assert.deepEqual(tg.resolveSafeProjectIdentity([path.parse(realTmp).root]), U);
+  assert.deepEqual(tg.resolveSafeProjectIdentity([fx.ws]), U, 'tmp workspaces stay unassigned');
+  assert.deepEqual(tg.resolveSafeProjectIdentity([]), U);
+  assert.deepEqual(tg.resolveSafeProjectIdentity(['relative/path']), U);
+  // Synthetic, never-created paths (outside tmp/AppData) exercise the lexical fallback.
+  const synRoot = path.join(path.parse(realTmp).root, 'tg-synthetic-root-zz');
+  const fakeHome = path.join(synRoot, 'home', 'alice');
+  const otherTmp = path.join(synRoot, 'other-tmp');
+  const synWs = path.join(synRoot, 'code', 'ws');
+  const idOpts = { homedir: fakeHome, tmpdir: otherTmp };
+  const wsId = tg.resolveSafeProjectIdentity([synWs], idOpts);
+  assert.match(wsId.projId, /^[0-9a-f]{16}$/);
+  assert.equal(wsId.projName, 'ws');
+  assert.deepEqual(tg.resolveSafeProjectIdentity([`"${synWs}"`], idOpts), wsId, 'quoted path matches');
+  assert.deepEqual(tg.resolveSafeProjectIdentity([synWs + path.sep], idOpts), wsId, 'trailing separator matches');
+  assert.deepEqual(tg.resolveSafeProjectIdentity([fakeHome], idOpts), U);
+  assert.deepEqual(tg.resolveSafeProjectIdentity([path.join(synRoot, 'home')], idOpts), U, 'home ancestor');
+  assert.deepEqual(tg.resolveSafeProjectIdentity([path.join(fakeHome, 'AppData', 'Local', 'proj')], idOpts), U);
+  assert.deepEqual(tg.resolveSafeProjectIdentity([path.join(fakeHome, '.config', 'proj')], idOpts), U);
+  assert.deepEqual(tg.resolveSafeProjectIdentity([path.join(synRoot, 'x', '.gemini')], idOpts), U);
+  assert.deepEqual(tg.resolveSafeProjectIdentity([path.join(otherTmp, 'x')], idOpts), U);
+  assert.equal(tg.resolveSafeProjectIdentity([path.join(synRoot, 'caf\u00e9-proj')], idOpts).projName, 'caf-proj');
+  assert.match(
+    tg.resolveSafeProjectIdentity([path.join(synRoot, '\u00e9\u00e9\u00e9')], idOpts).projName,
+    /^workspace-[0-9a-f]{6}$/
+  );
+  assert.equal(
+    tg.resolveSafeProjectIdentity([path.join(synRoot, 'p'.repeat(100))], idOpts).projName.length,
+    64
+  );
+
+  // 23d. saveStateUnlocked priority stripping evicts 0 confirmed keys
+  const stripDir = path.join(fx.root, 'strip-art', 'scratch');
+  const stateInfo = {
+    convId: 'strip',
+    scratchDir: stripDir,
+    statePath: path.join(stripDir, '.token-governor-strip.json'),
+    lockPath: path.join(stripDir, '.token-governor-strip.lock'),
+  };
+  const hex40 = (prefix, i) => (prefix + String(i).padStart(8, '0')).padEnd(40, 'a');
+  const longCall = i => `call_${String(i).padStart(4, '0')}_${'z'.repeat(20)}`;
+  const big = tg.defaultState();
+  assert.deepEqual(big.unhashed, []);
+  const tmSample = { fb: 1234567, bin: 0, ext: '.txt', bd: 1, sl: 1, el: 600, bo: -1, sh: 'abcdef012345', sub: 0 };
+  for (let i = 0; i < 200; i++) {
+    big.reads.push({ key: hex40('c', i), callId: longCall(i), status: 'confirmed', stepIdx: 1000 + i, tsMs: 1700000000000 });
+  }
+  for (let i = 0; i < 200; i++) {
+    big.reads.push({ key: hex40('d', i), callId: longCall(i + 200), status: 'pending', stepIdx: 2000 + i, tsMs: 1700000000000, tm: { ...tmSample } });
+  }
+  for (let i = 0; i < 16; i++) {
+    big.unhashed.push({ callId: longCall(i + 900), stepIdx: i, tsMs: 1700000000000, tm: { ...tmSample, sh: 'unhashed' } });
+  }
+  assert.equal(Buffer.byteLength(JSON.stringify(big)) >= 65536, true, 'fixture must exceed 64 KB');
+  assert.equal(tg.saveStateUnlocked(stateInfo, big), true);
+  const rawSaved = fs.readFileSync(stateInfo.statePath, 'utf8');
+  assert.equal(Buffer.byteLength(rawSaved) < 65536, true);
+  const saved = JSON.parse(rawSaved);
+  assert.equal(saved.reads.filter(r => r.status === 'confirmed').length, 200, '0 confirmed keys evicted');
+  assert.equal(saved.reads.filter(r => r.status === 'pending').length, 200, '0 pending keys evicted');
+  assert.deepEqual(saved.unhashed, []);
+  assert.equal(saved.reads.some(r => r.tm), true, 'only as many tm fields as needed are stripped');
+  assert.equal(saved.reads[0].tm, undefined, 'oldest tm stripped first');
+
+  // 23e. sanitizeState keeps tm only on the newest 32 pending entries and validates unhashed
+  const rawState = { version: 1, reads: [], unhashed: [] };
+  rawState.reads.push({ key: hex40('e', 0), callId: 'c', status: 'confirmed', stepIdx: 1, tsMs: 1, tm: tmSample });
+  for (let i = 0; i < 40; i++) {
+    rawState.reads.push({ key: hex40('f', i), callId: `p${i}`, status: 'pending', stepIdx: i, tsMs: 1, tm: tmSample });
+  }
+  rawState.reads.push({ key: hex40('g', 0), callId: 'bad', status: 'pending', stepIdx: 1, tsMs: 1, tm: { fb: 'x' } });
+  for (let i = 0; i < 20; i++) rawState.unhashed.push({ callId: `u${i}`, stepIdx: i, tsMs: 5, tm: tmSample });
+  rawState.unhashed.push({ callId: '', stepIdx: 1, tsMs: 5, tm: tmSample });
+  rawState.unhashed.push({ callId: 'no-tm', stepIdx: 1, tsMs: 5 });
+  const clean = tg.sanitizeState(rawState);
+  assert.equal(clean.reads[0].tm, undefined, 'confirmed entries never keep tm');
+  assert.equal(clean.reads.filter(r => r.tm).length, 32);
+  assert.equal(clean.reads[1].tm, undefined, 'older pending tm dropped');
+  assert.deepEqual(clean.reads[40].tm, tmSample);
+  assert.equal(clean.reads[41].tm, undefined, 'invalid tm dropped');
+  assert.equal(clean.unhashed.length, 16);
+  assert.equal(clean.unhashed[15].callId, 'u19');
+  assert.deepEqual(tg.sanitizeState({}).unhashed, []);
+
+  // 23f/g. hasError cleanup and handlePostRead Branch 1 -> 2 -> 3 ordering with live events
+  delete process.env.TOKEN_GOVERNOR_TELEMETRY_DIR;
+  const deps = { telemetryDir: telDir };
+  const base = {
+    conversationId: 'conv-tel',
+    workspacePaths: [fx.ws],
+    transcriptPath: fx.coordTranscript,
+    artifactDirectoryPath: fx.artDir,
+  };
+  const call = (flag, id, args, extra, nowMs) =>
+    tg.runHook([flag], { ...base, ...extra, toolCall: { id, name: 'read_file', args } }, { ...deps, nowMs });
+
+  const smallFile = path.join(fx.ws, 'tel-small.txt');
+  fs.writeFileSync(smallFile, 'telemetry small file\n', 'utf8');
+  assert.equal(call('--pre-read', 'c_err', { Path: smallFile }, { stepIdx: 1 }, 1000).decision, 'allow');
+  let st = loadState('conv-tel');
+  assert.equal(st.reads.length, 1);
+  assert.equal(st.reads[0].tm.fb, Buffer.byteLength('telemetry small file\n'));
+  assertValidPostToolOutput(call('--post-read', 'c_err', { Path: smallFile }, { stepIdx: 1, error: 'denied' }, 1100));
+  assert.equal(loadState('conv-tel').reads.length, 0, 'hasError removes pending + tm');
+
+  const bigFile = path.join(fx.ws, 'tel-huge.log');
+  const hugeLine = 'x'.repeat(1023) + '\n';
+  fs.writeFileSync(bigFile, hugeLine.repeat(5 * 1024 + 8), 'utf8');
+  const bigSize = fs.statSync(bigFile).size;
+  const bounded = { Path: bigFile, StartLine: 1, EndLine: 10 };
+  assert.equal(call('--pre-read', 'u_err', bounded, { stepIdx: 2 }, 2000).decision, 'allow');
+  st = loadState('conv-tel');
+  assert.equal(st.unhashed.length, 1);
+  assert.equal(st.unhashed[0].tm.sh, 'unhashed');
+  call('--post-read', 'u_err', bounded, { stepIdx: 2, error: 'denied' }, 2100);
+  assert.equal(loadState('conv-tel').unhashed.length, 0, 'hasError removes unhashed entry');
+  assert.equal(readEvents(telDir).length, 0, 'errors emit 0 telemetry events');
+
+  // Branch 1
+  assert.equal(call('--pre-read', 'b1', { Path: smallFile }, { stepIdx: 3 }, 3000).decision, 'allow');
+  call('--post-read', 'b1', { Path: smallFile }, { stepIdx: 3, error: '' }, 3100);
+  st = loadState('conv-tel');
+  assert.equal(st.reads.length, 1);
+  assert.equal(st.reads[0].status, 'confirmed');
+  assert.equal(st.reads[0].tm, undefined, 'tm deleted on promotion');
+
+  // Branch 2: target deleted before post-read proves 0 target-file syscalls
+  assert.equal(call('--pre-read', 'b2', bounded, { stepIdx: 4 }, 4000).decision, 'allow');
+  fs.rmSync(bigFile);
+  call('--post-read', 'b2', bounded, { stepIdx: 4, error: '' }, 4100);
+  assert.equal(loadState('conv-tel').unhashed.length, 0);
+
+  // Branch 3: TTL-expired truthy callId (Test 19a parity)
+  const slowFile = path.join(fx.ws, 'tel-slow.txt');
+  fs.writeFileSync(slowFile, 'slow telemetry\n', 'utf8');
+  assert.equal(call('--pre-read', 'b3', { Path: slowFile }, { stepIdx: 5 }, 5000).decision, 'allow');
+  call('--post-read', 'b3', { Path: slowFile }, { stepIdx: 5, error: '' }, 25000);
+  const dupOut = call('--pre-read', 'b3_dup', { Path: slowFile }, { stepIdx: 6 }, 26000);
+  assert.equal(dupOut.decision, 'deny');
+  assert.match(dupOut.reason, /step 5/);
+
+  // deny_range on unbounded > 32 KB text file
+  const midFile = path.join(fx.ws, 'tel-mid.txt');
+  const midText = buildLinesText(40000);
+  fs.writeFileSync(midFile, midText.content, 'utf8');
+  assert.equal(call('--pre-read', 'r1', { Path: midFile }, { stepIdx: 7 }, 27000).decision, 'deny');
+
+  const evs = readEvents(telDir);
+  assert.deepEqual(evs.map(e => e.ev), ['confirm_read', 'confirm_read', 'confirm_read', 'deny_dup', 'deny_range']);
+  for (const e of evs) {
+    assert.equal(e.v, 1);
+    assert.equal(e.convId, 'conv-tel');
+    assert.deepEqual({ projId: e.projId, projName: e.projName }, U, 'tmp workspace never leaks a name');
+  }
+  assert.equal(evs[0].callId, 'b1');
+  assert.match(evs[0].shaId, /^[0-9a-f]{12}$/);
+  assert.equal(evs[0].fullBytes, Buffer.byteLength('telemetry small file\n'));
+  assert.equal(evs[0].sub, 0);
+  assert.equal(evs[1].callId, 'b2');
+  assert.equal(evs[1].shaId, 'unhashed');
+  assert.equal(evs[1].fullBytes, bigSize);
+  assert.equal(evs[1].bounded, 1);
+  assert.equal(evs[1].startLine, 1);
+  assert.equal(evs[1].endLine, 10);
+  assert.equal(evs[2].callId, 'b3');
+  assert.match(evs[2].shaId, /^[0-9a-f]{12}$/);
+  assert.equal(evs[2].fullBytes, Buffer.byteLength('slow telemetry\n'));
+  assert.equal(evs[3].matchedStepIdx, 5);
+  assert.equal(evs[3].shaId, evs[2].shaId);
+  assert.equal(evs[3].ext, '.txt');
+  assert.equal(evs[4].fullBytes, midText.byteLength);
+  assert.equal(evs[4].lineCount, midText.lineCount);
+  assert.equal(evs[4].maxSpan, 600);
+
+  // firewall_80k event on PreInvocation inject
+  fs.appendFileSync(
+    fx.coordTranscript,
+    JSON.stringify({ step_index: 9, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 85000, cache_read_tokens: 0, output_tokens: 500 }) + '\n',
+    'utf8'
+  );
+  const inv = tg.runHook(['--pre-invocation'], { ...base, invocationNum: 1 }, { ...deps, nowMs: 28000 });
+  assertValidPreInvocationOutput(inv);
+  assert.equal(inv.injectSteps.length, 1);
+  const fwEv = readEvents(telDir).pop();
+  assert.equal(fwEv.ev, 'firewall_80k');
+  assert.equal(fwEv.ctxTokens >= 85000, true);
+
+  // 23h. TOCTOU guards, callId truncation, 1 KB line cap, 64 MB file cap
+  const ym = d => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+  const evName = `events-${ym(new Date(30000))}.jsonl`;
+  const capDir = path.join(telDir, 'cap');
+  assert.equal(
+    tg.appendTelemetryEvent(capDir, { v: 1, ts: 30000, ev: 'x', callId: 'Q'.repeat(100) + '\u00e9\u0001' }),
+    true
+  );
+  const capLine = JSON.parse(fs.readFileSync(path.join(capDir, evName), 'utf8').trim());
+  assert.equal(capLine.callId, 'Q'.repeat(64));
+  assert.equal(tg.appendTelemetryEvent(capDir, { v: 1, ts: 30000, ev: 'x', pad: 'p'.repeat(1100) }), false);
+  assert.equal(tg.appendTelemetryEvent('relative-dir', { v: 1, ts: 30000, ev: 'x' }), false);
+
+  // Hardlink guard: simulated nlink=2 via fstat (FD) and via post-open lstat (path), always exercised.
+  const withNlink2 = (st, opts) =>
+    Object.assign(Object.create(Object.getPrototypeOf(st)), st, { nlink: opts && opts.bigint ? 2n : 2 });
+  const evFile = d => path.join(d, evName);
+  for (const which of ['fstat', 'lstat']) {
+    const mDir = path.join(telDir, `hl-mock-${which}`);
+    fs.mkdirSync(mDir);
+    fs.writeFileSync(evFile(mDir), '');
+    const fsMock = { ...fs };
+    if (which === 'fstat') fsMock.fstatSync = (fd, opts) => withNlink2(fs.fstatSync(fd, opts), opts);
+    else fsMock.lstatSync = (p, opts) => withNlink2(fs.lstatSync(p, opts), opts);
+    assert.equal(tg.appendTelemetryEvent(mDir, { v: 1, ts: 30000, ev: 'x' }, { fs: fsMock }), false, `${which} nlink=2 rejected`);
+    assert.equal(fs.statSync(evFile(mDir)).size, 0, `${which} multi-link event file untouched`);
+  }
+  // Real hardlink when the OS permits (AppContainer sandboxes deny CreateHardLink with EPERM).
+  const hlDir = path.join(telDir, 'hardlink');
+  fs.mkdirSync(hlDir);
+  const hlTarget = path.join(fx.root, 'hl-target.jsonl');
+  fs.writeFileSync(hlTarget, '');
+  let haveHardlink = true;
+  try {
+    fs.linkSync(hlTarget, evFile(hlDir));
+  } catch (e) {
+    assert.equal(e.code === 'EPERM' || e.code === 'EACCES', true);
+    haveHardlink = false;
+    t.diagnostic(`real hardlink check skipped: fs.linkSync ${e.code} (sandboxed host); simulated nlink=2 checks above still ran`);
+  }
+  if (haveHardlink) {
+    assert.equal(tg.appendTelemetryEvent(hlDir, { v: 1, ts: 30000, ev: 'x' }), false);
+    assert.equal(fs.statSync(hlTarget).size, 0, 'hardlinked event file untouched');
+  }
+
+  const symDir = path.join(telDir, 'symlink');
+  fs.mkdirSync(symDir);
+  const symTarget = path.join(fx.root, 'sym-target.jsonl');
+  fs.writeFileSync(symTarget, '');
+  let haveSymlink = true;
+  try { fs.symlinkSync(symTarget, path.join(symDir, evName), 'file'); } catch { haveSymlink = false; }
+  if (haveSymlink) {
+    assert.equal(tg.appendTelemetryEvent(symDir, { v: 1, ts: 30000, ev: 'x' }), false);
+    assert.equal(fs.statSync(symTarget).size, 0, 'symlinked event file untouched');
+  }
+
+  const juncReal = path.join(fx.root, 'junc-real');
+  fs.mkdirSync(juncReal);
+  const juncDir = path.join(telDir, 'junc');
+  let haveJunction = true;
+  try {
+    fs.symlinkSync(juncReal, juncDir, 'junction');
+  } catch (e) {
+    assert.equal(e.code === 'EPERM' || e.code === 'EACCES', true);
+    haveJunction = false;
+    t.diagnostic(`created-junction check skipped: fs.symlinkSync junction ${e.code} (sandboxed host)`);
+  }
+  if (haveJunction) {
+    assert.equal(tg.appendTelemetryEvent(juncDir, { v: 1, ts: 30000, ev: 'x' }), false);
+    assert.deepEqual(fs.readdirSync(juncReal), [], 'reparse-point telemetry dir rejected');
+  }
+  // Built-in Windows junction ("Default User" -> "Default"), usable even inside AppContainer sandboxes.
+  // mkdirSync/openSync are mocked so a guard regression can never create anything under the system profile dir.
+  const builtinJunc = path.join(process.env.SystemDrive || 'C:', 'Users', 'Default User');
+  if (process.platform === 'win32' && fs.existsSync(builtinJunc)) {
+    const mutations = [];
+    const fsNoMutate = {
+      ...fs,
+      mkdirSync: p => { mutations.push(['mkdir', p]); },
+      openSync: p => { mutations.push(['open', p]); throw Object.assign(new Error('blocked'), { code: 'EACCES' }); },
+    };
+    assert.equal(
+      tg.appendTelemetryEvent(path.join(builtinJunc, 'tg-telemetry'), { v: 1, ts: 30000, ev: 'x' }, { fs: fsNoMutate }),
+      false
+    );
+    assert.deepEqual(mutations, [], 'built-in junction telemetry dir rejected before mkdir/open');
+  }
+
+  const fullDir = path.join(telDir, 'full');
+  fs.mkdirSync(fullDir);
+  const fullFile = path.join(fullDir, evName);
+  fs.writeFileSync(fullFile, '');
+  fs.truncateSync(fullFile, 64 * 1024 * 1024);
+  assert.equal(tg.appendTelemetryEvent(fullDir, { v: 1, ts: 30000, ev: 'x' }), false);
+  assert.equal(fs.statSync(fullFile).size, 64 * 1024 * 1024, '64 MB cap enforced');
+  fs.rmSync(fullFile);
+
+  // 23i. < 5 ms in-process runHook telemetry delta (best-of-N, post-read confirm path)
+  const latFile = path.join(fx.ws, 'tel-lat.txt');
+  fs.writeFileSync(latFile, 'latency\n', 'utf8');
+  const measure = (label, enabled) => {
+    let best = Infinity;
+    for (let i = 0; i < 15; i++) {
+      process.env.TOKEN_GOVERNOR_TELEMETRY = enabled ? '1' : '0';
+      const p = { ...base, conversationId: `conv-lat-${label}-${i}`, stepIdx: 1 };
+      const args = { Path: latFile };
+      tg.runHook(['--pre-read'], { ...p, toolCall: { id: `l${i}`, name: 'read_file', args } }, { ...deps, nowMs: 40000 });
+      const t0 = performance.now();
+      tg.runHook(['--post-read'], { ...p, error: '', toolCall: { id: `l${i}`, name: 'read_file', args } }, { ...deps, nowMs: 40100 });
+      best = Math.min(best, performance.now() - t0);
+    }
+    return best;
+  };
+  const offMs = measure('off', false);
+  const onMs = measure('on', true);
+  delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+  assert.equal(onMs - offMs < 5, true, `telemetry delta ${(onMs - offMs).toFixed(2)} ms (on ${onMs.toFixed(2)}, off ${offMs.toFixed(2)})`);
+
+  // 23j. Test 1 spawn budget with telemetry enabled (Windows cmd.exe /c path)
+  if (process.platform === 'win32') {
+    const childEnv = { ...process.env, TOKEN_GOVERNOR_TELEMETRY: '1', TOKEN_GOVERNOR_TELEMETRY_DIR: telDir };
+    const tb0 = performance.now();
+    spawnSync('cmd.exe', ['/d', '/s', '/c', 'node -e ""'], { cwd: PLUGIN_DIR, encoding: 'utf8', env: childEnv });
+    const tb1 = performance.now();
+    spawnSync('cmd.exe', ['/d', '/s', '/c', 'node -e ""'], { cwd: PLUGIN_DIR, encoding: 'utf8', env: childEnv });
+    const spawnBaselineMs = Math.min(tb1 - tb0, performance.now() - tb1);
+    let bestMs = Infinity;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const p = { ...base, conversationId: `conv-tel-spawn-${attempt}`, stepIdx: 1 };
+      const args = { Path: latFile };
+      tg.runHook(['--pre-read'], { ...p, toolCall: { id: `s${attempt}`, name: 'read_file', args } }, { ...deps, nowMs: Date.now() });
+      const input = JSON.stringify({ ...p, error: '', toolCall: { id: `s${attempt}`, name: 'read_file', args } });
+      const t0 = performance.now();
+      const res = spawnSync('cmd.exe', ['/d', '/s', '/c', 'node ./scripts/token-governor.js --post-read'], {
+        cwd: PLUGIN_DIR,
+        input,
+        encoding: 'utf8',
+        env: childEnv,
+        timeout: 5000,
+      });
+      const elapsedMs = performance.now() - t0;
+      assert.equal(res.status, 0, `cmd.exe /c failed: ${res.stderr}`);
+      assertValidPostToolOutput(JSON.parse(res.stdout.trim()));
+      if (attempt > 0 && elapsedMs < bestMs) bestMs = elapsedMs;
+    }
+    const ceilingMs = Math.min(300, Math.max(150, spawnBaselineMs + 60));
+    assert.equal(bestMs < ceilingMs, true, `Expected < ${ceilingMs.toFixed(1)} ms, got ${bestMs.toFixed(1)} ms`);
+    assert.equal(readEvents(telDir).some(e => e.convId === 'conv-tel-spawn-3' && e.ev === 'confirm_read'), true);
+  }
+
+  assert.equal(snapshotHome(), homeBefore, '0 bytes written under the real ~/.gemini telemetry dir');
+});

@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="astral-teal">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Token Governor - Live Telemetry</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <canvas id="stage-webgl" class="stage-canvas" aria-hidden="true"></canvas>
+
+  <div class="app-shell">
+    <header class="top-header">
+      <div class="brand-row">
+        <div class="brand-lockup">
+          <svg class="brand-emblem" viewBox="0 0 44 44" aria-hidden="true">
+            <defs>
+              <radialGradient id="emblem-glow" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#2be3c6" stop-opacity="0.45"></stop>
+                <stop offset="100%" stop-color="#2be3c6" stop-opacity="0"></stop>
+              </radialGradient>
+              <linearGradient id="emblem-star" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#8cf7e8"></stop>
+                <stop offset="50%" stop-color="#2be3c6"></stop>
+                <stop offset="100%" stop-color="#1ca49e"></stop>
+              </linearGradient>
+            </defs>
+            <circle cx="22" cy="22" r="20" fill="url(#emblem-glow)"></circle>
+            <polygon points="22,3 27.5,16.5 41,22 27.5,27.5 22,41 16.5,27.5 3,22 16.5,16.5" fill="url(#emblem-star)"></polygon>
+            <polygon points="22,12 25.5,18.5 32,22 25.5,25.5 22,32 18.5,25.5 12,22 18.5,18.5" fill="#06141d"></polygon>
+            <polygon points="22,16.5 24,20 27.5,22 24,24 22,27.5 20,24 16.5,22 20,20" fill="#a4fff2"></polygon>
+          </svg>
+          <div class="brand-text">
+            <h1>Token Governor</h1>
+            <span class="brand-sub">LIVE TELEMETRY</span>
+          </div>
+        </div>
+
+        <div class="header-utilities">
+          <div class="theme-switcher" role="group" aria-label="Color Theme">
+            <button type="button" class="theme-btn active" data-theme-choice="astral-teal" aria-pressed="true">Astral Teal</button>
+            <button type="button" class="theme-btn" data-theme-choice="obsidian-razor" aria-pressed="false">Obsidian Razor</button>
+          </div>
+          <span id="last-sync" class="sync-stamp" title="Last data refresh">SYNC --:--:--</span>
+        </div>
+      </div>
+
+      <div class="status-strip">
+        <span id="sse-pill" class="sse-pill state-reconnecting" role="status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="sse-label">CONNECTING</span>
+        </span>
+        <span class="v-sep" aria-hidden="true"></span>
+        <span class="zone-strip-label">FIREWALL ZONE</span>
+        <div class="zone-pills" role="status" aria-label="Firewall Zone">
+          <span id="zone-pill-cold" class="zone-pill zone-cold">COLD &lt; 60K</span>
+          <span id="zone-pill-warm" class="zone-pill zone-warm hidden">WARM 60K-80K</span>
+          <span id="zone-pill-delegate" class="zone-pill zone-delegate">DELEGATE &gt;= 80K</span>
+          <span id="zone-pill-firewall" class="zone-pill zone-firewall">FIREWALL &gt;= 135K</span>
+        </div>
+      </div>
+
+      <nav class="control-toolbar" aria-label="Telemetry Controls">
+        <div class="mode-group" role="group" aria-label="Metric Mode">
+          <button type="button" class="mode-btn active" data-mode="1" aria-pressed="true">
+            <svg class="btn-icon" viewBox="0 0 18 18" aria-hidden="true">
+              <path d="M9 2L16 6L9 10L2 6Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"></path>
+              <path d="M2 9.5L9 13.5L16 9.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"></path>
+              <path d="M2 13L9 17L16 13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"></path>
+            </svg>
+            <span>Quota/Cost-Weighted</span>
+          </button>
+          <button type="button" class="mode-btn" data-mode="2" aria-pressed="false">
+            <svg class="btn-icon" viewBox="0 0 18 18" aria-hidden="true">
+              <path d="M10.5 1.8L3.5 10H9L7.5 16.2L14.5 8H9Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"></path>
+            </svg>
+            <span>Fresh Uncached Input</span>
+          </button>
+          <button type="button" class="mode-btn" data-mode="3" aria-pressed="false">
+            <svg class="btn-icon" viewBox="0 0 18 18" aria-hidden="true">
+              <path d="M9 2L15.5 5.5V12.5L9 16L2.5 12.5V5.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"></path>
+              <path d="M9 9V16M9 9L15.5 5.5M9 9L2.5 5.5" fill="none" stroke="currentColor" stroke-width="1.3"></path>
+            </svg>
+            <span>Total Cumulative Context</span>
+          </button>
+          <button type="button" class="mode-btn" data-mode="4" aria-pressed="false">
+            <svg class="btn-icon" viewBox="0 0 18 18" aria-hidden="true">
+              <path d="M1.5 10.5H5L7 4.5L10.5 14L12.5 8.5L14 10.5H16.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path>
+            </svg>
+            <span>Peak Context Reduction</span>
+          </button>
+
+          <div id="cached-weight-group" class="cw-group" role="group" aria-label="Cached Token Weight">
+            <button type="button" class="cw-btn active" data-cw="0.1" aria-pressed="true" title="10% cached read weight">0.1x</button>
+            <button type="button" class="cw-btn" data-cw="0.25" aria-pressed="false" title="25% cached read weight">0.25x</button>
+          </div>
+        </div>
+
+        <span class="v-sep toolbar-sep" aria-hidden="true"></span>
+
+        <div class="tier-group" role="group" aria-label="Attribution Tier">
+          <button type="button" class="tier-btn active" data-tier="verified" aria-pressed="true">Verified Direct Only</button>
+          <button type="button" class="tier-btn" data-tier="all" aria-pressed="false">Verified + Calibrated Routing</button>
+        </div>
+
+        <span class="v-sep toolbar-sep" aria-hidden="true"></span>
+
+        <div class="toggle-group">
+          <button type="button" id="toggle-streamer" class="switch-control" role="switch" aria-checked="false" title="Mask project names as Project #1, Project #2...">
+            <span class="switch-label">Streamer Mode</span>
+            <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+          </button>
+
+          <button type="button" id="toggle-gpu" class="switch-control" role="switch" aria-checked="false" title="Toggle between Cinema 60fps shader and Low-GPU static mode">
+            <span class="switch-label">
+              <span id="gpu-label-cinema" class="gpu-half active">Cinema 60fps</span>
+              <span class="gpu-slash">/</span>
+              <span id="gpu-label-low" class="gpu-half">Low-GPU</span>
+            </span>
+            <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+          </button>
+        </div>
+      </nav>
+    </header>
+
+    <div id="auth-banner" class="alert-banner hidden" role="alert"></div>
+
+    <main class="dashboard-main">
+      <section class="hero-band" aria-label="Headline Telemetry Metrics">
+        <article class="glass-card kpi-card kpi-left">
+          <div class="kpi-head">
+            <svg class="kpi-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 3L21 8L12 13L3 8Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"></path>
+              <path d="M3 12.5L12 17.5L21 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path>
+              <path d="M3 17L12 22L21 17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path>
+            </svg>
+            <span id="kpi-saved-label" class="kpi-title">Total Saved Tokens</span>
+          </div>
+          <div class="kpi-body-row">
+            <div id="kpi-saved-value" class="kpi-hero-num">0</div>
+            <div id="kpi-saved-pill" class="kpi-pill pill-emerald">0 active convs / 0 trees (0 governed)</div>
+          </div>
+          <div id="kpi-saved-sub" class="kpi-footnote">Actual context: 0 | Mode 1 (0.1x cached) | Verified only</div>
+        </article>
+
+        <div class="reactor-stage" aria-label="Savings Rate and Live Context Firewall Ring">
+          <svg id="reactor-svg" class="reactor-svg" viewBox="0 0 260 260" role="img" aria-label="Token savings percentage and live context ring">
+            <defs>
+              <radialGradient id="reactor-core-grad" cx="50%" cy="42%" r="58%">
+                <stop offset="0%" stop-color="#143242" stop-opacity="0.92"></stop>
+                <stop offset="70%" stop-color="#0a1924" stop-opacity="0.95"></stop>
+                <stop offset="100%" stop-color="#061018" stop-opacity="0.98"></stop>
+              </radialGradient>
+              <radialGradient id="reactor-aura" cx="50%" cy="50%" r="50%">
+                <stop offset="60%" stop-color="#2be3c6" stop-opacity="0.16"></stop>
+                <stop offset="100%" stop-color="#2be3c6" stop-opacity="0"></stop>
+              </radialGradient>
+              <linearGradient id="grad-cold" x1="0%" y1="100%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#2be3c6"></stop>
+                <stop offset="100%" stop-color="#34e89e"></stop>
+              </linearGradient>
+              <linearGradient id="grad-delegate" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#f0b44c"></stop>
+                <stop offset="100%" stop-color="#e39434"></stop>
+              </linearGradient>
+              <linearGradient id="grad-firewall" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#f05a6d"></stop>
+                <stop offset="100%" stop-color="#d4354c"></stop>
+              </linearGradient>
+              <filter id="ring-glow" x="-30%" y="-30%" width="160%" height="160%">
+                <feGaussianBlur stdDeviation="3.2" result="blur"></feGaussianBlur>
+                <feMerge>
+                  <feMergeNode in="blur"></feMergeNode>
+                  <feMergeNode in="SourceGraphic"></feMergeNode>
+                </feMerge>
+              </filter>
+            </defs>
+
+            <circle cx="130" cy="130" r="122" fill="url(#reactor-aura)"></circle>
+            <circle cx="130" cy="130" r="110" fill="none" stroke="rgba(139,169,184,0.14)" stroke-width="1"></circle>
+            <circle cx="130" cy="130" r="82" fill="url(#reactor-core-grad)" stroke="rgba(43,227,198,0.22)" stroke-width="1"></circle>
+            <circle cx="130" cy="130" r="76" fill="none" stroke="rgba(139,169,184,0.12)" stroke-width="1" stroke-dasharray="2 6"></circle>
+
+            <path id="reactor-track" class="reactor-track" fill="none" stroke="rgba(27,56,71,0.75)" stroke-width="10" stroke-linecap="round"></path>
+
+            <path id="arc-cold" class="reactor-arc arc-cold" fill="none" stroke="url(#grad-cold)" stroke-width="9" stroke-linecap="round" filter="url(#ring-glow)"></path>
+            <path id="arc-warm" class="reactor-arc arc-warm" fill="none" stroke="rgba(120,185,175,0.45)" stroke-width="5" stroke-linecap="round"></path>
+            <path id="arc-delegate" class="reactor-arc arc-delegate" fill="none" stroke="url(#grad-delegate)" stroke-width="9" stroke-linecap="round" filter="url(#ring-glow)"></path>
+            <path id="arc-firewall" class="reactor-arc arc-firewall" fill="none" stroke="url(#grad-firewall)" stroke-width="9" stroke-linecap="round" filter="url(#ring-glow)"></path>
+
+            <g id="reactor-ticks" aria-hidden="true"></g>
+
+            <g id="reactor-needle-group" filter="url(#ring-glow)">
+              <line id="reactor-needle-line" x1="130" y1="130" x2="130" y2="34" stroke="#eaf6f8" stroke-width="2.2" stroke-linecap="round"></line>
+              <circle id="reactor-needle-halo" cx="130" cy="34" r="8" fill="rgba(43,227,198,0.32)"></circle>
+              <circle id="reactor-needle-dot" cx="130" cy="34" r="4.2" fill="#eaf6f8" stroke="#2be3c6" stroke-width="2"></circle>
+            </g>
+          </svg>
+
+          <span class="ring-callout callout-cold">0-60K<br>COLD</span>
+          <span class="ring-callout callout-delegate">80K-135K<br>DELEGATE</span>
+          <span class="ring-callout callout-firewall">135K+<br>FIREWALL</span>
+
+          <div class="reactor-center">
+            <div id="reactor-title" class="reactor-title">Token-Weighted<br>Savings %</div>
+            <div id="reactor-pct" class="reactor-pct">0.0%</div>
+            <div id="reactor-badge" class="reactor-badge zone-cold">COLD ZONE</div>
+            <div class="reactor-ctx">
+              <span class="reactor-ctx-label">LIVE CTX</span>
+              <span id="reactor-ctx-val" class="reactor-ctx-val">0 / 135K</span>
+            </div>
+          </div>
+        </div>
+
+        <article class="glass-card kpi-card kpi-right">
+          <div class="kpi-split">
+            <div class="kpi-metric-col">
+              <div class="kpi-head">
+                <svg class="kpi-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 4L20 8.5L12 13L4 8.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"></path>
+                  <path d="M4 13.5L12 18L20 13.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path>
+                </svg>
+                <span class="kpi-title">P50</span>
+              </div>
+              <div class="kpi-body-row">
+                <div id="kpi-p50-value" class="kpi-hero-num kpi-num-md">0</div>
+                <span id="kpi-p50-pill" class="kpi-pill pill-cyan">median / tree</span>
+              </div>
+            </div>
+
+            <div class="kpi-col-divider" aria-hidden="true"></div>
+
+            <div class="kpi-metric-col">
+              <div class="kpi-head">
+                <svg class="kpi-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 4L20 8.5L12 13L4 8.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"></path>
+                  <path d="M4 13.5L12 18L20 13.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path>
+                </svg>
+                <span class="kpi-title">P90</span>
+              </div>
+              <div class="kpi-body-row">
+                <div id="kpi-p90-value" class="kpi-hero-num kpi-num-md">0</div>
+                <span id="kpi-p90-pill" class="kpi-pill pill-amber">p90 / tree</span>
+              </div>
+            </div>
+          </div>
+
+          <div id="kpi-ceiling-strip" class="ceiling-strip hidden">
+            <span class="ceiling-label">Ceiling Margin to 135K Firewall:</span>
+            <span id="kpi-ceiling-value" class="ceiling-val">135,000 tokens</span>
+          </div>
+        </article>
+      </section>
+
+      <section class="glass-card panel-card chart1-card" aria-label="Live Savings by Project">
+        <div class="panel-header">
+          <div class="panel-title-group">
+            <svg class="panel-icon" viewBox="0 0 20 20" aria-hidden="true">
+              <path d="M3 4.5C3 3.7 3.7 3 4.5 3H9.5V16.5H4.5C3.7 16.5 3 15.8 3 15V4.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"></path>
+              <path d="M17 4.5C17 3.7 16.3 3 15.5 3H10.5V16.5H15.5C16.3 16.5 17 15.8 17 15V4.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"></path>
+            </svg>
+            <h2>Live Savings by Project</h2>
+          </div>
+
+          <div class="cohort-bar" role="group" aria-label="Session Cohort Filter">
+            <span class="control-label">Cohort:</span>
+            <button type="button" class="pill-btn active" data-cohort="has_reads" aria-pressed="true">&gt;= 1 read</button>
+            <button type="button" class="pill-btn" data-cohort="governed" aria-pressed="false">Governed</button>
+            <button type="button" class="pill-btn" data-cohort="all" aria-pressed="false">All</button>
+            <button type="button" class="pill-btn" data-cohort="cold" aria-pressed="false">Cold &lt;= 5 turns</button>
+            <button type="button" class="pill-btn" data-cohort="deep" aria-pressed="false">Deep &gt;= 6 turns</button>
+          </div>
+        </div>
+
+        <div class="proj-table-wrap">
+          <div class="proj-grid proj-grid-head" role="row">
+            <span class="col-proj">Project</span>
+            <span class="col-bars">Live Saved Tokens (by type)</span>
+            <span class="col-whiskers">P50 / P90 Scale</span>
+            <span class="col-num">P50</span>
+            <span class="col-num">P90</span>
+            <span class="col-pct">Savings %</span>
+          </div>
+          <div id="proj-rows" class="proj-rows" role="rowgroup"></div>
+        </div>
+
+        <div class="proj-footer">
+          <div class="proj-legend" aria-label="Chart Legend">
+            <span class="legend-item">
+              <span class="swatch swatch-verified" aria-hidden="true"></span>
+              <span>Verified (direct)</span>
+            </span>
+            <span class="legend-item">
+              <span class="swatch swatch-calibrated" aria-hidden="true"></span>
+              <span>Calibrated (routed)</span>
+            </span>
+            <span class="legend-item">
+              <span class="swatch swatch-negative" aria-hidden="true"></span>
+              <span>Over-delegation (negative)</span>
+            </span>
+            <span class="legend-item">
+              <span class="legend-diamond diamond-p50" aria-hidden="true"></span>
+              <span>P50 (tokens)</span>
+            </span>
+            <span class="legend-item">
+              <span class="legend-diamond diamond-p90" aria-hidden="true"></span>
+              <span>P90 (tokens)</span>
+            </span>
+          </div>
+
+          <div class="proj-totals">
+            <span id="proj-total-label" class="total-label">Total (0 projects)</span>
+            <span id="proj-total-saved" class="total-num">0</span>
+            <span id="proj-total-pct" class="total-pct">0.0%</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="glass-card panel-card chart2-card" aria-label="Token Savings Over Time">
+        <div class="panel-header chart2-header">
+          <div class="panel-title-group">
+            <svg class="panel-icon" viewBox="0 0 20 20" aria-hidden="true">
+              <path d="M3 15.5V4.5M3 15.5H17" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path>
+              <path d="M5 12L8.5 8.5L11.5 10.8L16 5.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path>
+            </svg>
+            <h2>Token Savings Over Time</h2>
+          </div>
+
+          <div class="chart2-controls">
+            <div class="preset-group" role="group" aria-label="Time Window">
+              <span class="control-label">Window:</span>
+              <button type="button" class="pill-btn pill-sm" data-window="15m" aria-pressed="false">15m</button>
+              <button type="button" class="pill-btn pill-sm" data-window="1h" aria-pressed="false">1h</button>
+              <button type="button" class="pill-btn pill-sm" data-window="6h" aria-pressed="false">6h</button>
+              <button type="button" class="pill-btn pill-sm" data-window="24h" aria-pressed="false">24h</button>
+              <button type="button" class="pill-btn pill-sm" data-window="7d" aria-pressed="false">7d</button>
+              <button type="button" class="pill-btn pill-sm" data-window="30d" aria-pressed="false">30d</button>
+              <button type="button" class="pill-btn pill-sm active" data-window="all" aria-pressed="true">All</button>
+            </div>
+
+            <span class="v-sep" aria-hidden="true"></span>
+
+            <div class="preset-group" role="group" aria-label="Bucket Resolution">
+              <span class="control-label">Bucket:</span>
+              <button type="button" class="pill-btn pill-sm active" data-bucket="auto" aria-pressed="true">Auto</button>
+              <button type="button" class="pill-btn pill-sm" data-bucket="1m" aria-pressed="false">1m</button>
+              <button type="button" class="pill-btn pill-sm" data-bucket="5m" aria-pressed="false">5m</button>
+              <button type="button" class="pill-btn pill-sm" data-bucket="1h" aria-pressed="false">1h</button>
+              <button type="button" class="pill-btn pill-sm" data-bucket="1d" aria-pressed="false">1d</button>
+              <span id="coarsen-badge" class="coarsen-pill hidden" title="Bucket size automatically increased to stay within 1440 buckets">Auto-coarsened</span>
+            </div>
+
+            <div class="date-range-group">
+              <label class="date-field">
+                <span class="date-tag">Start</span>
+                <input type="datetime-local" id="filter-start" class="date-input" aria-label="Start date and time">
+              </label>
+              <label class="date-field">
+                <span class="date-tag">End</span>
+                <input type="datetime-local" id="filter-end" class="date-input" aria-label="End date and time">
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="chart2-body">
+          <div id="ts-canvas-wrap" class="ts-canvas-wrap">
+            <canvas id="timeseries-canvas" class="ts-canvas" aria-label="Token savings over time chart"></canvas>
+            <div id="timeseries-tooltip" class="ts-tooltip hidden" role="status" aria-live="polite"></div>
+          </div>
+
+          <aside class="ts-filters-rail" aria-label="Timeseries Filters">
+            <div class="rail-control">
+              <label class="rail-label" for="filter-duration">
+                <svg class="rail-icon" viewBox="0 0 18 18" aria-hidden="true">
+                  <circle cx="9" cy="9" r="6.8" fill="none" stroke="currentColor" stroke-width="1.3"></circle>
+                  <path d="M9 5.2V9.2L11.8 11" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"></path>
+                </svg>
+                <span>Session Duration</span>
+              </label>
+              <select id="filter-duration" class="rail-select">
+                <option value="all">All</option>
+                <option value="lt1m">&lt; 1m</option>
+                <option value="1to5m">1-5m</option>
+                <option value="5to20m">5-20m</option>
+                <option value="gt20m">&gt; 20m</option>
+              </select>
+            </div>
+
+            <div class="rail-control">
+              <label class="rail-label" for="filter-depth">
+                <svg class="rail-icon" viewBox="0 0 18 18" aria-hidden="true">
+                  <circle cx="4.5" cy="4.5" r="2" fill="none" stroke="currentColor" stroke-width="1.3"></circle>
+                  <circle cx="13.5" cy="6" r="2" fill="none" stroke="currentColor" stroke-width="1.3"></circle>
+                  <circle cx="9" cy="13.5" r="2" fill="none" stroke="currentColor" stroke-width="1.3"></circle>
+                  <path d="M6.2 5.4L11.6 5.8M5.4 6.2L8.1 11.7M12.5 7.7L10 11.8" stroke="currentColor" stroke-width="1.2"></path>
+                </svg>
+                <span>Turn-Depth</span>
+              </label>
+              <select id="filter-depth" class="rail-select">
+                <option value="all">All</option>
+                <option value="cold">1-5 turns</option>
+                <option value="deep">6+ turns</option>
+              </select>
+            </div>
+
+            <div class="rail-control rail-project-wrap">
+              <span class="rail-label">
+                <svg class="rail-icon" viewBox="0 0 18 18" aria-hidden="true">
+                  <path d="M9 2.5L15.5 6L9 9.5L2.5 6Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"></path>
+                  <path d="M2.5 9.5L9 13L15.5 9.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"></path>
+                </svg>
+                <span>Project</span>
+              </span>
+              <button type="button" id="project-filter-btn" class="rail-select rail-popover-btn" aria-haspopup="true" aria-expanded="false">
+                <span id="project-filter-label" class="rail-popover-label">All projects</span>
+                <svg class="rail-caret" viewBox="0 0 12 12" aria-hidden="true">
+                  <path d="M2.5 4.2L6 7.8L9.5 4.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path>
+                </svg>
+              </button>
+              <div id="project-popover" class="project-popover hidden" role="dialog" aria-label="Filter by Project">
+                <div class="popover-actions">
+                  <button type="button" id="proj-select-all" class="popover-action-btn">All</button>
+                  <button type="button" id="proj-select-none" class="popover-action-btn">Clear</button>
+                </div>
+                <div id="project-checklist" class="project-checklist"></div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <section class="bottom-grid" aria-label="Attribution and Gate Health Diagnostics">
+        <article class="glass-card panel-card mech-card">
+          <div class="panel-header">
+            <div class="panel-title-group">
+              <svg class="panel-icon" viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M10 3L17.5 7L10 11L2.5 7Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"></path>
+                <path d="M2.5 10.5L10 14.5L17.5 10.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"></path>
+                <path d="M2.5 14L10 18L17.5 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"></path>
+              </svg>
+              <h2>Mechanism Attribution</h2>
+            </div>
+          </div>
+
+          <div id="mech-bar" class="mech-bar" role="img" aria-label="Savings mechanism breakdown bar"></div>
+          <div id="mech-list" class="mech-list"></div>
+        </article>
+
+        <article class="glass-card panel-card health-card">
+          <div class="panel-header">
+            <div class="panel-title-group">
+              <svg class="panel-icon" viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M10 2.5L16.5 5.2V9.8C16.5 13.7 13.7 16.8 10 18C6.3 16.8 3.5 13.7 3.5 9.8V5.2Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"></path>
+                <path d="M7.2 10.2L9.2 12.2L13 8.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path>
+              </svg>
+              <h2>Gate Health &amp; Friction</h2>
+            </div>
+            <span id="health-count" class="health-count-pill">0 events</span>
+          </div>
+
+          <div id="health-list" class="health-list" role="log" aria-live="polite"></div>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <script src="/stage-webgl.js" defer></script>
+  <script src="/app.js" defer></script>
+</body>
+</html>

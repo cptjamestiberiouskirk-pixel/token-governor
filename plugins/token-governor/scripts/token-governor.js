@@ -5,6 +5,7 @@ process.env.NoDefaultCurrentDirectoryInExePath = '1';
 
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { performance } = require('perf_hooks');
 
@@ -33,6 +34,14 @@ const MAX_EXTRA_TOKENS = 25000;
 const MAX_BAD_LINES = 1000;
 const SCAN_BUDGET_MS = 750;
 const COMPACT_PREFIX = '# Resuming from a compaction';
+
+const STATE_MAX_BYTES = 65536;
+const MAX_UNHASHED = 16;
+const MAX_PENDING_TM = 32;
+const TELEMETRY_MAX_FILE_BYTES = 64 * 1024 * 1024;
+const TELEMETRY_MAX_LINE_BYTES = 1024;
+const UNASSIGNED_PROJECT = Object.freeze({ projId: 'unassigned', projName: 'General / No Workspace' });
+const SYSTEM_DIR_MARKERS = ['/.gemini/', '/appdata/', '/library/application support/', '/.config/'];
 
 const O_READ =
   fs.constants.O_RDONLY |
@@ -741,7 +750,58 @@ function defaultState() {
     lastCompactionStepIdx: -1,
     buckets: {},
     reads: [],
+    unhashed: [],
   };
+}
+
+function cleanTmInt(v) {
+  return typeof v === 'number' && Number.isInteger(v) && v >= -1 && v < 1e15 ? v : -1;
+}
+
+function cleanTmExt(v) {
+  if (typeof v !== 'string') return '';
+  return v.toLowerCase().replace(/[^a-z0-9._-]/g, '').slice(0, 16);
+}
+
+// Compact telemetry metadata stashed on pending reads so --post-read can emit
+// confirm_read without touching the target file again.
+function sanitizeTm(tm) {
+  if (!isObj(tm)) return null;
+  const fb = cleanTmInt(tm.fb);
+  if (fb < 0) return null;
+  const sh = typeof tm.sh === 'string' && /^(?:[0-9a-f]{12}|unhashed)$/.test(tm.sh) ? tm.sh : '';
+  const out = {
+    fb,
+    bin: tm.bin === 1 ? 1 : 0,
+    ext: cleanTmExt(tm.ext),
+    bd: tm.bd === 1 ? 1 : 0,
+    sl: cleanTmInt(tm.sl),
+    el: cleanTmInt(tm.el),
+    bo: cleanTmInt(tm.bo),
+    sh,
+  };
+  if (tm.sub === 0 || tm.sub === 1) out.sub = tm.sub;
+  return out;
+}
+
+function capPendingTm(reads) {
+  let kept = 0;
+  for (let i = reads.length - 1; i >= 0; i--) {
+    const r = reads[i];
+    if (!r.tm) continue;
+    if (r.status !== 'pending' || kept >= MAX_PENDING_TM) {
+      delete r.tm;
+      continue;
+    }
+    kept++;
+  }
+  return reads;
+}
+
+function pruneUnhashed(list, nowMs) {
+  if (!Array.isArray(list)) return [];
+  const kept = list.filter(u => isObj(u) && nowMs - u.tsMs < PENDING_TTL_MS);
+  return kept.length > MAX_UNHASHED ? kept.slice(-MAX_UNHASHED) : kept;
 }
 
 function sanitizeState(raw) {
@@ -770,15 +830,35 @@ function sanitizeState(raw) {
       const tsMs = typeof item.tsMs === 'number' && Number.isFinite(item.tsMs) ? item.tsMs : 0;
       const callId = typeof item.callId === 'string' && item.callId.length <= 256 ? item.callId : '';
       const stepIdx = cleanStepIdx(item.stepIdx);
-      reads.push({ key: item.key, callId, status: item.status, stepIdx, tsMs });
+      const entry = { key: item.key, callId, status: item.status, stepIdx, tsMs };
+      if (item.status === 'pending') {
+        const tm = sanitizeTm(item.tm);
+        if (tm) entry.tm = tm;
+      }
+      reads.push(entry);
     }
   }
 
+  const unhashed = [];
+  if (Array.isArray(raw.unhashed)) {
+    for (const item of raw.unhashed) {
+      if (!isObj(item)) continue;
+      const callId = typeof item.callId === 'string' && item.callId.length > 0 && item.callId.length <= 256 ? item.callId : '';
+      if (!callId) continue;
+      const tsMs = typeof item.tsMs === 'number' && Number.isFinite(item.tsMs) ? item.tsMs : 0;
+      const tm = sanitizeTm(item.tm);
+      if (!tm) continue;
+      unhashed.push({ callId, stepIdx: cleanStepIdx(item.stepIdx), tsMs, tm });
+    }
+  }
+
+  const cappedReads = reads.length > MAX_LEDGER_READS ? reads.slice(-MAX_LEDGER_READS) : reads;
   return {
     version: 1,
     lastCompactionStepIdx,
     buckets,
-    reads: reads.length > MAX_LEDGER_READS ? reads.slice(-MAX_LEDGER_READS) : reads,
+    reads: capPendingTm(cappedReads),
+    unhashed: unhashed.length > MAX_UNHASHED ? unhashed.slice(-MAX_UNHASHED) : unhashed,
   };
 }
 
@@ -814,11 +894,34 @@ function saveStateUnlocked(stateInfo, state, fsImpl = fs) {
     state.reads = state.reads.slice(-MAX_LEDGER_READS);
   }
 
+  if (!Array.isArray(state.unhashed)) state.unhashed = [];
   let serialized = JSON.stringify(state);
-  while (serialized.length >= 65536 && state.reads.length > 1) {
-    const drop = Math.max(1, Math.ceil((serialized.length - 62000) / 120));
+  let byteLen = Buffer.byteLength(serialized, 'utf8');
+
+  // Priority stripping: optional telemetry stash first, confirmed ledger keys last.
+  if (byteLen >= STATE_MAX_BYTES && state.unhashed.length > 0) {
+    state.unhashed = [];
+    serialized = JSON.stringify(state);
+    byteLen = Buffer.byteLength(serialized, 'utf8');
+  }
+  let tmIdx = 0;
+  while (byteLen >= STATE_MAX_BYTES && tmIdx < state.reads.length) {
+    let excess = byteLen - (STATE_MAX_BYTES - 2048);
+    while (excess > 0 && tmIdx < state.reads.length) {
+      const r = state.reads[tmIdx++];
+      if (r && r.tm) {
+        excess -= JSON.stringify(r.tm).length + 6;
+        delete r.tm;
+      }
+    }
+    serialized = JSON.stringify(state);
+    byteLen = Buffer.byteLength(serialized, 'utf8');
+  }
+  while (byteLen >= STATE_MAX_BYTES && state.reads.length > 1) {
+    const drop = Math.max(1, Math.ceil((byteLen - 62000) / 120));
     state.reads = state.reads.slice(drop);
     serialized = JSON.stringify(state);
+    byteLen = Buffer.byteLength(serialized, 'utf8');
   }
 
   const randHex = crypto.randomBytes(6).toString('hex');
@@ -902,6 +1005,266 @@ function mutateStateAtomic(stateInfo, mutatorFn, fsImpl = fs) {
       try { fsImpl.unlinkSync(stateInfo.lockPath); } catch { /* ignore */ }
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Local telemetry (opt-out via TOKEN_GOVERNOR_TELEMETRY=0|false|off).
+// Every helper below is fail-silent and runs outside mutateStateAtomic.
+// ---------------------------------------------------------------------------
+
+function isTelemetryDisabled() {
+  const v = process.env.TOKEN_GOVERNOR_TELEMETRY;
+  if (typeof v !== 'string') return false;
+  const s = v.trim().toLowerCase();
+  return s === '0' || s === 'false' || s === 'off';
+}
+
+function cleanCandidatePath(raw) {
+  const s = stripOuterQuotes(raw);
+  if (!s || s.length >= MAX_PATH_CHARS || /[\x00-\x1f]/.test(s)) return '';
+  return s;
+}
+
+function deepestExistingRealpath(p, fsImpl = fs) {
+  let cur = path.resolve(p);
+  for (let i = 0; i < 512; i++) {
+    try {
+      return realpathNative(cur, fsImpl);
+    } catch { /* walk up */ }
+    const parent = path.dirname(cur);
+    if (parent === cur) return '';
+    cur = parent;
+  }
+  return '';
+}
+
+function pathVariants(p, fsImpl = fs) {
+  const out = [];
+  if (typeof p !== 'string' || !p) return out;
+  out.push(p);
+  try {
+    const r = realpathNative(p, fsImpl);
+    if (r && r !== p) out.push(r);
+  } catch { /* ignore */ }
+  return out;
+}
+
+// True when any payload path lives under the host os.tmpdir() (test runs).
+function isTmpTestPayload(payload) {
+  try {
+    if (!isObj(payload)) return false;
+    const platform = process.platform;
+    const roots = pathVariants(os.tmpdir(), fs);
+    if (roots.length === 0) return false;
+    const cands = [payload.artifactDirectoryPath, payload.transcriptPath];
+    if (Array.isArray(payload.workspacePaths)) cands.push(...payload.workspacePaths);
+    for (const raw of cands) {
+      const c = cleanCandidatePath(raw);
+      if (!c) continue;
+      const resolved = path.resolve(c);
+      const real = deepestExistingRealpath(resolved, fs);
+      for (const root of roots) {
+        if (isRealPathInside(root, resolved, platform)) return true;
+        if (real && isRealPathInside(root, real, platform)) return true;
+      }
+    }
+  } catch { /* fall through */ }
+  return false;
+}
+
+function resolveTelemetryDir(payload, deps = {}) {
+  if (isTelemetryDisabled()) return '';
+  if (typeof deps.telemetryDir === 'string' && deps.telemetryDir.length > 0) return deps.telemetryDir;
+  const envDir = process.env.TOKEN_GOVERNOR_TELEMETRY_DIR;
+  if (typeof envDir === 'string' && envDir.trim().length > 0) return envDir.trim();
+  if (isTmpTestPayload(payload)) return '';
+  const home = os.homedir();
+  if (!home) return '';
+  return path.join(home, '.gemini', 'token-governor-telemetry');
+}
+
+// Shared with dashboard/indexer.js: never derives a project name from a home,
+// drive-root, app-data, config, or temp directory, so usernames never leak.
+function resolveSafeProjectIdentity(workspacePaths, opts = {}) {
+  try {
+    const platform = opts.platform || process.platform;
+    const fsImpl = opts.fs || fs;
+    const pMod = platform === 'win32' ? path.win32 : path.posix;
+    const rawWs = Array.isArray(workspacePaths)
+      ? (workspacePaths.length > 0 ? workspacePaths[0] : '')
+      : workspacePaths;
+    const ws0 = cleanCandidatePath(rawWs);
+    if (!ws0 || !isSafeLocalPath(ws0, platform)) return { ...UNASSIGNED_PROJECT };
+    let realWs = pMod.resolve(ws0);
+    try {
+      const r = realpathNative(realWs, fsImpl);
+      if (r && isSafeLocalPath(r, platform)) realWs = pMod.resolve(r);
+    } catch { /* keep lexical path */ }
+
+    const norm = normalizeComparePath(realWs, platform);
+    if (pMod.dirname(realWs) === realWs || norm === normalizeComparePath(pMod.parse(realWs).root, platform)) {
+      return { ...UNASSIGNED_PROJECT };
+    }
+    const slashed = (norm.replace(/\\/g, '/') + '/').toLowerCase();
+    for (const marker of SYSTEM_DIR_MARKERS) {
+      if (slashed.includes(marker)) return { ...UNASSIGNED_PROJECT };
+    }
+    const homeRaw = opts.homedir !== undefined ? opts.homedir : os.homedir();
+    for (const h of pathVariants(homeRaw, fsImpl)) {
+      if (!isSafeLocalPath(h, platform)) continue;
+      // Workspace equal to home, or an ancestor of home (e.g. the Users folder).
+      if (isRealPathInside(norm, h, platform)) return { ...UNASSIGNED_PROJECT };
+    }
+    const tmpRaw = opts.tmpdir !== undefined ? opts.tmpdir : os.tmpdir();
+    for (const t of pathVariants(tmpRaw, fsImpl)) {
+      if (!isSafeLocalPath(t, platform)) continue;
+      if (isRealPathInside(t, norm, platform)) return { ...UNASSIGNED_PROJECT };
+    }
+
+    const projId = crypto.createHash('sha256').update(norm).digest('hex').slice(0, 16);
+    const projName =
+      pMod.basename(realWs).replace(/[^\x20-\x7E]/g, '').trim().slice(0, 64) ||
+      'workspace-' + projId.slice(0, 6);
+    return { projId, projName };
+  } catch {
+    return { ...UNASSIGNED_PROJECT };
+  }
+}
+
+function serializeTelemetryLine(event) {
+  if (!isObj(event)) return null;
+  const copy = { ...event };
+  if (typeof copy.callId === 'string') {
+    copy.callId = copy.callId.replace(/[^\x20-\x7E]/g, '').slice(0, 64);
+  }
+  const line = JSON.stringify(copy).replace(/[^\x00-\x7E]/g, '') + '\n';
+  const buf = Buffer.from(line, 'utf8');
+  return buf.length < TELEMETRY_MAX_LINE_BYTES ? buf : null;
+}
+
+function telemetryMonth(nowMs) {
+  const d = new Date(Number.isFinite(nowMs) ? nowMs : Date.now());
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+// Append one JSONL event to <telemetryDir>/events-YYYY-MM.jsonl with
+// pre-open lstat, O_NOFOLLOW open, fstat, and post-open realpath verification.
+function appendTelemetryEvent(telemetryDir, event, deps = {}) {
+  try {
+    const fsImpl = deps.fs || fs;
+    const platform = process.platform;
+    const pMod = platform === 'win32' ? path.win32 : path.posix;
+    if (!isObj(event) || !isSafeLocalPath(telemetryDir, platform)) return false;
+    const dir = pMod.resolve(telemetryDir);
+    // Steady state: one full-chain check proves every component exists and is a
+    // non-reparse directory, so mkdir and the pre-create check are skipped.
+    if (!hasNoReparseDirChain(dir, true, fsImpl, platform)) {
+      if (!hasNoReparseDirChain(dir, false, fsImpl, platform)) return false;
+      fsImpl.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (!hasNoReparseDirChain(dir, true, fsImpl, platform)) return false;
+    }
+    const realTelemetryDir = realpathNative(dir, fsImpl);
+    if (!isSafeLocalPath(realTelemetryDir, platform)) return false;
+
+    const buf = serializeTelemetryLine(event);
+    if (!buf) return false;
+
+    const eventFilePath = pMod.join(dir, `events-${telemetryMonth(event.ts)}.jsonl`);
+    let preLstat = null;
+    try {
+      preLstat = fsImpl.lstatSync(eventFilePath, { bigint: true });
+    } catch (e) {
+      if (!e || e.code !== 'ENOENT') return false;
+    }
+    if (preLstat && (preLstat.isSymbolicLink() || !preLstat.isFile())) return false;
+
+    const flags =
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW || 0);
+    const fd = fsImpl.openSync(eventFilePath, flags, 0o600);
+    try {
+      const fstat = fsImpl.fstatSync(fd, { bigint: true });
+      if (!fstat.isFile()) return false;
+      const multiLink = typeof fstat.nlink === 'bigint' ? fstat.nlink > 1n : Number(fstat.nlink) > 1;
+      if (multiLink) return false;
+      if (Number(fstat.size) >= TELEMETRY_MAX_FILE_BYTES) return false;
+      if (preLstat && (fstat.dev !== preLstat.dev || (preLstat.ino > 0n && fstat.ino !== preLstat.ino))) {
+        return false;
+      }
+      const realEventFile = realpathNative(eventFilePath, fsImpl);
+      const postLstat = fsImpl.lstatSync(realEventFile, { bigint: true });
+      if (
+        postLstat.isSymbolicLink() ||
+        !postLstat.isFile() ||
+        (typeof postLstat.nlink === 'bigint' ? postLstat.nlink > 1n : Number(postLstat.nlink) > 1) ||
+        postLstat.dev !== fstat.dev ||
+        !(fstat.ino <= 0n || postLstat.ino === fstat.ino) ||
+        !isRealPathInside(realTelemetryDir, realEventFile, platform)
+      ) {
+        return false;
+      }
+      fsImpl.writeSync(fd, buf);
+      return true;
+    } finally {
+      try { fsImpl.closeSync(fd); } catch { /* ignore */ }
+    }
+  } catch {
+    return false;
+  }
+}
+
+function emitTelemetry(telemetryDir, ev, payload, deps, nowMs, fields) {
+  if (!telemetryDir) return false;
+  try {
+    const ident = resolveSafeProjectIdentity(payload.workspacePaths, {
+      platform: deps.platform || process.platform,
+      fs: deps.fs || fs,
+    });
+    const toolCall = isObj(payload.toolCall) ? payload.toolCall : {};
+    const event = {
+      v: 1,
+      ts: nowMs,
+      ev,
+      convId: cleanTokenId(payload.conversationId) || '',
+      callId: cleanCallId(toolCall.id),
+      stepIdx: cleanStepIdx(payload.stepIdx),
+      projId: ident.projId,
+      projName: ident.projName,
+      ...fields,
+    };
+    return appendTelemetryEvent(telemetryDir, event, deps);
+  } catch {
+    return false;
+  }
+}
+
+function tmToFields(tm) {
+  if (!tm) return {};
+  const f = {
+    fullBytes: tm.fb,
+    bin: tm.bin,
+    ext: tm.ext,
+    bounded: tm.bd,
+    startLine: tm.sl,
+    endLine: tm.el,
+    byteOff: tm.bo,
+  };
+  if (tm.sub === 0 || tm.sub === 1) f.sub = tm.sub;
+  return f;
+}
+
+function buildTm(size, isBinary, ext, start, end, byteOff, shaId, isSubagent) {
+  const tm = {
+    fb: size,
+    bin: isBinary ? 1 : 0,
+    ext: cleanTmExt(ext),
+    bd: start.present && end.present && start.valid && end.valid ? 1 : 0,
+    sl: start.present && start.valid ? start.value : -1,
+    el: end.present && end.valid ? end.value : -1,
+    bo: byteOff.present && byteOff.valid ? byteOff.value : -1,
+    sh: shaId,
+  };
+  if (isSubagent === true || isSubagent === false) tm.sub = isSubagent ? 1 : 0;
+  return sanitizeTm(tm);
 }
 
 function isBinaryExtension(filePath, platform = process.platform) {
@@ -1054,6 +1417,21 @@ function handlePreRead(payload, deps = {}) {
     const callId = cleanCallId(toolCall.id);
     const stepIdx = cleanStepIdx(payload.stepIdx);
     const baseName = pMod.basename(target.absPath);
+    const telemetryDir = stateInfo ? resolveTelemetryDir(payload, deps) : '';
+    const tm = telemetryDir
+      ? buildTm(
+        opened.size,
+        isBinary,
+        pMod.extname(target.absPath),
+        start,
+        end,
+        byteOff,
+        canHash ? sha256.slice(0, 12) : 'unhashed',
+        isSubagent
+      )
+      : null;
+    let denyInfo = null;
+    let deniedLineCount = -1;
 
     // Check range gate readiness before taking lock so line counting never holds the state lock.
     let rangeDeniedReason = '';
@@ -1070,6 +1448,7 @@ function handlePreRead(payload, deps = {}) {
 
       if (!validBounds) {
         const lineCount = countLinesFast(opened.fd, opened.size, fsImpl);
+        deniedLineCount = lineCount;
         rangeDeniedReason =
           `${baseName} is ${opened.size} bytes (${lineCount} lines). ` +
           `Pass both StartLine and EndLine (max ${maxSpan}-line span, e.g. StartLine: 1, EndLine: ${maxSpan}) ` +
@@ -1089,6 +1468,7 @@ function handlePreRead(payload, deps = {}) {
         if (newestCompact > state.lastCompactionStepIdx) {
           state.lastCompactionStepIdx = newestCompact;
           state.reads = [];
+          state.unhashed = [];
           state.buckets = {};
           shouldSave = true;
         }
@@ -1096,6 +1476,9 @@ function handlePreRead(payload, deps = {}) {
         const beforeLen = state.reads.length;
         state.reads = pruneReads(state.reads, nowMs);
         if (state.reads.length !== beforeLen) shouldSave = true;
+        const beforeUnhashed = state.unhashed.length;
+        state.unhashed = pruneUnhashed(state.unhashed, nowMs);
+        if (state.unhashed.length !== beforeUnhashed) shouldSave = true;
 
         if (canHash) {
           const beforeGenLen = state.reads.length;
@@ -1107,6 +1490,7 @@ function handlePreRead(payload, deps = {}) {
             if (entry.key !== readKey) continue;
             if (entry.status === 'confirmed') {
               const stepLabel = entry.stepIdx !== null ? entry.stepIdx : 'earlier';
+              denyInfo = { matchedStepIdx: entry.stepIdx };
               return {
                 shouldSave,
                 output: {
@@ -1120,6 +1504,7 @@ function handlePreRead(payload, deps = {}) {
             if (entry.status === 'pending' && nowMs - entry.tsMs < PENDING_TTL_MS) {
               if (!callId || !entry.callId || entry.callId !== callId) {
                 const stepLabel = entry.stepIdx !== null ? entry.stepIdx : 'in-flight';
+                denyInfo = { matchedStepIdx: entry.stepIdx };
                 return {
                   shouldSave,
                   output: {
@@ -1142,15 +1527,25 @@ function handlePreRead(payload, deps = {}) {
         }
 
         if (canHash) {
-          state.reads.push({
+          const pendingEntry = {
             key: readKey,
             callId,
             status: 'pending',
             stepIdx,
             tsMs: nowMs,
-          });
+          };
+          if (tm) pendingEntry.tm = tm;
+          state.reads.push(pendingEntry);
           if (state.reads.length > MAX_LEDGER_READS) {
             state.reads = state.reads.slice(-MAX_LEDGER_READS);
+          }
+          if (tm) capPendingTm(state.reads);
+          shouldSave = true;
+        } else if (tm && callId) {
+          // > 5 MB file: stash telemetry metadata so --post-read never reopens the target.
+          state.unhashed.push({ callId, stepIdx, tsMs: nowMs, tm });
+          if (state.unhashed.length > MAX_UNHASHED) {
+            state.unhashed = state.unhashed.slice(-MAX_UNHASHED);
           }
           shouldSave = true;
         }
@@ -1163,9 +1558,44 @@ function handlePreRead(payload, deps = {}) {
       fsImpl
     );
 
-    if (lockRes.output) return lockRes.output;
-    if (rangeDeniedReason) return { decision: 'deny', reason: rangeDeniedReason };
-    return { decision: passDecision };
+    const finalOut = lockRes.output
+      ? lockRes.output
+      : rangeDeniedReason
+        ? { decision: 'deny', reason: rangeDeniedReason }
+        : { decision: passDecision };
+
+    if (telemetryDir && finalOut.decision === 'deny') {
+      const extName = cleanTmExt(pMod.extname(target.absPath));
+      const startLine = start.present && start.valid ? start.value : -1;
+      const endLine = end.present && end.valid ? end.value : -1;
+      const sub = isSubagent ? 1 : 0;
+      if (denyInfo) {
+        emitTelemetry(telemetryDir, 'deny_dup', payload, deps, nowMs, {
+          shaId: sha256.slice(0, 12),
+          fullBytes: opened.size,
+          bin: isBinary ? 1 : 0,
+          ext: extName,
+          matchedStepIdx: denyInfo.matchedStepIdx,
+          bounded: tm ? tm.bd : 0,
+          startLine,
+          endLine,
+          byteOff: byteOff.present && byteOff.valid ? byteOff.value : -1,
+          sub,
+        });
+      } else if (rangeDeniedReason) {
+        emitTelemetry(telemetryDir, 'deny_range', payload, deps, nowMs, {
+          fullBytes: opened.size,
+          bin: isBinary ? 1 : 0,
+          ext: extName,
+          lineCount: deniedLineCount,
+          maxSpan,
+          startLine,
+          endLine,
+          sub,
+        });
+      }
+    }
+    return finalOut;
   } finally {
     try { fsImpl.closeSync(opened.fd); } catch { /* ignore */ }
   }
@@ -1185,8 +1615,10 @@ function handlePostRead(payload, deps = {}) {
   const stepIdx = cleanStepIdx(payload.stepIdx);
   const hasError =
     typeof payload.error === 'string' ? payload.error.length > 0 : Boolean(payload.error);
+  const telemetryDir = hasError ? '' : resolveTelemetryDir(payload, deps);
 
   let fallbackReadKey = '';
+  let fallbackTm = null;
   const computeFallbackKey = () => {
     if (fallbackReadKey) return fallbackReadKey;
     const target = resolveTargetPath(args, payload.workspacePaths, platform);
@@ -1200,23 +1632,43 @@ function handlePostRead(payload, deps = {}) {
       const end = parseOptInt(args.EndLine);
       const byteOff = parseOptInt(args.ByteOffset);
       fallbackReadKey = buildReadKey(opened.realTarget, start, end, byteOff, sha256, platform);
+      if (telemetryDir) {
+        // Synthesize tm from the already-open FD (no extra target opens).
+        const isBinary =
+          isBinaryExtension(target.absPath, platform) || hasNulByteInHead(opened.fd, opened.size, fsImpl);
+        const pMod = platform === 'win32' ? path.win32 : path.posix;
+        fallbackTm = buildTm(
+          opened.size,
+          isBinary,
+          pMod.extname(target.absPath),
+          start,
+          end,
+          byteOff,
+          sha256.slice(0, 12),
+          null
+        );
+      }
       return fallbackReadKey;
     } finally {
       try { fsImpl.closeSync(opened.fd); } catch { /* ignore */ }
     }
   };
 
+  let confirmEvent = null;
   mutateStateAtomic(
     stateInfo,
     state => {
       state.reads = pruneReads(state.reads, nowMs);
+      state.unhashed = pruneUnhashed(state.unhashed, nowMs);
 
       if (hasError) {
         const before = state.reads.length;
+        const beforeUnhashed = state.unhashed.length;
         if (callId) {
           state.reads = state.reads.filter(
             r => !(r.status === 'pending' && r.callId === callId)
           );
+          state.unhashed = state.unhashed.filter(u => u.callId !== callId);
         } else {
           const key = computeFallbackKey();
           if (key) {
@@ -1225,14 +1677,23 @@ function handlePostRead(payload, deps = {}) {
             );
           }
         }
-        return { shouldSave: state.reads.length !== before, output: {} };
+        return {
+          shouldSave: state.reads.length !== before || state.unhashed.length !== beforeUnhashed,
+          output: {},
+        };
       }
 
       let promotedKey = '';
+      let matchedUnhashed = false;
+      let tm = null;
+
+      // Branch 1: pending callId match (0 target-file syscalls).
       if (callId) {
         for (let i = state.reads.length - 1; i >= 0; i--) {
           const entry = state.reads[i];
           if (entry.status === 'pending' && entry.callId === callId) {
+            tm = entry.tm || null;
+            delete entry.tm;
             entry.status = 'confirmed';
             entry.tsMs = nowMs;
             if (entry.stepIdx === null && stepIdx !== null) entry.stepIdx = stepIdx;
@@ -1242,9 +1703,34 @@ function handlePostRead(payload, deps = {}) {
         }
       }
 
-      if (!promotedKey) {
+      // Branch 2: > 5 MB unhashed callId match (never calls computeFallbackKey()).
+      if (!promotedKey && callId) {
+        for (let i = state.unhashed.length - 1; i >= 0; i--) {
+          if (state.unhashed[i].callId === callId) {
+            tm = state.unhashed[i].tm;
+            state.unhashed.splice(i, 1);
+            matchedUnhashed = true;
+            break;
+          }
+        }
+        if (matchedUnhashed) {
+          confirmEvent = { ...tmToFields(tm), shaId: 'unhashed' };
+          return { shouldSave: true, output: {} };
+        }
+      }
+
+      // Branch 3: fallback key (missing callId or TTL-expired truthy callId).
+      if (!promotedKey && !matchedUnhashed) {
         const key = computeFallbackKey();
         if (!key) return { shouldSave: false, output: {} };
+        let reusedTm = null;
+        state.reads = state.reads.filter(r => {
+          if (r.status === 'pending' && r.key === key) {
+            if (!reusedTm && r.tm) reusedTm = r.tm;
+            return false;
+          }
+          return true;
+        });
         state.reads.push({
           key,
           callId,
@@ -1253,6 +1739,7 @@ function handlePostRead(payload, deps = {}) {
           tsMs: nowMs,
         });
         promotedKey = key;
+        tm = reusedTm || fallbackTm;
       }
 
       // Evict stale confirmed/pending generations of this file and deduplicate identical confirmed keys.
@@ -1272,11 +1759,15 @@ function handlePostRead(payload, deps = {}) {
         state.reads = state.reads.slice(-MAX_LEDGER_READS);
       }
 
+      confirmEvent = { ...tmToFields(tm), shaId: promotedKey.slice(12, 24) };
       return { shouldSave: true, output: {} };
     },
     fsImpl
   );
 
+  if (telemetryDir && confirmEvent) {
+    emitTelemetry(telemetryDir, 'confirm_read', payload, deps, nowMs, confirmEvent);
+  }
   return {};
 }
 
@@ -1293,6 +1784,7 @@ function handlePreInvocation(payload, deps = {}) {
   const isSubagent = detectIsSubagent(payload.transcriptPath, fsImpl, platform);
   const tokens = tail.tokens;
   const newestCompact = tail.newestCompactionStepIdx;
+  let firedBucket = '';
 
   const lockRes = mutateStateAtomic(
     stateInfo,
@@ -1302,6 +1794,7 @@ function handlePreInvocation(payload, deps = {}) {
       if (newestCompact > state.lastCompactionStepIdx) {
         state.lastCompactionStepIdx = newestCompact;
         state.reads = [];
+        state.unhashed = [];
         state.buckets = {};
         shouldSave = true;
       }
@@ -1318,6 +1811,7 @@ function handlePreInvocation(payload, deps = {}) {
             state.buckets.coord_80k = true;
             state.buckets.coord_135k = true;
             shouldSave = true;
+            firedBucket = 'firewall_135k';
             message =
               `[token-governor] Context is at ~${Math.round(tokens / 1000)}K tokens ` +
               `(hard orchestrator threshold: 135K). Act strictly as an orchestrator: ` +
@@ -1330,6 +1824,7 @@ function handlePreInvocation(payload, deps = {}) {
           if (!state.buckets.coord_80k) {
             state.buckets.coord_80k = true;
             shouldSave = true;
+            firedBucket = 'firewall_80k';
             message =
               `[token-governor] Context is at ~${Math.round(tokens / 1000)}K tokens ` +
               `(delegation threshold: 80K). Since Coordinator context is >= 60K, keep only targeted ` +
@@ -1343,6 +1838,7 @@ function handlePreInvocation(payload, deps = {}) {
         if (!state.buckets.worker_135k) {
           state.buckets.worker_135k = true;
           shouldSave = true;
+          firedBucket = 'worker_135k';
           message =
             `[token-governor] Subagent context is at ~${Math.round(tokens / 1000)}K tokens ` +
             `(stage-split threshold: 135K). Complete your current check without reading additional ` +
@@ -1359,6 +1855,17 @@ function handlePreInvocation(payload, deps = {}) {
   // Strict Write-Before-Inject safety: never inject if state persistence failed.
   if (!lockRes.saved || !lockRes.output) {
     return {};
+  }
+
+  if (firedBucket) {
+    const telemetryDir = resolveTelemetryDir(payload, deps);
+    if (telemetryDir) {
+      const nowMs = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
+      emitTelemetry(telemetryDir, firedBucket, payload, deps, nowMs, {
+        ctxTokens: tokens,
+        sub: isSubagent ? 1 : 0,
+      });
+    }
   }
 
   return {
@@ -1440,4 +1947,16 @@ module.exports = {
   resolveTargetPath,
   detectIsSubagent,
   scanTranscriptTail,
+  resolveSafeProjectIdentity,
+  resolveTelemetryDir,
+  isTelemetryDisabled,
+  isTmpTestPayload,
+  appendTelemetryEvent,
+  serializeTelemetryLine,
+  sanitizeState,
+  defaultState,
+  saveStateUnlocked,
+  loadStateUnlocked,
+  normalizeComparePath,
+  isRealPathInside,
 };

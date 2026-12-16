@@ -1,0 +1,1136 @@
+'use strict';
+// Token Governor dashboard: pure savings math (no I/O, zero dependencies).
+// Implements Phase 2 B (GENERIC parsing, denial normalization, backfill
+// pairing) and Phase 2 C (epochs, Tier 1a-1e, Tier 2, two-stage filtering,
+// four metric modes, bucketed timeseries).
+
+const PAGE_LINES = 800;
+const PAGE_BYTES = 46080;
+const MAX_BUCKETS = 1440;
+const DEFAULT_BYTES_PER_TOKEN = 4.0;
+const BPT_MIN = 3.2;
+const BPT_MAX = 4.8;
+const BPT_MIN_PAIRS = 10;
+const DEFAULT_BYTES_PER_LINE = 63.0;
+const ROLE_MAX_SPAN = Object.freeze({ coord: 600, sub: 800 });
+const ROLE_MAX_BYTES = Object.freeze({ coord: 32000, sub: 36000 });
+const MODE1_WEIGHTS = Object.freeze({ uncached: 1.0, cached: 0.10, cachedAlt: 0.25, output: 1.0, retryOutput: 3.0 });
+const COLD_CTX_LIMIT = 60000;
+const COLD_READ_TOKENS = 45000;
+const COLD_READ_BYTES = 160000;
+const TIER2_MIN_TURNS = 6;
+const TIER2_MIN_CUM_CTX = 120000;
+const PEAK_CEILING = 135000;
+const BINARY_FALLBACK_TOKENS = 258;
+const COMPACT_PREFIX = '# Resuming from a compaction';
+const UNASSIGNED = Object.freeze({ projId: 'unassigned', projName: 'General / No Workspace' });
+
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.tif', '.tiff', '.svgz', '.heic']);
+const MEDIA_EXTS = new Set(['.pdf', '.mp3', '.mp4', '.wav', '.ogg', '.webm', '.mov', '.m4a', '.flac', '.avi', '.mkv']);
+const READ_TOOLS = new Set(['read_file', 'view_file']);
+
+const TS_HEADER_RE = /^(?:Created At:[^\r\n]*\r?\nCompleted At:[^\r\n]*\r?\n)+/;
+const NO_EOL_RE = /\r?\n\(no newline at end of file\)\r?$/;
+const SHOWING_RE = /^Showing lines (\d+)-(\d+) of (\d+)/;
+const PARTIAL_RE = /^Partial read \(lines (\d+)-(\d+) of (\d+)\)\. Showing bytes (\d+)-(\d+) of (\d+)([^\r\n]*)/;
+const WRAPPER_RE = /^(?:Encountered error in (?:step|tool) execution|Hook denied tool execution|tool call denied by pre-tool hook):\s*/i;
+const DENY_DUP_RE = /Identical content \(.+?, SHA-256 ([0-9a-f]{8}), unchanged on disk\)[^]*?step (\d+|earlier|in-flight)/;
+const DENY_RANGE_RE = /([^\r\n:\\/]+) is (\d+) bytes \((\d+) lines\)\. Pass both StartLine and EndLine \(max (\d+)-line span/;
+
+function num(v, d = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : d;
+}
+
+function parseTsMs(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v !== 'string') return NaN;
+  const t = Date.parse(v);
+  return Number.isFinite(t) ? t : NaN;
+}
+
+// ---------------------------------------------------------------------------
+// B.1 GENERIC parsing
+
+function stripTimestampHeaders(content) {
+  if (typeof content !== 'string') return '';
+  return content.replace(TS_HEADER_RE, '');
+}
+
+// Some hosts wrap tool output as {"output":"..."}; unwrap when present.
+function unwrapOutputJson(body) {
+  if (typeof body !== 'string' || !body.startsWith('{"output":')) return body;
+  try {
+    const o = JSON.parse(body);
+    if (o && typeof o.output === 'string') return o.output;
+  } catch { /* keep raw */ }
+  return body;
+}
+
+// Sum of byte lengths of the "1: ".."N: " line prefixes, O(log10 N).
+function totalLinePrefixBytes(n) {
+  n = Math.floor(num(n));
+  if (n <= 0) return 0;
+  let sum = 0;
+  let lo = 1;
+  let digits = 1;
+  while (lo <= n) {
+    const hi = Math.min(n, lo * 10 - 1);
+    sum += (hi - lo + 1) * (digits + 2);
+    lo *= 10;
+    digits += 1;
+  }
+  return sum;
+}
+
+// Parse a read_file GENERIC record body. req = { startLine, endLine } (requested).
+function parseGenericRead(content, req = {}) {
+  const afterTs = unwrapOutputJson(stripTimestampHeaders(content));
+  const body = afterTs.replace(NO_EOL_RE, '');
+  const nl = body.indexOf('\n');
+  const statusLine = (nl >= 0 ? body.slice(0, nl) : body).replace(/\r$/, '');
+  const out = {
+    ok: false,
+    kind: null,
+    statusStart: null,
+    statusEnd: null,
+    total: null,
+    startByte: 0,
+    endByte: null,
+    rangeBytes: null,
+    prefixedBodyBytes: 0,
+    X_ret: null,
+    Y_ret: null,
+    returnedLines: 0,
+    isByteTruncatedPartial: false,
+    bodyAfterTimestamps: afterTs,
+  };
+  let m = SHOWING_RE.exec(statusLine);
+  if (m) {
+    out.kind = 'showing';
+    out.statusStart = Number(m[1]);
+    out.statusEnd = Number(m[2]);
+    out.total = Number(m[3]);
+  } else if ((m = PARTIAL_RE.exec(statusLine))) {
+    out.kind = 'partial';
+    out.statusStart = Number(m[1]);
+    out.statusEnd = Number(m[2]);
+    out.total = Number(m[3]);
+    out.startByte = Number(m[4]);
+    out.endByte = Number(m[5]);
+    out.rangeBytes = Number(m[6]);
+    out.isByteTruncatedPartial = out.endByte < out.rangeBytes;
+  } else {
+    return out;
+  }
+  out.ok = true;
+  const bodyAfterStatusLine = nl >= 0 ? body.slice(nl + 1) : '';
+  out.prefixedBodyBytes = Buffer.byteLength(bodyAfterStatusLine, 'utf8');
+  const X_req = num(req.startLine, out.statusStart);
+  const Y_req = num(req.endLine, out.statusEnd);
+  const matches = [...bodyAfterStatusLine.matchAll(/(?:^|\n)(\d+): /g)];
+  if (matches.length > 0) {
+    const firstNum = Number(matches[0][1]);
+    const lastNum = Number(matches[matches.length - 1][1]);
+    out.X_ret = (!/^\d+: /.test(bodyAfterStatusLine) && out.startByte > 0) ? Math.max(X_req, firstNum - 1) : firstNum;
+    out.Y_ret = lastNum;
+    out.returnedLines = out.Y_ret - out.X_ret + 1;
+  } else {
+    out.X_ret = Y_req;
+    out.Y_ret = Y_req;
+    out.returnedLines = bodyAfterStatusLine.length > 0 ? 1 : 0;
+  }
+  return out;
+}
+
+function isSaturated(r) {
+  return r.returnedLines >= PAGE_LINES || r.prefixedBodyBytes >= PAGE_BYTES || !!r.isByteTruncatedPartial;
+}
+
+// ---------------------------------------------------------------------------
+// B.2 Denial normalization
+
+function stripErrorWrappers(text) {
+  let s = typeof text === 'string' ? text.trim() : '';
+  while (WRAPPER_RE.test(s)) s = s.replace(WRAPPER_RE, '').trim();
+  return s;
+}
+
+function normalizeDenial(rec) {
+  if (!rec || typeof rec !== 'object') return null;
+  const bodyAfterTimestamps = stripTimestampHeaders(typeof rec.content === 'string' ? rec.content : '');
+  const rawErr = (typeof rec.error === 'string' && rec.error) ? rec.error : bodyAfterTimestamps;
+  const text = stripErrorWrappers(rawErr);
+  const denyMsgBytes = Buffer.byteLength(text, 'utf8');
+  let m = DENY_DUP_RE.exec(text);
+  if (m) {
+    const step = /^\d+$/.test(m[2]) ? Number(m[2]) : m[2];
+    return { kind: 'deny_dup', sha8: m[1], citedStep: step, denyMsgBytes, text };
+  }
+  m = DENY_RANGE_RE.exec(text);
+  if (m) {
+    return {
+      kind: 'deny_range',
+      fileName: m[1].trim(),
+      fullBytes: Number(m[2]),
+      totalLines: Number(m[3]),
+      maxSpan: Number(m[4]),
+      denyMsgBytes,
+      text,
+    };
+  }
+  return null;
+}
+
+// fullPrefixedBytes per B.2 confirm_read rules (a) -> (b) -> (c).
+function fullPrefixedBytesFor(p) {
+  const total = num(p.total, 0);
+  if (p.kind === 'partial' && num(p.X_req) === 1 && num(p.Y_req) === total && num(p.rangeBytes, 0) > 0) {
+    return { value: p.rangeBytes, source: 'a' };
+  }
+  if (p.fullBytes !== null && p.fullBytes !== undefined && num(p.fullBytes, -1) >= 0 && total > 0) {
+    return { value: p.fullBytes + totalLinePrefixBytes(total), source: 'b' };
+  }
+  const maxSpan = num(p.roleMaxSpan, ROLE_MAX_SPAN.coord);
+  if (total > maxSpan && num(p.prefixedBodyBytes, 0) > 0) {
+    return { value: Math.round(p.prefixedBodyBytes * (total / Math.max(1, p.returnedLines))), source: 'c' };
+  }
+  return { value: null, source: null };
+}
+
+// ---------------------------------------------------------------------------
+// C.1 Epochs
+
+function isEpochBoundary(rec) {
+  return !!rec && rec.type === 'CHECKPOINT' && rec.source === 'SYSTEM' &&
+    typeof rec.content === 'string' && rec.content.startsWith(COMPACT_PREFIX);
+}
+
+function assignEpochs(records) {
+  const out = new Array(records.length);
+  let e = 0;
+  for (let i = 0; i < records.length; i++) {
+    if (isEpochBoundary(records[i])) e += 1;
+    out[i] = e;
+  }
+  return out;
+}
+
+function estimateBytesPerToken(pairs) {
+  if (!Array.isArray(pairs) || pairs.length < BPT_MIN_PAIRS) return DEFAULT_BYTES_PER_TOKEN;
+  let b = 0;
+  let t = 0;
+  for (const p of pairs) {
+    if (p && p.bytes > 0 && p.tokens > 0) { b += p.bytes; t += p.tokens; }
+  }
+  if (t <= 0) return DEFAULT_BYTES_PER_TOKEN;
+  return Math.min(BPT_MAX, Math.max(BPT_MIN, b / t));
+}
+
+// ---------------------------------------------------------------------------
+// Path helpers (pure, platform-neutral)
+
+function normalizeTargetPath(p) {
+  if (typeof p !== 'string' || !p) return '';
+  let s = p.trim().replace(/^["']|["']$/g, '').replace(/\\/g, '/');
+  if (/^[A-Za-z]:\//.test(s) || s.startsWith('//')) s = s.toLowerCase();
+  return s.replace(/\/+$/, '');
+}
+
+function extOf(p) {
+  const s = String(p || '');
+  const base = s.slice(Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\')) + 1);
+  const i = base.lastIndexOf('.');
+  return i > 0 ? base.slice(i).toLowerCase() : '';
+}
+
+function baseNameOf(p) {
+  const s = String(p || '');
+  return s.slice(Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\')) + 1);
+}
+
+// ---------------------------------------------------------------------------
+// Conversation analysis
+
+// Build turns + paired reads from raw transcript records. Zero disk opens.
+function extractConversation(records, opts = {}) {
+  const role = opts.role === 'sub' ? 'sub' : 'coord';
+  const epochs = assignEpochs(records);
+  const turns = [];
+  const reads = [];
+  const childRefs = new Set();
+  const childTypes = {};
+  let pending = [];
+  let userPrompts = 0;
+  let hasTokenGovernorSystemNotice = false;
+  let currentTurn = null;
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    if (!rec || typeof rec !== 'object') continue;
+    if (rec.type === 'USER_INPUT') userPrompts += 1;
+    if (rec.type === 'SYSTEM_MESSAGE' && typeof rec.content === 'string' && rec.content.includes('[token-governor]')) {
+      hasTokenGovernorSystemNotice = true;
+    }
+    if (rec.type === 'PLANNER_RESPONSE') {
+      const calls = Array.isArray(rec.tool_calls) ? rec.tool_calls : [];
+      currentTurn = {
+        idx: turns.length,
+        recIdx: i,
+        stepIndex: num(rec.step_index, i),
+        tsMs: parseTsMs(rec.created_at),
+        epoch: epochs[i],
+        input: num(rec.input_tokens),
+        cacheRead: num(rec.cache_read_tokens),
+        output: num(rec.output_tokens),
+        calls: calls.map((c) => ({ name: c && typeof c.name === 'string' ? c.name : '', args: c && c.args && typeof c.args === 'object' ? c.args : {} })),
+        results: [],
+      };
+      currentTurn.ctx = currentTurn.input + currentTurn.cacheRead;
+      turns.push(currentTurn);
+      pending = currentTurn.calls.map((c, ci) => ({ call: c, ci, turn: currentTurn }));
+      // manage_subagents.ConversationIds holds real child ids; never scrape
+      // free-text args (Prompt etc.), which may mention unrelated UUIDs.
+      for (const c of currentTurn.calls) {
+        if (isManageSubagentCall(c.name) && Array.isArray(c.args.ConversationIds)) {
+          for (const v of c.args.ConversationIds) {
+            const u = typeof v === 'string' ? exactUuid(v) : '';
+            if (u) childRefs.add(u);
+          }
+        }
+      }
+      continue;
+    }
+    if (rec.type === 'GENERIC') {
+      const p = pending.shift();
+      if (!p) continue;
+      const content = typeof rec.content === 'string' ? rec.content : '';
+      const resBytes = Buffer.byteLength(stripTimestampHeaders(content), 'utf8');
+      const result = { recIdx: i, name: p.call.name, bytes: resBytes, status: rec.status, read: null };
+      p.turn.results.push(result);
+      if (rec.status !== 'ERROR' && isInvokeSubagentCall(p.call.name)) {
+        const typeName = safeTypeName(p.call.args.TypeName);
+        for (const u of conversationIdFields(content)) {
+          childRefs.add(u);
+          if (typeName && !childTypes[u]) childTypes[u] = typeName;
+        }
+      }
+      if (!READ_TOOLS.has(p.call.name)) continue;
+      const a = p.call.args;
+      const targetPath = typeof a.Path === 'string' ? a.Path : (typeof a.AbsolutePath === 'string' ? a.AbsolutePath : '');
+      const hasStart = a.StartLine !== undefined && a.StartLine !== null;
+      const hasEnd = a.EndLine !== undefined && a.EndLine !== null;
+      const read = {
+        recIdx: i,
+        turnIdx: p.turn.idx,
+        stepIndex: num(rec.step_index, i),
+        plannerStep: p.turn.stepIndex,
+        tsMs: parseTsMs(rec.created_at),
+        epoch: epochs[i],
+        targetPath,
+        fileKey: normalizeTargetPath(targetPath),
+        ext: extOf(targetPath),
+        X_req: hasStart ? num(a.StartLine) : null,
+        Y_req: hasEnd ? num(a.EndLine) : null,
+        byteOffReq: num(a.ByteOffset, 0),
+        bounded: hasStart && hasEnd,
+        outcome: 'other',
+        parsed: null,
+        denial: null,
+      };
+      const denial = (rec.status === 'ERROR' || typeof rec.error === 'string' || WRAPPER_RE.test(stripTimestampHeaders(content)))
+        ? normalizeDenial(rec) : null;
+      if (denial) {
+        read.outcome = denial.kind;
+        read.denial = denial;
+      } else if (rec.status !== 'ERROR') {
+        const parsed = parseGenericRead(content, { startLine: read.X_req, endLine: read.Y_req });
+        if (parsed.ok) {
+          read.outcome = 'read';
+          read.parsed = parsed;
+          delete parsed.bodyAfterTimestamps;
+        } else {
+          read.outcome = 'read_raw'; // confirmed non-line output (binary/media)
+        }
+      }
+      result.read = read;
+      reads.push(read);
+    }
+  }
+  const tsList = turns.map((t) => t.tsMs).filter(Number.isFinite);
+  return {
+    convId: opts.convId || '',
+    role,
+    subType: opts.subType || null,
+    turns,
+    reads,
+    epochs,
+    childRefs: [...childRefs],
+    childTypes,
+    userPrompts,
+    turn1Ctx: turns.length ? turns[0].ctx : 0,
+    peakCtx: turns.reduce((m, t) => Math.max(m, t.ctx), 0),
+    firstTsMs: tsList.length ? Math.min(...tsList) : NaN,
+    lastTsMs: tsList.length ? Math.max(...tsList) : NaN,
+    readBytesTotal: reads.reduce((s, r) => s + (r.parsed ? r.parsed.prefixedBodyBytes : 0), 0),
+    hasHookDenial: reads.some((r) => r.outcome === 'deny_dup' || r.outcome === 'deny_range'),
+    hasTokenGovernorSystemNotice,
+  };
+}
+
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+const EXACT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Matches "conversationId": "<uuid>" raw or JSON-escaped inside a wrapper.
+const CONV_ID_FIELD_RE = /\\?"conversationId\\?"\s*:\s*\\?"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\?"/gi;
+function uuidsIn(s) {
+  if (typeof s !== 'string') return [];
+  return [...new Set((s.match(UUID_RE) || []).map((u) => u.toLowerCase()))];
+}
+function exactUuid(s) {
+  const t = String(s).trim();
+  return EXACT_UUID_RE.test(t) ? t.toLowerCase() : '';
+}
+function conversationIdFields(content) {
+  if (typeof content !== 'string') return [];
+  const text = unwrapOutputJson(stripTimestampHeaders(content));
+  const out = new Set();
+  for (const m of text.matchAll(CONV_ID_FIELD_RE)) out.add(m[1].toLowerCase());
+  return [...out];
+}
+function isManageSubagentCall(name) {
+  return /^manage_subagents?$/i.test(String(name || ''));
+}
+function isInvokeSubagentCall(name) {
+  const n = String(name || '');
+  return /subagent/i.test(n) && !isManageSubagentCall(n);
+}
+function safeTypeName(v) {
+  return typeof v === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(v) ? v : null;
+}
+
+// Text-only consecutive turn pairs used to refine bytesPerToken.
+function textOnlyTurnPairs(conv) {
+  const pairs = [];
+  for (let k = 0; k + 1 < conv.turns.length; k++) {
+    const t = conv.turns[k];
+    const n = conv.turns[k + 1];
+    if (t.epoch !== n.epoch || t.results.length === 0) continue;
+    if (!t.results.every((r) => r.read && r.read.outcome === 'read' && !IMAGE_EXTS.has(r.read.ext) && !MEDIA_EXTS.has(r.read.ext))) continue;
+    const tokens = n.ctx - t.ctx - t.output;
+    const bytes = t.results.reduce((s, r) => s + r.bytes, 0);
+    if (tokens > 0 && bytes > 0) pairs.push({ bytes, tokens });
+  }
+  return pairs;
+}
+
+function turnsAfter(conv, recIdx, epoch) {
+  return conv.turns.filter((t) => t.recIdx > recIdx && t.epoch === epoch);
+}
+
+function binaryClamp(ext) {
+  if (IMAGE_EXTS.has(ext)) return [64, 2048];
+  return [64, 16384];
+}
+
+// Tier 1a for one deny_dup read; returns per-token delta T (before compounding).
+function duplicateDeltaTokens(conv, read, bpt, telemetryByStep) {
+  const d = read.denial;
+  const tel = telemetryByStep ? telemetryByStep.get(read.stepIndex) || telemetryByStep.get(read.plannerStep) : null;
+  const isBin = tel ? tel.bin === 1 : (IMAGE_EXTS.has(read.ext) || MEDIA_EXTS.has(read.ext));
+  // Locate the prior confirmed read.
+  let prev = null;
+  if (typeof d.citedStep === 'number') {
+    prev = conv.reads.find((r) => (r.outcome === 'read' || r.outcome === 'read_raw') && r.recIdx < read.recIdx &&
+      (r.stepIndex === d.citedStep || r.plannerStep === d.citedStep));
+  }
+  if (!prev) {
+    const same = conv.reads.filter((r) => (r.outcome === 'read' || r.outcome === 'read_raw') && r.recIdx < read.recIdx &&
+      r.epoch === read.epoch && r.fileKey === read.fileKey);
+    prev = same.find((r) => r.X_req === read.X_req && r.Y_req === read.Y_req && r.byteOffReq === read.byteOffReq) ||
+      same[same.length - 1] || null;
+  }
+  if (!isBin) {
+    if (!prev || !prev.parsed) return { tokens: 0, bin: 0 };
+    return { tokens: Math.max(0, Math.round((prev.parsed.prefixedBodyBytes - d.denyMsgBytes) / bpt)), bin: 0 };
+  }
+  // Binary: observed single-turn context jump of the earlier confirmed step.
+  const denyTok = Math.ceil(d.denyMsgBytes / bpt);
+  const [lo, hi] = binaryClamp(read.ext);
+  let est = BINARY_FALLBACK_TOKENS;
+  const prevTurn = prev ? conv.turns[prev.turnIdx] : null;
+  const nextTurn = prevTurn ? conv.turns[prevTurn.idx + 1] : null;
+  if (prevTurn && nextTurn && nextTurn.epoch === prevTurn.epoch) {
+    const jump = nextTurn.ctx - prevTurn.ctx - prevTurn.output;
+    const binResults = prevTurn.results.filter((r) => r.read && (IMAGE_EXTS.has(r.read.ext) || MEDIA_EXTS.has(r.read.ext)));
+    const other = prevTurn.results.filter((r) => !binResults.includes(r)).reduce((s, r) => s + Math.ceil(r.bytes / bpt), 0);
+    const share = Math.max(0, jump - other) / Math.max(1, binResults.length);
+    if (share > 0) est = Math.min(hi, Math.max(lo, Math.round(share)));
+  }
+  return { tokens: Math.max(0, est - denyTok), bin: 1 };
+}
+
+// Tier 1b telescoping range slicing for a single (conv, epoch, fileKey).
+// fileReads: confirmed bounded reads (sorted by recIdx); turns: surviving
+// turns of that epoch; info: { fullPrefixedBytes, avgBytesPerLine }.
+function telescopeRangeSlicing(fileReads, turns, info, bpt) {
+  const out = [];
+  let prevA = 0;
+  const fullPref = num(info.fullPrefixedBytes, 0);
+  if (!(fullPref > 0)) return out;
+  let bpl = num(info.avgBytesPerLine, 0);
+  if (!(bpl > 0)) {
+    const sb = fileReads.reduce((s, r) => s + r.parsed.prefixedBodyBytes, 0);
+    const sl = fileReads.reduce((s, r) => s + r.parsed.returnedLines, 0);
+    bpl = sl > 0 ? sb / sl : DEFAULT_BYTES_PER_LINE;
+  }
+  const pageCap = Math.min(PAGE_BYTES, Math.round(PAGE_LINES * bpl));
+  const infoTotal = num(info.totalLines, 0);
+  for (const t of turns) {
+    const prior = fileReads.filter((r) => r.recIdx < t.recIdx);
+    let A = 0;
+    let lastPUnsat = 0;
+    if (prior.length > 0 && fullyCovered(prior, infoTotal)) {
+      // Every line already in context: B_cf = sum of read bytes, so A = 0
+      // exactly (avoids rounding remainders from missing trailing LFs).
+      A = 0;
+    } else if (prior.length > 0) {
+      const satPages = new Set();
+      let satBytes = 0;
+      let allBytes = 0;
+      const unsat = [];
+      for (const r of prior) {
+        const p = r.parsed;
+        allBytes += p.prefixedBodyBytes;
+        if (isSaturated(p)) {
+          satBytes += p.prefixedBodyBytes;
+          satPages.add(Math.floor((p.X_ret - 1) / PAGE_LINES) + ':' + Math.floor(p.startByte / PAGE_BYTES));
+        } else {
+          unsat.push(p);
+        }
+      }
+      const unsatPages = new Set();
+      for (const p of unsat) {
+        const bp = Math.floor(p.startByte / PAGE_BYTES);
+        const a = Math.floor((Math.max(1, p.X_ret) - 1) / PAGE_LINES);
+        const b = Math.floor((Math.max(1, p.Y_ret) - 1) / PAGE_LINES);
+        for (let pg = a; pg <= b; pg++) {
+          const key = pg + ':' + bp;
+          if (!satPages.has(key)) unsatPages.add(key);
+        }
+      }
+      const pUnsat = Math.min(unsat.length, unsatPages.size);
+      lastPUnsat = pUnsat;
+      const cf = Math.min(fullPref, satBytes + pUnsat * pageCap);
+      A = Math.max(0, Math.round((cf - allBytes) / bpt));
+    }
+    out.push({ turnIdx: t.idx, tsMs: t.tsMs, A, pUnsat: lastPUnsat, uncached: A - prevA, cached: prevA });
+    prevA = A;
+  }
+  return out;
+}
+
+// True when the union of complete (non-byte-truncated, startByte === 0)
+// returned [X_ret, Y_ret] spans covers 1..total.
+function fullyCovered(reads, totalHint) {
+  let total = num(totalHint, 0);
+  const spans = [];
+  for (const r of reads) {
+    const p = r.parsed;
+    if (!p) continue;
+    total = Math.max(total, num(p.total, 0));
+    if (p.isByteTruncatedPartial || num(p.startByte, 0) > 0) continue;
+    if (p.returnedLines > 0 && Number.isFinite(p.X_ret) && Number.isFinite(p.Y_ret)) spans.push([p.X_ret, p.Y_ret]);
+  }
+  if (!(total > 0) || spans.length === 0) return false;
+  spans.sort((a, b) => a[0] - b[0]);
+  let next = 1;
+  for (const [x, y] of spans) {
+    if (x > next) return false;
+    next = Math.max(next, y + 1);
+  }
+  return next > total;
+}
+
+// Full per-conversation Tier 1a/1b/1c analysis.
+function analyzeConversation(records, opts = {}) {
+  const conv = extractConversation(records, opts);
+  const role = conv.role;
+  const bpt = num(opts.bytesPerToken, 0) > 0 ? opts.bytesPerToken : estimateBytesPerToken(textOnlyTurnPairs(conv));
+  conv.bytesPerToken = bpt;
+  const telemetry = Array.isArray(opts.telemetry) ? opts.telemetry : [];
+  conv.telemetryEvents = telemetry.length;
+  conv.hasTelemetry = Boolean(opts.hasTelemetry) || telemetry.length > 0;
+  const telemetryByStep = new Map();
+  const telFullBytes = new Map(); // baseName(lower) -> fullBytes from hook telemetry is unavailable (no path); keyed by stepIdx.
+  for (const ev of telemetry) {
+    if (ev && Number.isFinite(ev.stepIdx)) telemetryByStep.set(ev.stepIdx, ev);
+    if (ev && Number.isFinite(ev.stepIdx) && num(ev.fullBytes, -1) >= 0) telFullBytes.set(ev.stepIdx, ev.fullBytes);
+  }
+  const events = [];
+  const push = (tier, t, uncached, cached, retryOutput = 0, extra = null) => {
+    if (!uncached && !cached && !retryOutput) return;
+    const ev = { convId: conv.convId, tier, tsMs: t.tsMs, turnIdx: t.idx, uncached, cached, retryOutput };
+    if (extra) Object.assign(ev, extra);
+    events.push(ev);
+  };
+
+  // 1a duplicate-read blocks compounded over surviving turns.
+  for (const r of conv.reads) {
+    if (r.outcome !== 'deny_dup') continue;
+    const { tokens } = duplicateDeltaTokens(conv, r, bpt, telemetryByStep);
+    if (tokens <= 0) continue;
+    turnsAfter(conv, r.recIdx, r.epoch).forEach((t, k) => {
+      if (k === 0) push('1a', t, tokens, 0); else push('1a', t, 0, tokens);
+    });
+  }
+
+  // 1b telescoping range slicing per (epoch, fileKey).
+  const fullBytesByFile = new Map();
+  const totalByFile = new Map();
+  const deniedRangeFilesInConv = new Set();
+  for (const r of conv.reads) {
+    if (r.outcome === 'deny_range') {
+      const k = r.epoch + '|' + r.fileKey;
+      fullBytesByFile.set(r.fileKey, r.denial.fullBytes);
+      totalByFile.set(k, r.denial.totalLines);
+      if (r.fileKey) deniedRangeFilesInConv.add(r.fileKey);
+    }
+    const fb = telFullBytes.get(r.stepIndex) ?? telFullBytes.get(r.plannerStep);
+    if (fb !== undefined && r.fileKey) fullBytesByFile.set(r.fileKey, fb);
+  }
+  const groups = new Map();
+  for (const r of conv.reads) {
+    if (r.outcome !== 'read' || !r.bounded || !r.fileKey) continue;
+    const k = r.epoch + '|' + r.fileKey;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(r);
+  }
+  const roleMaxSpan = ROLE_MAX_SPAN[role];
+  const roleMaxBytes = ROLE_MAX_BYTES[role];
+  for (const [k, fileReads] of groups) {
+    const first = fileReads[0];
+    const fullBytes = fullBytesByFile.has(first.fileKey) ? fullBytesByFile.get(first.fileKey) : undefined;
+    const total = fileReads.reduce((m, r) => Math.max(m, num(r.parsed.total)), totalByFile.get(k) || 0);
+    if (fullBytes !== undefined ? !(fullBytes > roleMaxBytes) : !(total > roleMaxSpan)) continue;
+    let fp = { value: null };
+    let avgBpl = 0;
+    for (const r of fileReads) {
+      const cand = fullPrefixedBytesFor({ ...r.parsed, X_req: r.X_req, Y_req: r.Y_req, fullBytes, roleMaxSpan, total });
+      if (cand.value !== null && (fp.value === null || cand.source < fp.source)) fp = cand;
+      if (!avgBpl && r.parsed.kind === 'partial' && r.parsed.rangeBytes > 0 && r.X_req !== null && r.Y_req !== null) {
+        avgBpl = r.parsed.rangeBytes / Math.max(1, r.Y_req - r.X_req + 1);
+      }
+    }
+    if (fp.value === null) continue;
+    if (!avgBpl && total > 0) avgBpl = fp.value / total;
+    const turns = conv.turns.filter((t) => t.epoch === first.epoch && t.recIdx > first.recIdx);
+    const enforced = Boolean(deniedRangeFilesInConv.has(first.fileKey));
+    for (const s of telescopeRangeSlicing(fileReads, turns, { fullPrefixedBytes: fp.value, avgBytesPerLine: avgBpl, totalLines: total }, bpt)) {
+      push('1b', conv.turns[s.turnIdx], s.uncached, s.cached, 0, { enforced });
+    }
+  }
+
+  // 1c retry tax.
+  for (let k = 1; k < conv.turns.length; k++) {
+    const prevT = conv.turns[k - 1];
+    const t = conv.turns[k];
+    const denied = new Set(prevT.results.filter((r) => r.read && r.read.denial).map((r) => r.read.fileKey));
+    if (denied.size === 0 || t.calls.length === 0) continue;
+    const retryOnly = t.calls.every((c) => READ_TOOLS.has(c.name) &&
+      denied.has(normalizeTargetPath(c.args.Path || c.args.AbsolutePath || '')));
+    if (retryOnly) push('1c', t, -t.input, -t.cacheRead, -t.output);
+  }
+
+  conv.events = events;
+  conv.hasHookDenial = Boolean(conv.hasHookDenial) || events.some((e) => e.tier === '1a' || e.tier === '1c');
+  return conv;
+}
+
+// ---------------------------------------------------------------------------
+// Tree-level: root linking, 1d, 1e, Tier 2
+
+// Cycle-safe BFS from parent -> children maps. Returns [{rootId, members}].
+function buildTrees(convIds, childMap) {
+  const ids = [...new Set(convIds)];
+  const hasParent = new Set();
+  for (const [p, kids] of childMap) {
+    for (const c of kids) if (c !== p && ids.includes(c)) hasParent.add(c);
+  }
+  const assigned = new Set();
+  const trees = [];
+  const walk = (rootId) => {
+    const members = [];
+    const parentOf = {};
+    const queue = [rootId];
+    const visited = new Set([rootId]);
+    while (queue.length) {
+      const cur = queue.shift();
+      members.push(cur);
+      assigned.add(cur);
+      for (const c of childMap.get(cur) || []) {
+        if (visited.has(c) || assigned.has(c) || !ids.includes(c)) continue;
+        visited.add(c);
+        parentOf[c] = cur;
+        queue.push(c);
+      }
+    }
+    trees.push({ rootId, members, parentOf });
+  };
+  for (const id of ids) if (!hasParent.has(id) && !assigned.has(id)) walk(id);
+  for (const id of ids) if (!assigned.has(id)) walk(id); // pure cycles
+  return trees;
+}
+
+// 1d header shedding for a lean subagent conversation.
+function headerSheddingEvents(child, parentTurn1Ctx, baselines) {
+  if (!child || !baselines) return [];
+  const H = child.subType === 'lean-auditor' ? baselines.research
+    : child.subType === 'lean-worker' ? baselines.self : null;
+  if (!(num(H, 0) > 0)) return [];
+  const bench = parentTurn1Ctx > 0 ? Math.min(parentTurn1Ctx, H) : H;
+  const save = Math.max(0, bench - child.turn1Ctx);
+  if (save <= 0) return [];
+  return child.turns.map((t, k) => ({
+    convId: child.convId, tier: '1d', tsMs: t.tsMs, turnIdx: t.idx,
+    uncached: k === 0 ? save : 0, cached: k === 0 ? 0 : save, retryOutput: 0,
+  }));
+}
+
+// 1e cold-coordinator over-delegation penalty (negative savings).
+// INFERRED cost model: inlineCarryCost = sum over subagent turns of
+// (coord context before first spawn + cumulative raw read tokens so far);
+// handoffTurnCost = ctx of coordinator turns that invoked subagents.
+function overDelegationEvents(root, subs, bpt = DEFAULT_BYTES_PER_TOKEN) {
+  if (!root || !subs || subs.length === 0) return [];
+  if (root.userPrompts !== 1 || !(root.turn1Ctx < COLD_CTX_LIMIT)) return [];
+  const all = [root, ...subs];
+  const readBytes = all.reduce((s, c) => s + c.readBytesTotal, 0);
+  if (!(readBytes < COLD_READ_BYTES) || !(readBytes / bpt < COLD_READ_TOKENS)) return [];
+  const subTurns = [];
+  for (const s of subs) for (const t of s.turns) subTurns.push({ conv: s, t });
+  if (subTurns.length === 0) return [];
+  const subCumCtx = subTurns.reduce((s, x) => s + x.t.ctx, 0);
+  const spawnTurns = root.turns.filter((t) => t.calls.some((c) => /subagent/i.test(c.name)));
+  const handoffTurnCost = spawnTurns.reduce((s, t) => s + t.ctx, 0);
+  const baseCtx = spawnTurns.length ? spawnTurns[0].ctx : root.turn1Ctx;
+  let inlineCarryCost = 0;
+  let carried = 0;
+  for (const x of subTurns) {
+    const rb = x.t.results.reduce((s, r) => s + (r.read && r.read.parsed ? r.read.parsed.prefixedBodyBytes : 0), 0);
+    inlineCarryCost += baseCtx + carried;
+    carried += Math.ceil(rb / bpt);
+  }
+  const excess = subCumCtx + handoffTurnCost - inlineCarryCost;
+  if (!(excess > 0)) return [];
+  const per = excess / subTurns.length;
+  return subTurns.map((x, i) => ({
+    convId: x.conv.convId, tier: '1e', tsMs: x.t.tsMs, turnIdx: x.t.idx,
+    uncached: i === 0 ? -Math.round(per) : 0, cached: i === 0 ? 0 : -Math.round(per), retryOutput: 0,
+  }));
+}
+
+function isLeanSubType(subType) {
+  return subType === 'lean-worker' || subType === 'lean-auditor';
+}
+
+function isTier2Eligible(tree) {
+  if (!tree || !tree.hasLeanSubagent) return false;
+  if (!(num(tree.turnCount, 0) >= TIER2_MIN_TURNS)) return false;
+  const rootPeak = num(tree.coordPeakCtx ?? tree.rootPeakCtx, 0);
+  const cumCtx = num(tree.actualCtx ?? tree.sumUncachedPlusCached, 0);
+  return num(tree.peakCtx, 0) >= COLD_CTX_LIMIT || rootPeak >= COLD_CTX_LIMIT || cumCtx >= TIER2_MIN_CUM_CTX;
+}
+
+function inputActualForTurns(turns, tree, mode, cachedWeight = MODE1_WEIGHTS.cached) {
+  if (Array.isArray(turns)) {
+    let inp = 0;
+    let cac = 0;
+    for (const u of turns) {
+      inp += num(u && u.input, 0);
+      cac += num(u && u.cacheRead, 0);
+    }
+    if (mode === 1) return inp * MODE1_WEIGHTS.uncached + cac * cachedWeight;
+    if (mode === 2) return inp;
+    if (mode === 3) return inp + cac;
+    return 0;
+  }
+  const inp = num(tree && tree.totalUncachedInput, 0);
+  const cac = num(tree && tree.totalCachedInput, 0);
+  if (inp > 0 || cac > 0) {
+    if (mode === 1) return inp * MODE1_WEIGHTS.uncached + cac * cachedWeight;
+    if (mode === 2) return inp;
+    if (mode === 3) return inp + cac;
+    return 0;
+  }
+  return mode === 3 ? num(tree && tree.actualCtx, 0) : 0;
+}
+
+// Tier 2 calibrated routing estimate. calibration = { savingsRate } in [0,1).
+// Strictly gated to governed lean-delegated trees reaching multi-turn delegation scale.
+function tier2Estimate(tree, calibration, tier1PositiveTreeSavings, mode = 3, cachedWeight = MODE1_WEIGHTS.cached) {
+  if (mode === 4) return 0;
+  const rate = calibration ? num(calibration.savingsRate, 0) : 0;
+  if (!(rate > 0) || !isTier2Eligible(tree)) return 0;
+  const baseInput = (mode === 3 && !Array.isArray(tree.turns) && !(num(tree.totalUncachedInput, 0) + num(tree.totalCachedInput, 0) > 0))
+    ? num(tree.actualCtx, 0)
+    : inputActualForTurns(tree.turns, tree, mode, cachedWeight);
+  const modeled = Math.round(baseInput * rate / Math.max(1e-9, 1 - rate));
+  const t1Pos = tier1PositiveTreeSavings === undefined
+    ? tier1PositiveSavings(tree.events, mode, cachedWeight)
+    : Math.max(0, num(tier1PositiveTreeSavings, 0));
+  return Math.max(0, modeled - t1Pos);
+}
+
+// Mode-consistent Tier 2 for a Stage-2 filtered item { tree, turns, events }.
+function tier2ForFiltered(f, mode = 3, cachedWeight = MODE1_WEIGHTS.cached) {
+  if (!f || !f.tree || mode === 4) return 0;
+  const t = f.tree;
+  if (typeof t.tier2Rate === 'number') {
+    if (!(t.tier2Rate > 0) || !isTier2Eligible(t)) return 0;
+    const turns = Array.isArray(f.turns) ? f.turns : t.turns;
+    const events = Array.isArray(f.events) ? f.events : t.events;
+    const baseInput = inputActualForTurns(turns, t, mode, cachedWeight);
+    const modeled = Math.round(baseInput * t.tier2Rate / Math.max(1e-9, 1 - t.tier2Rate));
+    const t1Pos = tier1PositiveSavings(events, mode, cachedWeight);
+    return Math.max(0, modeled - t1Pos);
+  }
+  return Math.max(0, num(t.tier2, 0));
+}
+
+// Calibrate Tier 2 from ab-summary objects { baselineTokens, governedTokens }.
+// INFERRED field names; any summary missing both fields is ignored.
+function calibrateTier2(summaries) {
+  let base = 0;
+  let gov = 0;
+  for (const s of Array.isArray(summaries) ? summaries : []) {
+    const b = num(s && (s.baselineTokens ?? s.baseline), NaN);
+    const g = num(s && (s.governedTokens ?? s.governed), NaN);
+    if (Number.isFinite(b) && Number.isFinite(g) && b > 0) { base += b; gov += g; }
+  }
+  return base > 0 ? { savingsRate: Math.max(0, (base - gov) / base) } : { savingsRate: 0 };
+}
+
+// Assemble a tree analysis from analyzed conversations.
+// convs: Map convId -> analyzed conv; opts: { baselines: {ide,cli}, envOf(convId), childTypeMap, tier2Calibration, includeTier2 }
+function analyzeTree(tree, convs, opts = {}) {
+  const root = convs.get(tree.rootId);
+  const nodes = tree.members.map((id) => convs.get(id)).filter(Boolean);
+  const subs = nodes.filter((c) => c.convId !== tree.rootId);
+  const memberChildTypes = {};
+  for (const c of nodes) {
+    if (c && c.childTypes && typeof c.childTypes === 'object') {
+      for (const [cid, st] of Object.entries(c.childTypes)) {
+        if (st && !memberChildTypes[cid]) memberChildTypes[cid] = st;
+      }
+    }
+  }
+  const lookupChildType = (cid, parent) => {
+    if (parent && parent.childTypes && parent.childTypes[cid]) return parent.childTypes[cid];
+    if (memberChildTypes[cid]) return memberChildTypes[cid];
+    if (opts.childTypeMap) {
+      return typeof opts.childTypeMap.get === 'function'
+        ? (opts.childTypeMap.get(cid) || null)
+        : (opts.childTypeMap[cid] || null);
+    }
+    return null;
+  };
+  const resolvedSubs = subs.map((s0) => {
+    const parent = convs.get(tree.parentOf && tree.parentOf[s0.convId]);
+    if (s0.subType) return s0;
+    const st = lookupChildType(s0.convId, parent);
+    return st ? { ...s0, subType: st } : s0;
+  });
+  let events = [];
+  for (const c of nodes) for (const e of c.events || []) events.push(e);
+  for (const s of resolvedSubs) {
+    const parent = convs.get(tree.parentOf && tree.parentOf[s.convId]);
+    const env = typeof opts.envOf === 'function' ? opts.envOf(s.convId) : 'ide';
+    const bl = opts.baselines ? opts.baselines[env] || null : null;
+    for (const e of headerSheddingEvents(s, parent ? parent.turn1Ctx : 0, bl)) events.push(e);
+  }
+  for (const e of overDelegationEvents(root, resolvedSubs, root ? root.bytesPerToken : DEFAULT_BYTES_PER_TOKEN)) events.push(e);
+  const turns = [];
+  for (const c of nodes) for (const t of c.turns) {
+    turns.push({ convId: c.convId, turnIdx: t.idx, tsMs: t.tsMs, input: t.input, cacheRead: t.cacheRead, output: t.output, ctx: t.ctx, isRoot: c.convId === tree.rootId });
+  }
+  const ts = turns.map((t) => t.tsMs).filter(Number.isFinite);
+  const hasLeanSubagent = resolvedSubs.some((s) => isLeanSubType(s.subType)) ||
+    Object.entries(memberChildTypes).some(([cid, st]) => cid !== tree.rootId && isLeanSubType(st));
+  const hasTelemetry = nodes.some((c) => Boolean(c.hasTelemetry) || num(c.telemetryEvents, 0) > 0);
+  const hasHookDenial = nodes.some((c) => Boolean(c.hasHookDenial) ||
+    (Array.isArray(c.reads) && c.reads.some((r) => r && (r.outcome === 'deny_dup' || r.outcome === 'deny_range')))) ||
+    events.some((e) => e && (e.tier === '1a' || e.tier === '1c'));
+  const hasTokenGovernorSystemNotice = nodes.some((c) => Boolean(c.hasTokenGovernorSystemNotice));
+  const isGoverned = Boolean(hasTelemetry || hasLeanSubagent || hasHookDenial || hasTokenGovernorSystemNotice);
+  if (!isGoverned) {
+    events = events.filter((e) => e.tier !== '1b');
+  }
+  const transcriptReadCount = nodes.reduce((s, c) => s + (Array.isArray(c.reads) ? c.reads.length : 0), 0);
+  const totalUncachedInput = turns.reduce((s, t) => s + t.input, 0);
+  const totalCachedInput = turns.reduce((s, t) => s + t.cacheRead, 0);
+  const out = {
+    rootId: tree.rootId,
+    members: tree.members.slice(),
+    project: tree.project || { ...UNASSIGNED },
+    turns,
+    events,
+    turnCount: turns.length,
+    rootTurnCount: root ? root.turns.length : 0,
+    transcriptReadCount,
+    startMs: ts.length ? Math.min(...ts) : NaN,
+    endMs: ts.length ? Math.max(...ts) : NaN,
+    peakCtx: turns.reduce((m, t) => Math.max(m, t.ctx), 0),
+    coordPeakCtx: root ? root.peakCtx : 0,
+    turn1Ctx: root ? root.turn1Ctx : 0,
+    totalUncachedInput,
+    totalCachedInput,
+    actualCtx: totalUncachedInput + totalCachedInput,
+    hasLeanSubagent,
+    hasTelemetry,
+    hasHookDenial,
+    hasTokenGovernorSystemNotice,
+    isGoverned,
+    cohort: opts.cohortOf ? opts.cohortOf(tree) : (root && root.hasTelemetry ? 'v0.2.0' : 'backfill'),
+  };
+  out.durationMs = Number.isFinite(out.startMs) ? out.endMs - out.startMs : 0;
+  const rawRate = (opts.includeTier2 === false || !opts.tier2Calibration) ? 0 : Math.max(0, num(opts.tier2Calibration.savingsRate, 0));
+  out.tier2Rate = isTier2Eligible(out) ? rawRate : 0;
+  const tier1Pos = tier1PositiveSavings(events, 3);
+  out.tier2 = opts.includeTier2 === false ? 0 : tier2Estimate(out, opts.tier2Calibration, tier1Pos, 3);
+  return out;
+}
+
+// Sum of positive Tier-1 events (1a, 1b, 1d) evaluated in the requested mode;
+// negative 1c/1e penalty events never shrink the Tier-1 credit that Tier 2 subtracts.
+function tier1PositiveSavings(events, mode = 3, cachedWeight = MODE1_WEIGHTS.cached) {
+  let s = 0;
+  for (const e of Array.isArray(events) ? events : []) {
+    if (!e || e.tier === '1c' || e.tier === '1e') continue;
+    if (!e.tier && (num(e.uncached) + num(e.cached) <= 0)) continue;
+    s += savedValue(e, mode, cachedWeight);
+  }
+  return Math.max(0, s);
+}
+
+// ---------------------------------------------------------------------------
+// Two-stage filtering + metric modes
+
+function filterTrees(trees, f = {}) {
+  const projects = Array.isArray(f.projects) && f.projects.length ? new Set(f.projects) : null;
+  const stage1 = trees.filter((t) => {
+    if (projects && !projects.has(t.project.projId)) return false;
+    if (f.cohort && f.cohort !== 'all') {
+      if (f.cohort === 'governed') {
+        if (!t.isGoverned) return false;
+      } else if (t.cohort !== f.cohort) {
+        return false;
+      }
+    }
+    if (Number.isFinite(f.minDurationMs) && t.durationMs < f.minDurationMs) return false;
+    if (Number.isFinite(f.maxDurationMs) && t.durationMs > f.maxDurationMs) return false;
+    if (Number.isFinite(f.minTurns) && t.turnCount < f.minTurns) return false;
+    if (Number.isFinite(f.maxTurns) && t.turnCount > f.maxTurns) return false;
+    return true;
+  });
+  const ws = Number.isFinite(f.windowStartMs) ? f.windowStartMs : -Infinity;
+  const we = Number.isFinite(f.windowEndMs) ? f.windowEndMs : Infinity;
+  const inWin = (ms) => Number.isFinite(ms) && ms >= ws && ms <= we;
+  const result = [];
+  for (const t of stage1) {
+    const turns = t.turns.filter((u) => inWin(u.tsMs));
+    if (turns.length === 0) continue;
+    result.push({ tree: t, turns, events: t.events.filter((e) => inWin(e.tsMs)) });
+  }
+  return result;
+}
+
+function savedValue(e, mode, cachedWeight = MODE1_WEIGHTS.cached) {
+  switch (mode) {
+    case 1: return e.uncached * MODE1_WEIGHTS.uncached + e.cached * cachedWeight + (e.retryOutput || 0) * MODE1_WEIGHTS.retryOutput;
+    case 2: return e.uncached;
+    case 3: return e.uncached + e.cached;
+    default: return 0;
+  }
+}
+
+function actualValue(u, mode, cachedWeight = MODE1_WEIGHTS.cached) {
+  switch (mode) {
+    case 1: return u.input * MODE1_WEIGHTS.uncached + u.cacheRead * cachedWeight + u.output * MODE1_WEIGHTS.output;
+    case 2: return u.input;
+    case 3: return u.ctx;
+    default: return 0;
+  }
+}
+
+function guardedRate(netSaved, actual, minTurn1Floor) {
+  return netSaved / Math.max(actual + netSaved, num(minTurn1Floor, 0), 1) * 100;
+}
+
+// Active avoided context per (node, turn): sum of positive context deltas.
+function activeAvoidedByTurn(events) {
+  const m = new Map();
+  for (const e of events) {
+    if (e.tier === '1c' || e.tier === '1e') continue;
+    const k = e.convId + '#' + e.turnIdx;
+    m.set(k, (m.get(k) || 0) + e.uncached + e.cached);
+  }
+  return m;
+}
+
+function peakForTree(turns, events) {
+  const A = activeAvoidedByTurn(events);
+  let actual = 0;
+  let cf = 0;
+  let coordPeak = 0;
+  for (const u of turns) {
+    const a = Math.max(0, A.get(u.convId + '#' + u.turnIdx) || 0);
+    actual = Math.max(actual, u.ctx);
+    cf = Math.max(cf, u.ctx + a);
+    if (u.isRoot) coordPeak = Math.max(coordPeak, u.ctx);
+  }
+  return { deltaPeak: Math.max(0, cf - actual), cfPeak: cf, actualPeak: actual, coordPeak };
+}
+
+// Aggregate Chart 1 for a filtered set. mode in 1..4.
+function aggregate(filtered, mode, opts = {}) {
+  const cw = num(opts.cachedWeight, MODE1_WEIGHTS.cached);
+  if (mode === 4) {
+    let dSum = 0;
+    let cfSum = 0;
+    let coordPeak = 0;
+    for (const f of filtered) {
+      const p = peakForTree(f.turns, f.events);
+      dSum += p.deltaPeak;
+      cfSum += p.cfPeak;
+      coordPeak = Math.max(coordPeak, p.coordPeak);
+    }
+    return { mode, saved: dSum, cfPeak: cfSum, rate: dSum / Math.max(cfSum, 1) * 100, ceilingMargin: PEAK_CEILING - coordPeak };
+  }
+  let saved = 0;
+  let actual = 0;
+  let tier2 = 0;
+  let floor = Infinity;
+  for (const f of filtered) {
+    for (const e of f.events) saved += savedValue(e, mode, cw);
+    for (const u of f.turns) actual += actualValue(u, mode, cw);
+    if (opts.includeTier2) tier2 += tier2ForFiltered(f, mode, cw);
+    if (f.tree.turn1Ctx > 0) floor = Math.min(floor, f.tree.turn1Ctx);
+  }
+  const net = saved + tier2;
+  const minFloor = Number.isFinite(opts.minTurn1Floor) ? opts.minTurn1Floor : (Number.isFinite(floor) ? floor : 0);
+  return { mode, saved: net, verifiedDirect: saved, estimatedRouting: tier2, actual, rate: guardedRate(net, actual, minFloor) };
+}
+
+// ---------------------------------------------------------------------------
+// Bucketed timeseries with MAX_BUCKETS auto-coarsening.
+// points: [{ tsMs, value }]; reduce: 'sum' | 'max'.
+function bucketTimeseries(points, o = {}) {
+  const startMs = num(o.startMs, NaN);
+  const endMs = num(o.endMs, NaN);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) {
+    return { bucketMs: 0, coarsened: false, buckets: [] };
+  }
+  let bucketMs = Math.max(1, Math.floor(num(o.bucketMs, 60000)));
+  const maxB = Math.max(1, Math.floor(num(o.maxBuckets, MAX_BUCKETS)));
+  const span = endMs - startMs + 1;
+  let coarsened = false;
+  if (Math.ceil(span / bucketMs) > maxB) {
+    bucketMs = Math.ceil(span / maxB / bucketMs) * bucketMs;
+    coarsened = true;
+  }
+  const n = Math.max(1, Math.ceil(span / bucketMs));
+  const isMax = o.reduce === 'max';
+  const vals = new Array(n).fill(0);
+  for (const p of Array.isArray(points) ? points : []) {
+    if (!p || !Number.isFinite(p.tsMs) || p.tsMs < startMs || p.tsMs > endMs) continue;
+    const i = Math.min(n - 1, Math.floor((p.tsMs - startMs) / bucketMs));
+    const v = num(p.value);
+    vals[i] = isMax ? Math.max(vals[i], v) : vals[i] + v;
+  }
+  return { bucketMs, coarsened, buckets: vals.map((v, i) => ({ t: startMs + i * bucketMs, value: v })) };
+}
+
+// Chart 2 points for a filtered set (same events as aggregate()).
+function chartPoints(filtered, mode, opts = {}) {
+  const cw = num(opts.cachedWeight, MODE1_WEIGHTS.cached);
+  const pts = [];
+  for (const f of filtered) {
+    if (mode === 4) {
+      const A = activeAvoidedByTurn(f.events);
+      for (const u of f.turns) pts.push({ tsMs: u.tsMs, value: Math.max(0, A.get(u.convId + '#' + u.turnIdx) || 0) });
+    } else {
+      for (const e of f.events) pts.push({ tsMs: e.tsMs, value: savedValue(e, mode, cw) });
+      if (opts.includeTier2) {
+        const t2 = tier2ForFiltered(f, mode, cw);
+        if (t2 > 0 && Array.isArray(f.turns) && f.turns.length > 0) {
+          const validTurns = f.turns.filter((u) => Number.isFinite(u.tsMs));
+          if (validTurns.length > 0) {
+            const totalW = validTurns.reduce((s, u) => s + Math.max(0, num(u.ctx, 0)), 0);
+            let assigned = 0;
+            for (let i = 0; i < validTurns.length; i++) {
+              const u = validTurns[i];
+              const share = i === validTurns.length - 1
+                ? t2 - assigned
+                : t2 * (totalW > 0 ? Math.max(0, num(u.ctx, 0)) / totalW : 1 / validTurns.length);
+              if (i < validTurns.length - 1) assigned += share;
+              pts.push({ tsMs: u.tsMs, value: share });
+            }
+          }
+        }
+      }
+    }
+  }
+  return pts;
+}
+
+module.exports = {
+  PAGE_LINES,
+  PAGE_BYTES,
+  MAX_BUCKETS,
+  DEFAULT_BYTES_PER_TOKEN,
+  DEFAULT_BYTES_PER_LINE,
+  ROLE_MAX_SPAN,
+  ROLE_MAX_BYTES,
+  MODE1_WEIGHTS,
+  TIER2_MIN_TURNS,
+  TIER2_MIN_CUM_CTX,
+  PEAK_CEILING,
+  UNASSIGNED,
+  parseTsMs,
+  stripTimestampHeaders,
+  totalLinePrefixBytes,
+  parseGenericRead,
+  isSaturated,
+  stripErrorWrappers,
+  normalizeDenial,
+  fullPrefixedBytesFor,
+  isEpochBoundary,
+  assignEpochs,
+  estimateBytesPerToken,
+  normalizeTargetPath,
+  baseNameOf,
+  uuidsIn,
+  conversationIdFields,
+  fullyCovered,
+  tier1PositiveSavings,
+  extractConversation,
+  textOnlyTurnPairs,
+  duplicateDeltaTokens,
+  telescopeRangeSlicing,
+  analyzeConversation,
+  buildTrees,
+  headerSheddingEvents,
+  overDelegationEvents,
+  isTier2Eligible,
+  tier2Estimate,
+  tier2ForFiltered,
+  calibrateTier2,
+  analyzeTree,
+  filterTrees,
+  savedValue,
+  actualValue,
+  guardedRate,
+  peakForTree,
+  aggregate,
+  bucketTimeseries,
+  chartPoints,
+};

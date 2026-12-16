@@ -5,7 +5,8 @@ param(
     [switch]$Install,
     [switch]$Uninstall,
     [switch]$InstallClaude,
-    [switch]$UninstallClaude
+    [switch]$UninstallClaude,
+    [switch]$SkipAgy
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,17 +20,21 @@ if ($InstallClaude -and $UninstallClaude) {
 if (($Install -or $InstallClaude) -and ($Uninstall -or $UninstallClaude)) {
     throw 'Do not combine install and uninstall switches in the same invocation.'
 }
+if ($SkipAgy -and ($Install -or $Uninstall)) {
+    throw 'Cannot combine -SkipAgy with -Install or -Uninstall.'
+}
 
 if (-not $Check -and -not $Install -and -not $Uninstall -and -not $InstallClaude -and -not $UninstallClaude) {
     $Check = $true
 }
 
 $RepoRoot = $PSScriptRoot
-$PluginDir = Join-Path $RepoRoot 'plugins\token-governor'
-$ClaudePluginDir = Join-Path $RepoRoot 'plugins\token-governor-claude'
-$TestFile = Join-Path $RepoRoot 'tests\token-governor.test.js'
-$ClaudeTestFile = Join-Path $RepoRoot 'tests\token-governor-claude.test.js'
-$GlobalPluginsDir = Join-Path $HOME '.gemini\config\plugins'
+$PluginDir = Join-Path $RepoRoot 'plugins' 'token-governor'
+$ClaudePluginDir = Join-Path $RepoRoot 'plugins' 'token-governor-claude'
+$TestFile = Join-Path $RepoRoot 'tests' 'token-governor.test.js'
+$ClaudeTestFile = Join-Path $RepoRoot 'tests' 'token-governor-claude.test.js'
+$DashboardTestFile = Join-Path $RepoRoot 'tests' 'dashboard.test.js'
+$GlobalPluginsDir = Join-Path $HOME '.gemini' 'config' 'plugins'
 
 function Resolve-AgyPath {
     param([switch]$Optional)
@@ -37,9 +42,11 @@ function Resolve-AgyPath {
     if ($null -ne $cmd -and $cmd.Source) {
         return $cmd.Source
     }
-    $fallback = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
-    if ($fallback -and (Test-Path -LiteralPath $fallback)) {
-        return $fallback
+    if ($IsWindows -and -not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $fallback = Join-Path $env:LOCALAPPDATA 'agy' 'bin' 'agy.exe'
+        if (Test-Path -LiteralPath $fallback) {
+            return $fallback
+        }
     }
     if ($Optional) {
         return $null
@@ -53,12 +60,13 @@ function Resolve-ClaudePath {
     if ($null -ne $cmd -and $cmd.Source) {
         return $cmd.Source
     }
-    $fallback = Join-Path $HOME '.local\bin\claude.exe'
+    $claudeLeaf = if ($IsWindows) { 'claude.exe' } else { 'claude' }
+    $fallback = Join-Path $HOME '.local' 'bin' $claudeLeaf
     if (Test-Path -LiteralPath $fallback) {
         return $fallback
     }
     if ($Required) {
-        throw 'Could not locate claude CLI on PATH or at ~/.local/bin/claude.exe.'
+        throw "Could not locate claude CLI on PATH or at ~/.local/bin/$claudeLeaf."
     }
     return $null
 }
@@ -95,14 +103,17 @@ function Get-ComponentCount {
 }
 
 function Test-PureAsciiAndCrlf {
-    $files = Get-ChildItem -LiteralPath $RepoRoot -Recurse -File | Where-Object {
-        $rel = $_.FullName.Substring($RepoRoot.Length).TrimStart('\', '/')
-        $rel -notlike '.git\*' -and
+    $rootFull = [System.IO.Path]::GetFullPath($RepoRoot).TrimEnd('\', '/')
+    $files = @(Get-ChildItem -LiteralPath $RepoRoot -Recurse -File -Force | Where-Object {
+        $rel = [System.IO.Path]::GetRelativePath($rootFull, $_.FullName).Replace('\', '/')
+        $rel -ne '.git' -and
+        $rel -notlike '.git/*' -and
+        $rel -notlike '.scratch/*' -and
         $rel -notlike '.scratch*' -and
-        $rel -notlike 'scratch\*' -and
-        $rel -notlike 'node_modules\*' -and
+        $rel -notlike 'scratch/*' -and
+        $rel -notlike 'node_modules/*' -and
         $_.Extension -notin @('.tmp', '.log')
-    }
+    })
 
     foreach ($f in $files) {
         $bytes = [System.IO.File]::ReadAllBytes($f.FullName)
@@ -113,41 +124,54 @@ function Test-PureAsciiAndCrlf {
         }
     }
 
-    $selfPath = Join-Path $RepoRoot 'install.ps1'
-    $selfBytes = [System.IO.File]::ReadAllBytes($selfPath)
-    $crlfCount = 0
-    for ($i = 0; $i -lt $selfBytes.Length; $i++) {
-        if ($selfBytes[$i] -eq 0x0A) {
-            if ($i -eq 0 -or $selfBytes[$i - 1] -ne 0x0D) {
-                throw "Bare LF line ending detected at byte offset $i in $selfPath (CRLF required)."
-            }
-            $crlfCount++
-        } elseif ($selfBytes[$i] -eq 0x0D) {
-            if (($i + 1) -ge $selfBytes.Length -or $selfBytes[$i + 1] -ne 0x0A) {
-                throw "Bare CR line ending detected at byte offset $i in $selfPath (CRLF required)."
+    $ps1Files = @($files | Where-Object { $_.Extension -ieq '.ps1' } | Sort-Object FullName)
+    if ($ps1Files.Count -eq 0) {
+        throw 'No .ps1 files found in repository for CRLF verification.'
+    }
+    $ps1Summaries = [System.Collections.Generic.List[string]]::new()
+    foreach ($ps1 in $ps1Files) {
+        $ps1Bytes = [System.IO.File]::ReadAllBytes($ps1.FullName)
+        $crlfCount = 0
+        for ($i = 0; $i -lt $ps1Bytes.Length; $i++) {
+            if ($ps1Bytes[$i] -eq 0x0A) {
+                if ($i -eq 0 -or $ps1Bytes[$i - 1] -ne 0x0D) {
+                    throw "Bare LF line ending detected at byte offset $i in $($ps1.FullName) (CRLF required)."
+                }
+                $crlfCount++
+            } elseif ($ps1Bytes[$i] -eq 0x0D) {
+                if (($i + 1) -ge $ps1Bytes.Length -or $ps1Bytes[$i + 1] -ne 0x0A) {
+                    throw "Bare CR line ending detected at byte offset $i in $($ps1.FullName) (CRLF required)."
+                }
             }
         }
+        if ($crlfCount -eq 0) {
+            throw "No CRLF line endings found in $($ps1.FullName)."
+        }
+        $ps1Rel = [System.IO.Path]::GetRelativePath($rootFull, $ps1.FullName).Replace('\', '/')
+        $ps1Summaries.Add("$ps1Rel ($crlfCount lines)")
     }
-    if ($crlfCount -eq 0) {
-        throw "No CRLF line endings found in $selfPath."
-    }
-    Write-Host "[OK] Pure ASCII verified across $($files.Count) repository files; install.ps1 uses strict CRLF ($crlfCount lines)."
+    Write-Host "[OK] Pure ASCII verified across $($files.Count) repository files; strict CRLF verified on $($ps1Files.Count) PowerShell script(s): $($ps1Summaries -join ', ')."
 }
 
 function Test-EnvironmentHardening {
-    $userVal = [Environment]::GetEnvironmentVariable('NoDefaultCurrentDirectoryInExePath', 'User')
-    $machineVal = [Environment]::GetEnvironmentVariable('NoDefaultCurrentDirectoryInExePath', 'Machine')
-    if ($userVal -ne '1' -and $machineVal -ne '1') {
-        Write-Warning "NoDefaultCurrentDirectoryInExePath is not set to '1' at User or Machine scope. Remediate with: [Environment]::SetEnvironmentVariable('NoDefaultCurrentDirectoryInExePath', '1', 'User')"
+    if ($IsWindows) {
+        $userVal = [Environment]::GetEnvironmentVariable('NoDefaultCurrentDirectoryInExePath', 'User')
+        $machineVal = [Environment]::GetEnvironmentVariable('NoDefaultCurrentDirectoryInExePath', 'Machine')
+        if ($userVal -ne '1' -and $machineVal -ne '1') {
+            Write-Warning "NoDefaultCurrentDirectoryInExePath is not set to '1' at User or Machine scope. Remediate with: [Environment]::SetEnvironmentVariable('NoDefaultCurrentDirectoryInExePath', '1', 'User')"
+        } else {
+            Write-Host "[OK] NoDefaultCurrentDirectoryInExePath=1 confirmed in persistent Windows environment."
+        }
     } else {
-        Write-Host "[OK] NoDefaultCurrentDirectoryInExePath=1 confirmed in persistent Windows environment."
+        Write-Host "[OK] Non-Windows platform detected; skipping Windows NoDefaultCurrentDirectoryInExePath check."
     }
 
     if (Test-Path -LiteralPath $GlobalPluginsDir) {
         $locks = @(Get-ChildItem -LiteralPath $GlobalPluginsDir -Force -Directory -Filter '.install-*' -ErrorAction SilentlyContinue)
         if ($locks.Count -gt 0) {
             $names = ($locks | ForEach-Object { $_.Name }) -join ', '
-            Write-Warning "Stale plugin staging folder(s) detected in ${GlobalPluginsDir}: $names. Clean up with: Remove-Item -Path `"$HOME\.gemini\config\plugins\.install-*`" -Recurse -Force"
+            $cleanGlob = Join-Path $GlobalPluginsDir '.install-*'
+            Write-Warning "Stale plugin staging folder(s) detected in ${GlobalPluginsDir}: $names. Clean up with: Remove-Item -Path `"$cleanGlob`" -Recurse -Force"
         } else {
             Write-Host "[OK] Zero stale .install-* staging lock directories in $GlobalPluginsDir."
         }
@@ -277,7 +301,7 @@ function Invoke-NativeCommandSeparated {
         $comSpec = if (-not [string]::IsNullOrWhiteSpace($env:ComSpec)) {
             $env:ComSpec
         } elseif (-not [string]::IsNullOrWhiteSpace($env:SystemRoot)) {
-            Join-Path $env:SystemRoot 'System32\cmd.exe'
+            Join-Path $env:SystemRoot 'System32' 'cmd.exe'
         } else {
             'cmd.exe'
         }
@@ -781,25 +805,45 @@ function Invoke-ClaudeValidation {
 }
 
 function Invoke-Checks {
-    param([string]$AgyExe, [string]$ClaudeExe, [hashtable]$NodeInfo)
-    $agyLabel = if ($AgyExe) { $AgyExe } else { 'not found (skipped)' }
+    param([string]$AgyExe, [string]$ClaudeExe, [hashtable]$NodeInfo, [switch]$SkipAgy)
+    $agyLabel = if ($AgyExe) { $AgyExe } elseif ($SkipAgy) { 'skipped (-SkipAgy)' } else { 'not found (skipped)' }
     $claudeLabel = if ($ClaudeExe) { $ClaudeExe } else { 'not found (skipped)' }
     Write-Host "[INFO] Runtime: Node.js v$($NodeInfo.Version), agy CLI: $agyLabel, claude CLI: $claudeLabel"
 
     Test-PureAsciiAndCrlf
     Test-EnvironmentHardening
 
-    foreach ($tf in @($TestFile, $ClaudeTestFile)) {
-        if (-not (Test-Path -LiteralPath $tf)) {
-            throw "Test suite missing at $tf"
+    $testSuites = [System.Collections.Generic.List[string]]::new()
+    foreach ($requiredSuite in @($TestFile, $DashboardTestFile)) {
+        if (-not (Test-Path -LiteralPath $requiredSuite -PathType Leaf)) {
+            throw "Test suite missing at $requiredSuite"
+        }
+        $testSuites.Add($requiredSuite)
+    }
+    if (Test-Path -LiteralPath $ClaudeTestFile -PathType Leaf) {
+        $testSuites.Insert(1, $ClaudeTestFile)
+    }
+    $testsDir = Join-Path $RepoRoot 'tests'
+    if (Test-Path -LiteralPath $testsDir -PathType Container) {
+        $seenSuites = [System.Collections.Generic.HashSet[string]]::new(
+            $(if ($IsWindows) { [System.StringComparer]::OrdinalIgnoreCase } else { [System.StringComparer]::Ordinal })
+        )
+        foreach ($s in $testSuites) {
+            [void]$seenSuites.Add([System.IO.Path]::GetFullPath($s))
+        }
+        foreach ($extra in @(Get-ChildItem -LiteralPath $testsDir -File -Filter '*.test.js' | Sort-Object Name)) {
+            $full = [System.IO.Path]::GetFullPath($extra.FullName)
+            if ($seenSuites.Add($full)) {
+                $testSuites.Add($extra.FullName)
+            }
         }
     }
-    Write-Host "[INFO] Running automated test suites: node --test $TestFile $ClaudeTestFile"
-    & $NodeInfo.Path --test $TestFile $ClaudeTestFile
+    Write-Host "[INFO] Running automated test suites: node --test $($testSuites -join ' ')"
+    & $NodeInfo.Path --test @testSuites
     if ($LASTEXITCODE -ne 0) {
         throw "node --test failed with exit code $LASTEXITCODE."
     }
-    Write-Host "[OK] node --test passed (Antigravity + Claude Code suites)."
+    Write-Host "[OK] node --test passed ($($testSuites.Count) test suites)."
 
     if ($AgyExe) {
         Write-Host "[INFO] Running strict plugin validation: agy plugin validate `"$PluginDir`" --strict --json"
@@ -1104,8 +1148,12 @@ if ($MyInvocation.InvocationName -eq '.') {
 }
 
 $nodeInfo = Resolve-NodePath
-$agyOptional = (-not $Install -and -not $Uninstall -and ($InstallClaude -or $UninstallClaude))
-$agyExe = Resolve-AgyPath -Optional:$agyOptional
+$agyExe = if ($SkipAgy) {
+    $null
+} else {
+    $agyOptional = (-not $Install -and -not $Uninstall -and ($InstallClaude -or $UninstallClaude))
+    Resolve-AgyPath -Optional:$agyOptional
+}
 $claudeExe = Resolve-ClaudePath -Required:($InstallClaude -or $UninstallClaude)
 
 if ($Uninstall -or $UninstallClaude) {
@@ -1127,7 +1175,7 @@ if ($Uninstall -or $UninstallClaude) {
     exit 0
 }
 
-Invoke-Checks -AgyExe $agyExe -ClaudeExe $claudeExe -NodeInfo $nodeInfo
+Invoke-Checks -AgyExe $agyExe -ClaudeExe $claudeExe -NodeInfo $nodeInfo -SkipAgy:$SkipAgy
 
 if ($Install) {
     $manifestObj = Get-Content -LiteralPath (Join-Path $PluginDir 'plugin.json') -Raw | ConvertFrom-Json
@@ -1169,7 +1217,8 @@ if ($Install) {
             Remove-OwnedInstallStagingDir -PluginsRoot $GlobalPluginsDir -InstallOutput $instOut
             Write-Host '[OK] In-place validated plugin file sync completed and owned .install-* staging folder cleaned.'
         } else {
-            Write-Warning "If Windows encountered a transient folder-rename lock, run: Remove-Item -Path `"$HOME\.gemini\config\plugins\.install-*`" -Recurse -Force"
+            $cleanGlob = Join-Path $GlobalPluginsDir '.install-*'
+            Write-Warning "If Windows encountered a transient folder-rename lock, run: Remove-Item -Path `"$cleanGlob`" -Recurse -Force"
             throw "agy plugin install failed (exit $instExit): $instOut"
         }
     } finally {
@@ -1208,7 +1257,7 @@ if ($Install) {
 }
 
 if ($InstallClaude) {
-    $cManifest = Get-Content -LiteralPath (Join-Path $ClaudePluginDir '.claude-plugin\plugin.json') -Raw | ConvertFrom-Json
+    $cManifest = Get-Content -LiteralPath (Join-Path $ClaudePluginDir '.claude-plugin' 'plugin.json') -Raw | ConvertFrom-Json
     $cExpectedVer = [string]$cManifest.version
     Invoke-ClaudePluginInstall -ClaudeExe $claudeExe -MarketplaceRoot $RepoRoot -ExpectedVersion $cExpectedVer
 }

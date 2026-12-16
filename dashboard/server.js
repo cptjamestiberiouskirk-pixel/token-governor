@@ -1,0 +1,1411 @@
+'use strict';
+// Token Governor dashboard: hardened 127.0.0.1 HTTP + SSE server.
+// Zero npm dependencies, Node 22+ CommonJS, pure ASCII.
+
+const crypto = require('crypto');
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
+const engine = require('./savings-engine');
+const { createIndexer } = require('./indexer');
+
+const DEFAULT_PORT = 47821;
+const DEFAULT_MAX_SSE_CLIENTS = 16;
+const DEFAULT_PING_MS = 15000;
+const DEFAULT_VERSION_POLL_MS = 100;
+const MAX_BUCKETS = engine.MAX_BUCKETS;
+const ONE_HOUR_MS = 3600000;
+const ONE_DAY_MS = 86400000;
+const MAX_GATE_HEALTH = 50;
+
+const FIREWALL_COLD_MAX = 60000;
+const FIREWALL_DELEGATE_MIN = 80000;
+const FIREWALL_CEILING = engine.PEAK_CEILING;
+
+const WINDOW_PRESETS = Object.freeze({
+  '15m': 15 * 60000,
+  '1h': ONE_HOUR_MS,
+  '6h': 6 * ONE_HOUR_MS,
+  '24h': ONE_DAY_MS,
+  '7d': 7 * ONE_DAY_MS,
+  '30d': 30 * ONE_DAY_MS,
+});
+
+const BUCKET_PRESETS = Object.freeze({
+  '1m': 60000,
+  '5m': 5 * 60000,
+  '15m': 15 * 60000,
+  '1h': ONE_HOUR_MS,
+  '6h': 6 * ONE_HOUR_MS,
+  '1d': ONE_DAY_MS,
+  '7d': 7 * ONE_DAY_MS,
+});
+
+const BUCKET_STEPS = Object.freeze([
+  60000,
+  5 * 60000,
+  15 * 60000,
+  ONE_HOUR_MS,
+  6 * ONE_HOUR_MS,
+  ONE_DAY_MS,
+  7 * ONE_DAY_MS,
+]);
+
+const STATIC_ASSETS = Object.freeze({
+  '/styles.css': { file: 'styles.css', type: 'text/css; charset=utf-8' },
+  '/app.js': { file: 'app.js', type: 'application/javascript; charset=utf-8' },
+  '/stage-webgl.js': { file: 'stage-webgl.js', type: 'application/javascript; charset=utf-8' },
+});
+
+const CSP_HEADER =
+  "default-src 'none'; script-src 'self'; style-src-elem 'self'; style-src-attr 'unsafe-inline'; " +
+  "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; " +
+  "frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+const SECURITY_HEADERS = Object.freeze({
+  'Content-Security-Policy': CSP_HEADER,
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cache-Control': 'no-store',
+});
+
+const COHORT_ALLOW = new Set(['governed', 'has_reads', 'all', 'cold', 'deep', 'v0.2.0', 'backfill']);
+const DURATION_ALLOW = new Set(['all', 'lt1m', '1to5m', '5to20m', 'gt20m']);
+
+function safeEquals(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const da = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const db = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(da, db);
+}
+
+function parseCookies(cookieHeader) {
+  const out = [];
+  if (typeof cookieHeader !== 'string' || !cookieHeader) return out;
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const name = part.slice(0, eq).trim();
+    if (!name) continue;
+    let value = part.slice(eq + 1).trim();
+    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+      value = value.slice(1, -1);
+    }
+    out.push({ name, value });
+  }
+  return out;
+}
+
+function hasValidSessionCookie(cookieHeader, cookieName, cookieSecret) {
+  for (const entry of parseCookies(cookieHeader)) {
+    if (entry.name === cookieName && safeEquals(entry.value, cookieSecret)) return true;
+  }
+  return false;
+}
+
+function hasValidBearer(authHeader, launchToken) {
+  if (typeof authHeader !== 'string') return false;
+  const m = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  if (!m) return false;
+  return safeEquals(m[1].trim(), launchToken);
+}
+
+function isBlockedFetchSite(req) {
+  const raw = req && req.headers ? req.headers['sec-fetch-site'] : '';
+  const sfs = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return sfs === 'cross-site' || sfs === 'same-site';
+}
+
+function hasSuspiciousRawPath(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.startsWith('/') || rawUrl.startsWith('//')) return true;
+  const q = rawUrl.indexOf('?');
+  const h = rawUrl.indexOf('#');
+  let end = rawUrl.length;
+  if (q >= 0 && q < end) end = q;
+  if (h >= 0 && h < end) end = h;
+  const rawPath = rawUrl.slice(0, end);
+  if (/\\|\0|%00|%2e|%2f|%5c/i.test(rawPath)) return true;
+  if (rawPath.includes('..')) return true;
+  return false;
+}
+
+function cleanZero(n) {
+  if (!Number.isFinite(n)) return 0;
+  return Object.is(n, -0) || Math.abs(n) < 1e-12 ? 0 : n;
+}
+
+function safeProjId(id) {
+  if (typeof id !== 'string') return engine.UNASSIGNED.projId;
+  const s = id.trim();
+  return /^[A-Za-z0-9._-]{1,64}$/.test(s) ? s : engine.UNASSIGNED.projId;
+}
+
+function safeProjName(name) {
+  if (typeof name !== 'string') return engine.UNASSIGNED.projName;
+  const s = name.trim();
+  if (!s) return engine.UNASSIGNED.projName;
+  if (s === engine.UNASSIGNED.projName) return s;
+  if (/[\\:]|^\s*\/|\/[^\s]|^\.\.|\.\.\/|[\x00-\x1f]/.test(s)) {
+    return engine.UNASSIGNED.projName;
+  }
+  return s.slice(0, 80);
+}
+
+function firewallZoneFor(tokens) {
+  const n = Number.isFinite(tokens) ? tokens : 0;
+  if (n >= FIREWALL_CEILING) return 'FIREWALL';
+  if (n >= FIREWALL_DELEGATE_MIN) return 'DELEGATE';
+  if (n >= FIREWALL_COLD_MAX) return 'WARM';
+  return 'COLD';
+}
+
+function snapBucketStep(ms) {
+  const target = Math.max(60000, Math.ceil(Number.isFinite(ms) ? ms : 60000));
+  for (const step of BUCKET_STEPS) {
+    if (step >= target) return step;
+  }
+  const week = BUCKET_STEPS[BUCKET_STEPS.length - 1];
+  return Math.ceil(target / week) * week;
+}
+
+function percentile(sortedAsc, p) {
+  const n = sortedAsc.length;
+  if (n === 0) return 0;
+  if (n === 1) return sortedAsc[0];
+  const idx = (n - 1) * p;
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  if (lo === hi) return sortedAsc[lo];
+  return sortedAsc[lo] + (sortedAsc[hi] - sortedAsc[lo]) * (idx - lo);
+}
+
+function estimateTreeReadCount(tree, convById) {
+  if (Number.isFinite(tree && tree.readCount)) {
+    return Math.max(0, Math.floor(tree.readCount));
+  }
+  const txReads = Number.isFinite(tree && tree.transcriptReadCount)
+    ? Math.max(0, Math.floor(tree.transcriptReadCount))
+    : 0;
+  let telCount = 0;
+  for (const id of Array.isArray(tree && tree.members) ? tree.members : []) {
+    const c = convById.get(id);
+    if (c && Number.isFinite(c.telemetryEvents)) telCount += c.telemetryEvents;
+  }
+  let readEvCount = 0;
+  let anyReadTier = false;
+  for (const e of Array.isArray(tree && tree.events) ? tree.events : []) {
+    if (e.tier === '1a' || e.tier === '1b' || e.tier === '1c') {
+      anyReadTier = true;
+      if (e.tier === '1c' || e.uncached > 0) readEvCount += 1;
+    }
+  }
+  if (anyReadTier && readEvCount === 0) readEvCount = 1;
+  return Math.max(txReads, telCount, readEvCount);
+}
+
+function treeHasReads(tree, convById) {
+  if (Number.isFinite(tree && tree.readCount)) return tree.readCount >= 1;
+  const est = estimateTreeReadCount(tree, convById);
+  if (est >= 1) return true;
+  return Array.isArray(tree && tree.events) && tree.events.length > 0;
+}
+
+function parseQueryParams(searchParams) {
+  const sp = searchParams || new URLSearchParams();
+  const rawMode = Number(sp.get('mode'));
+  const mode = (Number.isInteger(rawMode) && rawMode >= 1 && rawMode <= 4) ? rawMode : 1;
+
+  const rawTier = (sp.get('tier') || '').trim().toLowerCase();
+  const tier = rawTier === 'all' ? 'all' : 'verified';
+
+  const rawCw = (sp.get('cachedWeight') || '').trim();
+  const cachedWeight = rawCw === '0.25' ? 0.25 : 0.1;
+
+  const rawCohort = (sp.get('cohort') || '').trim().toLowerCase();
+  const cohort = COHORT_ALLOW.has(rawCohort) ? rawCohort : 'has_reads';
+
+  const rawDuration = (sp.get('duration') || '').trim().toLowerCase();
+  const duration = DURATION_ALLOW.has(rawDuration) ? rawDuration : 'all';
+
+  const rawDepth = (sp.get('depth') || '').trim().toLowerCase();
+  let depth = 'all';
+  if (rawDepth === 'cold' || rawDepth === '1-5') depth = 'cold';
+  else if (rawDepth === 'deep' || rawDepth === '6+') depth = 'deep';
+
+  const rawProjects = (sp.get('projects') || '').trim();
+  const projects = (!rawProjects || rawProjects.toLowerCase() === 'all')
+    ? []
+    : rawProjects.split(',').map((s) => s.trim()).filter(Boolean);
+
+  const rawWindow = (sp.get('window') || '').trim().toLowerCase();
+  const windowName = (rawWindow === 'all' || Object.prototype.hasOwnProperty.call(WINDOW_PRESETS, rawWindow))
+    ? rawWindow
+    : 'all';
+
+  const rawStartMs = sp.has('startMs') && (sp.get('startMs') || '').trim() !== '' ? sp.get('startMs').trim() : null;
+  const rawEndMs = sp.has('endMs') && (sp.get('endMs') || '').trim() !== '' ? sp.get('endMs').trim() : null;
+  const rawBucket = (sp.get('bucket') || '').trim().toLowerCase();
+  const rawBucketMs = sp.has('bucketMs') && (sp.get('bucketMs') || '').trim() !== '' ? sp.get('bucketMs').trim() : null;
+
+  return {
+    mode,
+    tier,
+    includeTier2: tier === 'all',
+    cachedWeight,
+    cohort,
+    duration,
+    depth,
+    projects,
+    window: windowName,
+    rawStartMs,
+    rawEndMs,
+    rawBucket,
+    rawBucketMs,
+  };
+}
+
+function stage1FilterTrees(trees, convById, params) {
+  const projSet = params.projects.length ? new Set(params.projects) : null;
+  return trees.filter((t) => {
+    const pid = safeProjId(t.project && t.project.projId);
+    if (projSet && !projSet.has(pid)) return false;
+
+    if (params.cohort === 'governed') {
+      if (!t.isGoverned) return false;
+    } else if (params.cohort === 'has_reads') {
+      if (!treeHasReads(t, convById)) return false;
+    } else if (params.cohort === 'cold') {
+      if (!(t.turnCount <= 5)) return false;
+    } else if (params.cohort === 'deep') {
+      if (!(t.turnCount >= 6)) return false;
+    } else if (params.cohort === 'v0.2.0' || params.cohort === 'backfill') {
+      if (t.cohort !== params.cohort) return false;
+    }
+
+    if (params.depth === 'cold' && !(t.turnCount <= 5)) return false;
+    if (params.depth === 'deep' && !(t.turnCount >= 6)) return false;
+
+    const dur = Number.isFinite(t.durationMs) ? t.durationMs : 0;
+    if (params.duration === 'lt1m' && !(dur < 60000)) return false;
+    if (params.duration === '1to5m' && !(dur >= 60000 && dur < 300000)) return false;
+    if (params.duration === '5to20m' && !(dur >= 300000 && dur <= 1200000)) return false;
+    if (params.duration === 'gt20m' && !(dur > 1200000)) return false;
+
+    return true;
+  });
+}
+
+function resolveTimeWindow(params, trees, nowMs) {
+  const safeNow = Math.max(0, Math.floor(Number.isFinite(nowMs) ? nowMs : Date.now()));
+  const maxAllowed = safeNow + ONE_DAY_MS;
+  let minObserved = Infinity;
+  let maxObserved = -Infinity;
+  for (const t of trees) {
+    for (const u of Array.isArray(t.turns) ? t.turns : []) {
+      if (Number.isFinite(u.tsMs)) {
+        if (u.tsMs < minObserved) minObserved = u.tsMs;
+        if (u.tsMs > maxObserved) maxObserved = u.tsMs;
+      }
+    }
+  }
+
+  let startMs;
+  let endMs;
+  if (params.rawStartMs !== null || params.rawEndMs !== null) {
+    const parsedEnd = params.rawEndMs !== null ? Number(params.rawEndMs) : safeNow;
+    const rawEnd = Number.isFinite(parsedEnd) ? parsedEnd : safeNow;
+    endMs = Math.min(maxAllowed, Math.max(0, Math.floor(rawEnd)));
+
+    const fallbackStart = Number.isFinite(minObserved)
+      ? Math.min(endMs, Math.max(0, Math.floor(minObserved)))
+      : Math.max(0, endMs - ONE_HOUR_MS);
+    const parsedStart = params.rawStartMs !== null ? Number(params.rawStartMs) : fallbackStart;
+    const rawStart = Number.isFinite(parsedStart) ? parsedStart : fallbackStart;
+    startMs = Math.min(endMs, Math.max(0, Math.floor(rawStart)));
+  } else if (params.window !== 'all' && Object.prototype.hasOwnProperty.call(WINDOW_PRESETS, params.window)) {
+    endMs = Math.min(maxAllowed, safeNow);
+    startMs = Math.max(0, endMs - WINDOW_PRESETS[params.window]);
+  } else if (Number.isFinite(minObserved)) {
+    const hi = Number.isFinite(maxObserved) ? Math.max(safeNow, maxObserved) : safeNow;
+    endMs = Math.min(maxAllowed, Math.max(0, Math.floor(hi)));
+    startMs = Math.min(endMs, Math.max(0, Math.floor(minObserved)));
+  } else {
+    endMs = safeNow;
+    startMs = Math.max(0, endMs - ONE_HOUR_MS);
+  }
+
+  return { startMs, endMs };
+}
+
+function filterDataset(indexer, params, nowMs) {
+  const allTrees = indexer.getTrees();
+  const convList = indexer.listConversations();
+  const convById = new Map();
+  for (const c of convList) convById.set(c.convId, c);
+  const stage1 = stage1FilterTrees(allTrees, convById, params);
+  const { startMs, endMs } = resolveTimeWindow(params, allTrees, nowMs);
+  const filtered = engine.filterTrees(stage1, { windowStartMs: startMs, windowEndMs: endMs });
+  return { allTrees, convList, convById, filtered, startMs, endMs };
+}
+
+function decomposeEvents(events, mode, cw, tier2Tokens, includeTier2) {
+  let posSum = 0;
+  let penSum = 0;
+  for (const e of events) {
+    const v = engine.savedValue(e, mode, cw);
+    if (e.tier === '1c' || e.tier === '1e') penSum += v;
+    else posSum += v;
+  }
+  const verifiedTokens = cleanZero(posSum >= 0 ? posSum : 0);
+  const negativeTokens = cleanZero(posSum >= 0 ? penSum : penSum + posSum);
+  const calibratedTokens = cleanZero(includeTier2 ? Math.max(0, Number(tier2Tokens) || 0) : 0);
+  const netSavedTokens = cleanZero(verifiedTokens + calibratedTokens + negativeTokens);
+  return { verifiedTokens, calibratedTokens, negativeTokens, netSavedTokens };
+}
+
+function summarizeGroup(groupFiltered, projId, projName, params, convById) {
+  const { mode, cachedWeight, includeTier2 } = params;
+  const agg = engine.aggregate(groupFiltered, mode, { cachedWeight, includeTier2 });
+  let readCount = 0;
+  const perTreeVals = [];
+
+  for (const f of groupFiltered) {
+    readCount += estimateTreeReadCount(f.tree, convById);
+    if (mode === 4) {
+      perTreeVals.push(engine.peakForTree(f.turns, f.events).deltaPeak);
+    } else {
+      let s = 0;
+      for (const e of f.events) s += engine.savedValue(e, mode, cachedWeight);
+      if (includeTier2) s += engine.tier2ForFiltered(f, mode, cachedWeight);
+      perTreeVals.push(s);
+    }
+  }
+  perTreeVals.sort((a, b) => a - b);
+  const p50Tokens = cleanZero(percentile(perTreeVals, 0.5));
+  const p90Tokens = cleanZero(percentile(perTreeVals, 0.9));
+
+  if (mode === 4) {
+    let actualPeakSum = 0;
+    for (const f of groupFiltered) {
+      actualPeakSum += engine.peakForTree(f.turns, f.events).actualPeak;
+    }
+    const saved = cleanZero(agg.saved);
+    return {
+      projId,
+      projName,
+      verifiedTokens: saved,
+      calibratedTokens: 0,
+      negativeTokens: 0,
+      netSavedTokens: saved,
+      actualTokens: cleanZero(actualPeakSum),
+      savingsPct: cleanZero(agg.rate),
+      p50Tokens,
+      p90Tokens,
+      treeCount: groupFiltered.length,
+      readCount,
+    };
+  }
+
+  const allEvents = [];
+  let tier2Sum = 0;
+  for (const f of groupFiltered) {
+    for (const e of f.events) allEvents.push(e);
+    tier2Sum += engine.tier2ForFiltered(f, mode, cachedWeight);
+  }
+  const decomp = decomposeEvents(allEvents, mode, cachedWeight, tier2Sum, includeTier2);
+  return {
+    projId,
+    projName,
+    verifiedTokens: decomp.verifiedTokens,
+    calibratedTokens: decomp.calibratedTokens,
+    negativeTokens: decomp.negativeTokens,
+    netSavedTokens: decomp.netSavedTokens,
+    actualTokens: cleanZero(agg.actual),
+    savingsPct: cleanZero(agg.rate),
+    p50Tokens,
+    p90Tokens,
+    treeCount: groupFiltered.length,
+    readCount,
+  };
+}
+
+function computeLiveContextTokens(allTrees, activeSet) {
+  let maxCtx = 0;
+  for (const t of allTrees) {
+    const isActive = activeSet.has(t.rootId) || (Array.isArray(t.members) && t.members.some((m) => activeSet.has(m)));
+    if (!isActive) continue;
+    let latestTs = -Infinity;
+    let latestTurnIdx = -1;
+    let latestCtx = 0;
+    for (const u of Array.isArray(t.turns) ? t.turns : []) {
+      if (!u.isRoot) continue;
+      const ts = Number.isFinite(u.tsMs) ? u.tsMs : -Infinity;
+      const idx = Number.isFinite(u.turnIdx) ? u.turnIdx : -1;
+      if (ts > latestTs || (ts === latestTs && idx >= latestTurnIdx)) {
+        latestTs = ts;
+        latestTurnIdx = idx;
+        latestCtx = Number.isFinite(u.ctx) ? u.ctx : 0;
+      }
+    }
+    if (latestCtx > maxCtx) maxCtx = latestCtx;
+  }
+  return maxCtx;
+}
+
+function computeMechanismTotals(filtered, params) {
+  const evalMode = params.mode === 4 ? 3 : params.mode;
+  const cw = params.cachedWeight;
+  let t1a = 0;
+  let t1bEnforced = 0;
+  let t1bGuided = 0;
+  let t1d = 0;
+  let t1ce = 0;
+  let t2 = 0;
+  for (const f of filtered) {
+    for (const e of f.events) {
+      const v = engine.savedValue(e, evalMode, cw);
+      if (e.tier === '1a') t1a += v;
+      else if (e.tier === '1b') {
+        if (e.enforced) t1bEnforced += v;
+        else t1bGuided += v;
+      } else if (e.tier === '1d') t1d += v;
+      else if (e.tier === '1c' || e.tier === '1e') t1ce += v;
+    }
+    if (params.includeTier2 && params.mode !== 4) {
+      t2 += engine.tier2ForFiltered(f, evalMode, cw);
+    }
+  }
+  return {
+    t1a: cleanZero(t1a),
+    t1b: cleanZero(t1bEnforced + t1bGuided),
+    t1bEnforced: cleanZero(t1bEnforced),
+    t1bGuided: cleanZero(t1bGuided),
+    t1d: cleanZero(t1d),
+    t2: cleanZero(t2),
+    t1ce: cleanZero(t1ce),
+  };
+}
+
+function buildMechanisms(filtered, params) {
+  const m = computeMechanismTotals(filtered, params);
+  const rows = [
+    { key: '1a', label: 'Duplicate-read blocks', tokens: m.t1a },
+    {
+      key: '1b',
+      label: 'Range slicing',
+      tokens: m.t1b,
+      enforcedTokens: m.t1bEnforced,
+      guidedTokens: m.t1bGuided,
+    },
+    { key: '1d', label: 'Lean subagent header shedding', tokens: m.t1d },
+    { key: '2', label: 'Calibrated routing (local A/B)', tokens: m.t2 },
+    { key: '1c_1e', label: 'Retry tax & over-delegation', tokens: m.t1ce },
+  ];
+  const gross = rows.reduce((s, r) => s + Math.abs(r.tokens), 0);
+  return rows.map((r) => {
+    const out = {
+      key: r.key,
+      label: r.label,
+      tokens: r.tokens,
+      pct: cleanZero(gross > 0 ? (r.tokens / gross) * 100 : 0),
+    };
+    if (r.key === '1b') {
+      out.enforcedTokens = r.enforcedTokens;
+      out.guidedTokens = r.guidedTokens;
+    }
+    return out;
+  });
+}
+
+function buildMechanismsDetailed(filtered, params) {
+  const m = computeMechanismTotals(filtered, params);
+  const rows = [
+    { key: '1a', label: 'Duplicate-read blocks', tokens: m.t1a },
+    { key: '1b_enforced', label: 'Range slicing (hook-enforced)', tokens: m.t1bEnforced },
+    { key: '1b_guided', label: 'Bounded range reads (rule / voluntary)', tokens: m.t1bGuided },
+    { key: '1d', label: 'Lean subagent header shedding', tokens: m.t1d },
+    { key: '2', label: 'Calibrated routing (local A/B)', tokens: m.t2 },
+    { key: '1c_1e', label: 'Retry tax & over-delegation', tokens: m.t1ce },
+  ];
+  const gross = rows.reduce((s, r) => s + Math.abs(r.tokens), 0);
+  return rows.map((r) => ({
+    key: r.key,
+    label: r.label,
+    tokens: r.tokens,
+    pct: cleanZero(gross > 0 ? (r.tokens / gross) * 100 : 0),
+  }));
+}
+
+function buildGateHealth(filtered, params) {
+  const evalMode = params.mode === 4 ? 3 : params.mode;
+  const cw = params.cachedWeight;
+  const alerts = [];
+
+  for (const f of filtered) {
+    const pid = safeProjId(f.tree.project && f.tree.project.projId);
+    const pname = safeProjName(f.tree.project && f.tree.project.projName);
+    const rootId = typeof f.tree.rootId === 'string' ? f.tree.rootId : '';
+
+    let peakRootCtx = 0;
+    let peakRootTs = 0;
+    for (const u of f.turns) {
+      if (!u.isRoot) continue;
+      if (u.ctx >= peakRootCtx) {
+        peakRootCtx = u.ctx;
+        peakRootTs = Number.isFinite(u.tsMs) ? u.tsMs : peakRootTs;
+      }
+    }
+    if (peakRootCtx >= FIREWALL_CEILING) {
+      alerts.push({
+        tsMs: peakRootTs,
+        severity: 'critical',
+        tag: 'FIREWALL',
+        message: 'Coordinator reached ' + Math.round(peakRootCtx) + ' tokens (>= 135K firewall ceiling)',
+        projId: pid,
+        projName: pname,
+        convId: rootId,
+      });
+    } else if (peakRootCtx >= FIREWALL_DELEGATE_MIN) {
+      alerts.push({
+        tsMs: peakRootTs,
+        severity: 'warn',
+        tag: 'DELEGATE',
+        message: 'Coordinator entered delegation zone at ' + Math.round(peakRootCtx) + ' tokens (>= 80K)',
+        projId: pid,
+        projName: pname,
+        convId: rootId,
+      });
+    }
+
+    let overDelTotal = 0;
+    let overDelTs = 0;
+    let overDelConv = rootId;
+    for (const e of f.events) {
+      const ts = Number.isFinite(e.tsMs) ? e.tsMs : 0;
+      const cid = typeof e.convId === 'string' ? e.convId : rootId;
+      if (e.tier === '1c') {
+        const cost = Math.round(Math.abs(engine.savedValue(e, evalMode, cw)));
+        alerts.push({
+          tsMs: ts,
+          severity: 'warn',
+          tag: 'RETRY_TAX',
+          message: 'Hook denial retry cost ' + cost + ' weighted tokens',
+          projId: pid,
+          projName: pname,
+          convId: cid,
+        });
+      } else if (e.tier === '1a' && e.uncached > 0) {
+        alerts.push({
+          tsMs: ts,
+          severity: 'info',
+          tag: 'DENY_DUP',
+          message: 'Blocked duplicate read (' + Math.round(e.uncached) + ' tokens avoided on turn 1)',
+          projId: pid,
+          projName: pname,
+          convId: cid,
+        });
+      } else if (e.tier === '1e') {
+        overDelTotal += engine.savedValue(e, evalMode, cw);
+        if (ts >= overDelTs) {
+          overDelTs = ts;
+          overDelConv = cid;
+        }
+      }
+    }
+    if (overDelTotal < 0) {
+      alerts.push({
+        tsMs: overDelTs,
+        severity: 'warn',
+        tag: 'OVER_DELEGATE',
+        message: 'Cold-coordinator over-delegation penalty (' + Math.round(overDelTotal) + ' weighted tokens)',
+        projId: pid,
+        projName: pname,
+        convId: overDelConv,
+      });
+    }
+  }
+
+  alerts.sort((a, b) => (b.tsMs - a.tsMs) || a.tag.localeCompare(b.tag));
+  return alerts.slice(0, MAX_GATE_HEALTH);
+}
+
+function buildSnapshotPayload(indexer, params, nowMs) {
+  const { allTrees, convList, convById, filtered, startMs, endMs } = filterDataset(indexer, params, nowMs);
+  const activeIds = indexer.getActiveConvIds();
+  const activeSet = new Set(activeIds);
+  const liveContextTokens = computeLiveContextTokens(allTrees, activeSet);
+  const firewallZone = firewallZoneFor(liveContextTokens);
+
+  const overall = summarizeGroup(filtered, '__overall__', 'Overall', params, convById);
+  const mode4Agg = engine.aggregate(filtered, 4, { cachedWeight: params.cachedWeight });
+
+  const byProj = new Map();
+  for (const f of filtered) {
+    const pid = safeProjId(f.tree.project && f.tree.project.projId);
+    const pname = safeProjName(f.tree.project && f.tree.project.projName);
+    if (!byProj.has(pid)) byProj.set(pid, { projId: pid, projName: pname, items: [] });
+    byProj.get(pid).items.push(f);
+  }
+  const projects = [];
+  for (const entry of byProj.values()) {
+    projects.push(summarizeGroup(entry.items, entry.projId, entry.projName, params, convById));
+  }
+  projects.sort((a, b) =>
+    (Math.abs(b.netSavedTokens) - Math.abs(a.netSavedTokens)) ||
+    (b.actualTokens - a.actualTokens) ||
+    a.projName.localeCompare(b.projName));
+
+  const generatedAtMs = Math.floor(Number.isFinite(nowMs) ? nowMs : Date.now());
+  return {
+    generatedAt: new Date(generatedAtMs).toISOString(),
+    generatedAtMs,
+    version: indexer.getVersion(),
+    meta: {
+      mode: params.mode,
+      tier: params.tier,
+      cachedWeight: params.cachedWeight,
+      cohort: params.cohort,
+      duration: params.duration,
+      depth: params.depth,
+      window: params.window,
+      startMs,
+      endMs,
+      firewallZone,
+      liveContextTokens,
+      activeConversations: activeIds.length,
+      governedTrees: allTrees.reduce((s, t) => s + (t && t.isGoverned ? 1 : 0), 0),
+      totalTrees: allTrees.length,
+      totalConversations: convList.length,
+    },
+    kpis: {
+      savingsPct: overall.savingsPct,
+      totalSavedTokens: overall.netSavedTokens,
+      totalActualTokens: overall.actualTokens,
+      p50Tokens: overall.p50Tokens,
+      p90Tokens: overall.p90Tokens,
+      peakSavedTokens: cleanZero(mode4Agg.saved),
+      ceilingMarginTokens: cleanZero(mode4Agg.ceilingMargin),
+    },
+    overall,
+    projects,
+    mechanisms: buildMechanisms(filtered, params),
+    mechanismsDetailed: buildMechanismsDetailed(filtered, params),
+    gateHealth: buildGateHealth(filtered, params),
+  };
+}
+
+function resolveBucketPlan(params, startMs, endMs) {
+  const span = Math.max(1, endMs - startMs + 1);
+  const minForCap = Math.ceil(span / MAX_BUCKETS);
+
+  let explicitReq = null;
+  if (params.rawBucketMs !== null) {
+    const n = Number(params.rawBucketMs);
+    if (Number.isFinite(n) && n > 0) explicitReq = Math.floor(n);
+  } else if (params.rawBucket && Object.prototype.hasOwnProperty.call(BUCKET_PRESETS, params.rawBucket)) {
+    explicitReq = BUCKET_PRESETS[params.rawBucket];
+  }
+
+  if (explicitReq === null) {
+    const autoTarget = Math.max(60000, Math.ceil(span / 120), minForCap);
+    const step = snapBucketStep(autoTarget);
+    return { requestedBucketMs: step, effectiveBucketMs: step, autoCoarsened: false };
+  }
+
+  const requestedBucketMs = Math.max(60000, explicitReq);
+  const needsCoarsen = Math.ceil(span / requestedBucketMs) > MAX_BUCKETS;
+  let effectiveBucketMs;
+  if (needsCoarsen) {
+    effectiveBucketMs = snapBucketStep(Math.max(60000, requestedBucketMs, minForCap));
+  } else {
+    effectiveBucketMs = requestedBucketMs;
+  }
+  const autoCoarsened = effectiveBucketMs > explicitReq;
+  return { requestedBucketMs, effectiveBucketMs, autoCoarsened };
+}
+
+function buildTimeseriesPayload(indexer, params, nowMs) {
+  const { convById, filtered, startMs, endMs } = filterDataset(indexer, params, nowMs);
+  const { requestedBucketMs, effectiveBucketMs, autoCoarsened } = resolveBucketPlan(params, startMs, endMs);
+  const span = Math.max(1, endMs - startMs + 1);
+  const n = Math.max(1, Math.min(MAX_BUCKETS, Math.ceil(span / effectiveBucketMs)));
+
+  const acc = new Array(n);
+  for (let i = 0; i < n; i++) {
+    acc[i] = {
+      tsMs: startMs + i * effectiveBucketMs,
+      posSum: 0,
+      penSum: 0,
+      calibratedTokens: 0,
+      peakSavedTokens: 0,
+      turnCount: 0,
+    };
+  }
+
+  const idxOf = (tsMs) => {
+    const raw = Math.floor((tsMs - startMs) / effectiveBucketMs);
+    if (raw < 0) return 0;
+    if (raw >= n) return n - 1;
+    return raw;
+  };
+
+  for (const f of filtered) {
+    for (const u of f.turns) {
+      if (!Number.isFinite(u.tsMs) || u.tsMs < startMs || u.tsMs > endMs) continue;
+      acc[idxOf(u.tsMs)].turnCount += 1;
+    }
+
+    const peakPts = engine.chartPoints([f], 4, { cachedWeight: params.cachedWeight });
+    for (const pt of peakPts) {
+      if (!Number.isFinite(pt.tsMs) || pt.tsMs < startMs || pt.tsMs > endMs) continue;
+      const b = acc[idxOf(pt.tsMs)];
+      if (pt.value > b.peakSavedTokens) b.peakSavedTokens = pt.value;
+    }
+
+    if (params.mode !== 4) {
+      for (const e of f.events) {
+        if (!Number.isFinite(e.tsMs) || e.tsMs < startMs || e.tsMs > endMs) continue;
+        const v = engine.savedValue(e, params.mode, params.cachedWeight);
+        const b = acc[idxOf(e.tsMs)];
+        if (e.tier === '1c' || e.tier === '1e') b.penSum += v;
+        else b.posSum += v;
+      }
+
+      const t2 = params.includeTier2 ? engine.tier2ForFiltered(f, params.mode, params.cachedWeight) : 0;
+      if (t2 > 0 && f.turns.length > 0) {
+        const validTurns = f.turns.filter((u) => Number.isFinite(u.tsMs) && u.tsMs >= startMs && u.tsMs <= endMs);
+        if (validTurns.length > 0) {
+          const totalW = validTurns.reduce((s, u) => s + Math.max(0, Number(u.ctx) || 0), 0);
+          let assigned = 0;
+          for (let i = 0; i < validTurns.length; i++) {
+            const u = validTurns[i];
+            let share;
+            if (i === validTurns.length - 1) {
+              share = t2 - assigned;
+            } else {
+              const w = totalW > 0 ? Math.max(0, Number(u.ctx) || 0) / totalW : 1 / validTurns.length;
+              share = t2 * w;
+              assigned += share;
+            }
+            acc[idxOf(u.tsMs)].calibratedTokens += share;
+          }
+        }
+      }
+    }
+  }
+
+  let sumSaved = 0;
+  let sumNegative = 0;
+  let sumNet = 0;
+  let sumVerified = 0;
+  let sumCalibrated = 0;
+  let maxPeak = 0;
+  let totalTurns = 0;
+
+  const buckets = acc.map((b) => {
+    totalTurns += b.turnCount;
+    const peak = cleanZero(b.peakSavedTokens);
+    if (peak > maxPeak) maxPeak = peak;
+
+    if (params.mode === 4) {
+      return {
+        tsMs: b.tsMs,
+        savedTokens: peak,
+        negativeTokens: 0,
+        netTokens: peak,
+        verifiedTokens: peak,
+        calibratedTokens: 0,
+        peakSavedTokens: peak,
+        turnCount: b.turnCount,
+      };
+    }
+
+    const verifiedTokens = cleanZero(b.posSum >= 0 ? b.posSum : 0);
+    const negativeTokens = cleanZero(b.posSum >= 0 ? b.penSum : b.penSum + b.posSum);
+    const calibratedTokens = cleanZero(b.calibratedTokens);
+    const savedTokens = cleanZero(verifiedTokens + calibratedTokens);
+    const netTokens = cleanZero(verifiedTokens + calibratedTokens + negativeTokens);
+
+    sumVerified += verifiedTokens;
+    sumNegative += negativeTokens;
+    sumCalibrated += calibratedTokens;
+    sumSaved += savedTokens;
+    sumNet += netTokens;
+
+    return {
+      tsMs: b.tsMs,
+      savedTokens,
+      negativeTokens,
+      netTokens,
+      verifiedTokens,
+      calibratedTokens,
+      peakSavedTokens: peak,
+      turnCount: b.turnCount,
+    };
+  });
+
+  const overall = summarizeGroup(filtered, '__overall__', 'Overall', params, convById);
+  const mode4Agg = engine.aggregate(filtered, 4, { cachedWeight: params.cachedWeight });
+  const generatedAtMs = Math.floor(Number.isFinite(nowMs) ? nowMs : Date.now());
+
+  return {
+    generatedAt: new Date(generatedAtMs).toISOString(),
+    generatedAtMs,
+    version: indexer.getVersion(),
+    mode: params.mode,
+    tier: params.tier,
+    cachedWeight: params.cachedWeight,
+    startMs,
+    endMs,
+    requestedBucketMs,
+    effectiveBucketMs,
+    autoCoarsened,
+    bucketCount: buckets.length,
+    summary: {
+      savedTokens: cleanZero(params.mode === 4 ? mode4Agg.saved : sumSaved),
+      negativeTokens: cleanZero(params.mode === 4 ? 0 : sumNegative),
+      netTokens: cleanZero(params.mode === 4 ? mode4Agg.saved : sumNet),
+      verifiedTokens: cleanZero(params.mode === 4 ? mode4Agg.saved : sumVerified),
+      calibratedTokens: cleanZero(params.mode === 4 ? 0 : sumCalibrated),
+      peakSavedTokens: cleanZero(maxPeak),
+      deltaPeakTokens: cleanZero(mode4Agg.saved),
+      actualTokens: overall.actualTokens,
+      savingsPct: overall.savingsPct,
+      turnCount: totalTurns,
+      treeCount: filtered.length,
+    },
+    buckets,
+  };
+}
+
+function buildProjectsPayload(indexer, nowMs) {
+  const allTrees = indexer.getTrees();
+  const map = new Map();
+  for (const t of allTrees) {
+    const projId = safeProjId(t.project && t.project.projId);
+    const projName = safeProjName(t.project && t.project.projName);
+    const endMs = Number.isFinite(t.endMs) ? Math.floor(t.endMs) : 0;
+    const prev = map.get(projId);
+    if (!prev) {
+      map.set(projId, { projId, projName, treeCount: 1, lastActiveMs: endMs });
+    } else {
+      prev.treeCount += 1;
+      if (endMs > prev.lastActiveMs) prev.lastActiveMs = endMs;
+    }
+  }
+  const projects = [...map.values()].sort((a, b) =>
+    (b.lastActiveMs - a.lastActiveMs) || a.projName.localeCompare(b.projName));
+  const generatedAtMs = Math.floor(Number.isFinite(nowMs) ? nowMs : Date.now());
+  return {
+    generatedAt: new Date(generatedAtMs).toISOString(),
+    generatedAtMs,
+    version: indexer.getVersion(),
+    projects,
+  };
+}
+
+function createDashboardServer(options = {}) {
+  const port = options.port === undefined ? DEFAULT_PORT : Number(options.port);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new RangeError('Invalid port: expected integer 0..65535');
+  }
+  const portFallback = options.portFallback === true;
+  const onFallbackLog = typeof options.onPortFallback === 'function'
+    ? options.onPortFallback
+    : (msg) => { process.stderr.write(msg); };
+  const now = typeof options.now === 'function' ? options.now : () => Date.now();
+  const maxSseClients = Number.isInteger(options.maxSseClients) && options.maxSseClients > 0
+    ? options.maxSseClients
+    : DEFAULT_MAX_SSE_CLIENTS;
+  const pingMs = Number.isFinite(options.pingMs) && options.pingMs > 0
+    ? Math.floor(options.pingMs)
+    : DEFAULT_PING_MS;
+  const versionPollMs = Number.isFinite(options.versionPollMs) && options.versionPollMs > 0
+    ? Math.floor(options.versionPollMs)
+    : DEFAULT_VERSION_POLL_MS;
+  const publicDir = path.resolve(options.publicDir || path.join(__dirname, 'public'));
+  const launchToken = (typeof options.launchToken === 'string' && options.launchToken.length > 0)
+    ? options.launchToken
+    : crypto.randomBytes(24).toString('hex');
+  const cookieSecret = (typeof options.cookieSecret === 'string' && options.cookieSecret.length > 0)
+    ? options.cookieSecret
+    : crypto.randomBytes(24).toString('hex');
+
+  const sseClients = new Set();
+  let pingTimer = null;
+  let versionTimer = null;
+  let boundPort = null;
+  let cookieName = '';
+  let launchUrl = '';
+  let running = false;
+  let stopping = false;
+  let lastBroadcastVersion = -1;
+
+  const externalIndexer = !!options.indexer;
+  const userOnChange = options.indexerOptions && typeof options.indexerOptions.onChange === 'function'
+    ? options.indexerOptions.onChange
+    : null;
+
+  const indexer = externalIndexer
+    ? options.indexer
+    : createIndexer({
+      ...(options.indexerOptions || {}),
+      now,
+      onChange: (ids) => {
+        if (userOnChange) {
+          try { userOnChange(ids); } catch { /* ignore */ }
+        }
+        broadcastUpdate();
+      },
+    });
+
+  function sendJson(res, statusCode, bodyObj, isHead, extraHeaders) {
+    const payload = Buffer.from(JSON.stringify(bodyObj), 'utf8');
+    const headers = {
+      ...SECURITY_HEADERS,
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': String(payload.length),
+      ...(extraHeaders || {}),
+    };
+    res.writeHead(statusCode, headers);
+    if (isHead) res.end();
+    else res.end(payload);
+  }
+
+  function servePublicFile(res, fileName, contentType, isHead, extraHeaders) {
+    const target = path.resolve(publicDir, fileName);
+    if (target !== path.join(publicDir, fileName) || !target.startsWith(publicDir + path.sep)) {
+      return sendJson(res, 404, { error: 'Not found' }, isHead);
+    }
+    let st;
+    try {
+      st = fs.lstatSync(target);
+    } catch {
+      return sendJson(res, 404, { error: 'Asset not found' }, isHead);
+    }
+    if (!st || st.isSymbolicLink() || !st.isFile()) {
+      return sendJson(res, 404, { error: 'Asset not found' }, isHead);
+    }
+    let buf;
+    try {
+      buf = fs.readFileSync(target);
+    } catch {
+      return sendJson(res, 500, { error: 'Failed to read asset' }, isHead);
+    }
+    const headers = {
+      ...SECURITY_HEADERS,
+      'Content-Type': contentType,
+      'Content-Length': String(buf.length),
+      ...(extraHeaders || {}),
+    };
+    res.writeHead(200, headers);
+    if (isHead) res.end();
+    else res.end(buf);
+  }
+
+  function ensureSseTimers() {
+    if (!pingTimer) {
+      pingTimer = setInterval(() => {
+        for (const clientRes of [...sseClients]) {
+          try { clientRes.write(': ping\n\n'); } catch { removeSseClient(clientRes); }
+        }
+      }, pingMs);
+      if (pingTimer.unref) pingTimer.unref();
+    }
+    if (externalIndexer && !versionTimer) {
+      lastBroadcastVersion = indexer.getVersion();
+      versionTimer = setInterval(() => {
+        if (stopping || sseClients.size === 0) return;
+        const cur = indexer.getVersion();
+        if (cur !== lastBroadcastVersion) {
+          broadcastUpdate();
+        }
+      }, versionPollMs);
+      if (versionTimer.unref) versionTimer.unref();
+    }
+  }
+
+  function stopSseTimersIfIdle() {
+    if (sseClients.size > 0) return;
+    if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+    if (versionTimer) { clearInterval(versionTimer); versionTimer = null; }
+  }
+
+  function removeSseClient(res) {
+    if (!sseClients.delete(res)) return;
+    stopSseTimersIfIdle();
+  }
+
+  function broadcastUpdate() {
+    if (stopping) return;
+    const ver = indexer.getVersion();
+    lastBroadcastVersion = ver;
+    if (sseClients.size === 0) return;
+    const data = JSON.stringify({ version: ver, tsMs: Math.floor(now()) });
+    const frame = 'event: update\ndata: ' + data + '\n\n';
+    for (const clientRes of [...sseClients]) {
+      try { clientRes.write(frame); } catch { removeSseClient(clientRes); }
+    }
+  }
+
+  function isAuthorized(req) {
+    return hasValidSessionCookie(req.headers.cookie, cookieName, cookieSecret) ||
+      hasValidBearer(req.headers.authorization, launchToken);
+  }
+
+  function handleSse(req, res, isHead) {
+    if (isHead) {
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Connection': 'keep-alive',
+      });
+      res.end();
+      return;
+    }
+    if (sseClients.size >= maxSseClients) {
+      return sendJson(res, 503, { error: 'Too many SSE clients' }, false);
+    }
+    res.writeHead(200, {
+      ...SECURITY_HEADERS,
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+    res.write(': connected\n\n');
+    sseClients.add(res);
+    ensureSseTimers();
+    const cleanup = () => removeSseClient(res);
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+  }
+
+  function handleRequest(req, res) {
+    const method = req.method || '';
+    const isHead = method === 'HEAD';
+
+    // 1. Strict Host header check (DNS-rebinding guard).
+    const expectedHost = '127.0.0.1:' + boundPort;
+    const rawHost = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
+    if (rawHost !== expectedHost) {
+      return sendJson(res, 403, { error: 'Forbidden host' }, isHead);
+    }
+
+    // 2. Strict HTTP method allowlist.
+    if (method !== 'GET' && method !== 'HEAD') {
+      return sendJson(res, 405, { error: 'Method not allowed' }, false, { Allow: 'GET, HEAD' });
+    }
+
+    // 3. Parse URL safely (reject scheme-relative //host/... paths).
+    const rawUrl = typeof req.url === 'string' ? req.url : '/';
+    if (rawUrl.startsWith('//')) {
+      return sendJson(res, 400, { error: 'Bad request' }, isHead);
+    }
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(rawUrl, 'http://' + expectedHost);
+    } catch {
+      return sendJson(res, 400, { error: 'Bad request' }, isHead);
+    }
+    const pathname = parsedUrl.pathname;
+
+    // 4. Favicon returns 204 with security headers.
+    if (pathname === '/favicon.ico') {
+      res.writeHead(204, { ...SECURITY_HEADERS });
+      res.end();
+      return;
+    }
+
+    // 5. Root HTML entry: bootstrap via ?token= OR F5 reload via cookie/Bearer.
+    if (pathname === '/' && !hasSuspiciousRawPath(rawUrl)) {
+      if (parsedUrl.searchParams.has('token')) {
+        const tokenParam = parsedUrl.searchParams.get('token') || '';
+        const sfm = typeof req.headers['sec-fetch-mode'] === 'string'
+          ? req.headers['sec-fetch-mode'].trim().toLowerCase()
+          : '';
+        if (!safeEquals(tokenParam, launchToken)) {
+          return sendJson(res, 401, { error: 'Invalid launch token' }, isHead);
+        }
+        if (sfm && sfm !== 'navigate') {
+          return sendJson(res, 403, { error: 'Bootstrap requires navigation mode' }, isHead);
+        }
+        const extra = method === 'GET'
+          ? { 'Set-Cookie': cookieName + '=' + cookieSecret + '; HttpOnly; SameSite=Strict; Path=/' }
+          : null;
+        return servePublicFile(res, 'index.html', 'text/html; charset=utf-8', isHead, extra);
+      }
+
+      if (isBlockedFetchSite(req)) {
+        return sendJson(res, 403, { error: 'Cross-site request rejected' }, isHead);
+      }
+      if (!isAuthorized(req)) {
+        return sendJson(res, 401, { error: 'Authentication required' }, isHead);
+      }
+      return servePublicFile(res, 'index.html', 'text/html; charset=utf-8', isHead, null);
+    }
+
+    // 6. All other routes require same-origin/none Sec-Fetch-Site and valid auth.
+    if (isBlockedFetchSite(req)) {
+      return sendJson(res, 403, { error: 'Cross-site request rejected' }, isHead);
+    }
+    if (!isAuthorized(req)) {
+      return sendJson(res, 401, { error: 'Authentication required' }, isHead);
+    }
+
+    // Reject path-traversal attempts before route lookup.
+    if (hasSuspiciousRawPath(rawUrl)) {
+      return sendJson(res, 404, { error: 'Not found' }, isHead);
+    }
+
+    // 7. Strict static asset allowlist.
+    if (Object.prototype.hasOwnProperty.call(STATIC_ASSETS, pathname)) {
+      const asset = STATIC_ASSETS[pathname];
+      return servePublicFile(res, asset.file, asset.type, isHead, null);
+    }
+
+    // 8. API routes.
+    if (pathname === '/api/snapshot') {
+      const params = parseQueryParams(parsedUrl.searchParams);
+      return sendJson(res, 200, buildSnapshotPayload(indexer, params, now()), isHead);
+    }
+    if (pathname === '/api/timeseries') {
+      const params = parseQueryParams(parsedUrl.searchParams);
+      return sendJson(res, 200, buildTimeseriesPayload(indexer, params, now()), isHead);
+    }
+    if (pathname === '/api/projects') {
+      return sendJson(res, 200, buildProjectsPayload(indexer, now()), isHead);
+    }
+    if (pathname === '/api/events') {
+      return handleSse(req, res, isHead);
+    }
+
+    return sendJson(res, 404, { error: 'Not found' }, isHead);
+  }
+
+  const server = http.createServer((req, res) => {
+    try {
+      handleRequest(req, res);
+    } catch {
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: 'Internal server error' }, req.method === 'HEAD');
+      } else {
+        try { res.end(); } catch { /* ignore */ }
+      }
+    }
+  });
+
+  async function start() {
+    if (running) {
+      return { port: boundPort, host: '127.0.0.1', url: launchUrl, cookieName, launchToken };
+    }
+    stopping = false;
+    if (options.startIndexer !== false && indexer && typeof indexer.start === 'function') {
+      if (!indexer.isRunning || !indexer.isRunning()) {
+        await indexer.start();
+      }
+    }
+    lastBroadcastVersion = indexer.getVersion();
+
+    function listenOnce(targetPort) {
+      return new Promise((resolve, reject) => {
+        const onError = (err) => {
+          server.removeListener('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          server.removeListener('error', onError);
+          const addr = server.address();
+          boundPort = addr && typeof addr === 'object' ? addr.port : targetPort;
+          cookieName = 'tg_session_' + boundPort;
+          launchUrl = 'http://127.0.0.1:' + boundPort + '/?token=' + launchToken;
+          running = true;
+          resolve();
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(targetPort, '127.0.0.1');
+      });
+    }
+
+    try {
+      try {
+        await listenOnce(port);
+      } catch (err) {
+        if (portFallback && port !== 0 && err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+          onFallbackLog('[INFO] Port ' + port + ' unavailable (' + err.code + '); falling back to an available local port.\n');
+          await listenOnce(0);
+        } else {
+          throw err;
+        }
+      }
+    } catch (err) {
+      if (!externalIndexer && indexer && typeof indexer.stop === 'function') {
+        try { indexer.stop(); } catch { /* ignore */ }
+      }
+      throw err;
+    }
+
+    return { port: boundPort, host: '127.0.0.1', url: launchUrl, cookieName, launchToken };
+  }
+
+  async function stop() {
+    stopping = true;
+    if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+    if (versionTimer) { clearInterval(versionTimer); versionTimer = null; }
+    for (const clientRes of [...sseClients]) {
+      try { clientRes.end(); } catch { /* ignore */ }
+    }
+    sseClients.clear();
+    if (indexer && typeof indexer.stop === 'function') {
+      try { indexer.stop(); } catch { /* ignore */ }
+    }
+    if (server.listening) {
+      await new Promise((resolve) => {
+        server.close(() => resolve());
+        if (typeof server.closeAllConnections === 'function') {
+          server.closeAllConnections();
+        }
+      });
+    }
+    running = false;
+  }
+
+  return {
+    start,
+    stop,
+    broadcastUpdate,
+    getAddress: () => (running ? { host: '127.0.0.1', port: boundPort } : null),
+    getPort: () => boundPort,
+    getLaunchUrl: () => launchUrl,
+    getCookieName: () => cookieName,
+    getSseCount: () => sseClients.size,
+    isRunning: () => running,
+    server,
+    indexer,
+  };
+}
+
+function parseCliArgs(argv) {
+  const out = {
+    port: DEFAULT_PORT,
+    portExplicit: false,
+    portFallback: false,
+    once: false,
+    noWatch: false,
+    brainRoots: null,
+    telemetryDir: undefined,
+  };
+  let explicitFallbackFlag = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--once') {
+      out.once = true;
+    } else if (arg === '--no-watch') {
+      out.noWatch = true;
+    } else if (arg === '--port-fallback') {
+      explicitFallbackFlag = true;
+    } else if (arg === '--port') {
+      const next = argv[++i];
+      const n = Number(next);
+      if (!Number.isInteger(n) || n < 0 || n > 65535) {
+        throw new RangeError('Invalid --port value: ' + String(next));
+      }
+      out.port = n;
+      out.portExplicit = true;
+    } else if (arg === '--brain-root') {
+      const next = argv[++i];
+      if (typeof next !== 'string' || !next) throw new Error('Missing --brain-root path');
+      if (!out.brainRoots) out.brainRoots = [];
+      out.brainRoots.push(next);
+    } else if (arg === '--telemetry-dir') {
+      const next = argv[++i];
+      if (typeof next !== 'string') throw new Error('Missing --telemetry-dir path');
+      out.telemetryDir = next;
+    } else {
+      throw new Error('Unknown argument: ' + arg);
+    }
+  }
+  out.portFallback = explicitFallbackFlag || !out.portExplicit;
+  return out;
+}
+
+async function runCli(argv = process.argv.slice(2)) {
+  const args = parseCliArgs(argv);
+  const indexerOptions = { watchTelemetry: !args.noWatch && !args.once };
+  if (args.brainRoots) indexerOptions.brainRoots = args.brainRoots;
+  if (args.telemetryDir !== undefined) indexerOptions.telemetryDir = args.telemetryDir;
+
+  if (args.once) {
+    const idx = createIndexer(indexerOptions);
+    try {
+      await idx.start();
+      const params = parseQueryParams(new URLSearchParams());
+      const payload = buildSnapshotPayload(idx, params, Date.now());
+      process.stdout.write(JSON.stringify(payload) + '\n');
+    } finally {
+      idx.stop();
+    }
+    return;
+  }
+
+  const srv = createDashboardServer({
+    port: args.port,
+    portFallback: args.portFallback,
+    indexerOptions,
+  });
+
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    srv.stop().finally(() => process.exit(0));
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+
+  const info = await srv.start();
+  process.stdout.write(JSON.stringify({
+    status: 'listening',
+    port: info.port,
+    url: info.url,
+  }) + '\n');
+}
+
+if (require.main === module) {
+  runCli().catch((err) => {
+    process.stderr.write((err && err.message ? err.message : String(err)) + '\n');
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  DEFAULT_PORT,
+  DEFAULT_MAX_SSE_CLIENTS,
+  DEFAULT_PING_MS,
+  MAX_BUCKETS,
+  BUCKET_STEPS,
+  STATIC_ASSETS,
+  CSP_HEADER,
+  SECURITY_HEADERS,
+  safeEquals,
+  parseCookies,
+  hasValidSessionCookie,
+  hasValidBearer,
+  isBlockedFetchSite,
+  hasSuspiciousRawPath,
+  safeProjId,
+  safeProjName,
+  firewallZoneFor,
+  snapBucketStep,
+  parseQueryParams,
+  buildSnapshotPayload,
+  buildTimeseriesPayload,
+  buildProjectsPayload,
+  createDashboardServer,
+  parseCliArgs,
+  runCli,
+};
