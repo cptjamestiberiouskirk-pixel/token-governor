@@ -2917,3 +2917,83 @@ test('codex round-3 P2 regressions: rolling window refresh while SSE live and no
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('codex round-4 P2 regressions: 1e spawn-time ctx gate, 1c intervening USER_INPUT/compaction guard, and 1b post-denial enforced ordering', () => {
+  // (a) Governed Coordinator starting at 20K on turn 1, growing to 85K before spawning lean-worker (30K turn), emits 0 1e penalty events.
+  const ROOT_WARM = '99999999-0000-4000-8000-000000000061';
+  const SUB_WARM = '99999999-0000-4000-8000-000000000062';
+  const warmRoot = E.analyzeConversation([
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'audit and fix' },
+    planner(1, 10, { input: 20000, output: 80, calls: [readCall('/w/tiny.js', 1, 30)] }),
+    generic(2, 11, listing(1, 30, 30, () => 't'.repeat(30))),
+    planner(3, 20, {
+      input: 5000,
+      cacheRead: 80000,
+      output: 90,
+      calls: [{ name: 'invoke_subagent', args: { Model: 'm', Prompt: 'implement fix', Role: 'worker', TypeName: 'lean-worker' } }],
+    }),
+    generic(4, 21, `Created the following subagent:\n{"conversationId": "${SUB_WARM}"}`),
+    planner(5, 35, { input: 1500, cacheRead: 85000, output: 60 }),
+  ], { convId: ROOT_WARM });
+  const warmSub = E.analyzeConversation([
+    planner(1, 24, { input: 30000, output: 120 }),
+  ], { convId: SUB_WARM, role: 'sub' });
+
+  assert.equal(warmRoot.turn1Ctx, 20000, 'Coordinator started cold at 20K on turn 1');
+  assert.equal(warmRoot.childSpawnCtx[SUB_WARM], 85000, 'childSpawnCtx records 85K spawn-turn context');
+  assert.deepEqual(E.overDelegationEvents(warmRoot, [warmSub]), [], 'delegating after reaching 85K (>= 60K) emits 0 1e events');
+  const warmTree = E.analyzeTree(
+    { rootId: ROOT_WARM, members: [ROOT_WARM, SUB_WARM], parentOf: { [SUB_WARM]: ROOT_WARM } },
+    new Map([[ROOT_WARM, warmRoot], [SUB_WARM, warmSub]]),
+  );
+  assert.equal(warmTree.isGoverned, true);
+  assert.deepEqual(warmTree.events.filter((e) => e.tier === '1e'), [], 'governed tree emits 0 1e penalty events');
+
+  // (b) Denied read_file followed by an intervening USER_INPUT (or compaction boundary) and a bounded read_file of the same file emits 0 1c events.
+  const userInterrupted = E.analyzeConversation([
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'read cancel.js' },
+    planner(1, 10, { input: 4000, output: 50, calls: [readCall('/w/cancel.js')] }),
+    denied(2, 11, rangeMsg('cancel.js', 58000, 1000, 600)),
+    { step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(15), content: 'check lines 1-200 of cancel.js instead' },
+    planner(4, 16, { input: 600, cacheRead: 4000, output: 45, calls: [readCall('/w/cancel.js', 1, 200)] }),
+    generic(5, 17, listing(1, 200, 1000, () => 'c'.repeat(50))),
+  ], { convId: 'c1c-user' });
+  assert.deepEqual(userInterrupted.events.filter((e) => e.tier === '1c'), [], 'intervening USER_INPUT prevents 1c retry attribution');
+
+  const compactInterrupted = E.analyzeConversation([
+    planner(1, 10, { input: 4000, output: 50, calls: [readCall('/w/compact.js')] }),
+    denied(2, 11, rangeMsg('compact.js', 58000, 1000, 600)),
+    { step_index: 3, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', created_at: iso(15), content: '# Resuming from a compaction\nSummary' },
+    planner(4, 16, { input: 600, cacheRead: 2000, output: 45, calls: [readCall('/w/compact.js', 1, 200)] }),
+    generic(5, 17, listing(1, 200, 1000, () => 'c'.repeat(50))),
+  ], { convId: 'c1c-compact' });
+  assert.deepEqual(compactInterrupted.events.filter((e) => e.tier === '1c'), [], 'compaction epoch boundary prevents 1c retry attribution');
+
+  // (c) Voluntary bounded read_file + surviving turn (enforced: false), followed later in the same epoch by an unbounded deny_range
+  //     (with no post-denial bounded read), keeps earlier 1b events enforced: false, and only marks post-denial bounded slice events enforced: true.
+  const preAndDenyNoPost = [
+    planner(1, 10, { input: 10000, calls: [readCall('/w/order.js', 1, 150)] }),
+    generic(2, 11, listing(1, 150, 2000, () => 'o'.repeat(55))),
+    planner(3, 12, { input: 1500, cacheRead: 10000, calls: [readCall('/w/order.js')] }),
+    denied(4, 13, rangeMsg('order.js', 118000, 2000, 600)),
+    planner(5, 14, { input: 1200, cacheRead: 11000 }),
+  ];
+  const noPostConv = E.analyzeConversation(preAndDenyNoPost, { convId: 'c1b-nopost' });
+  const noPost1b = noPostConv.events.filter((e) => e.tier === '1b');
+  assert.equal(noPost1b.length, 2, 'two surviving turns emit two 1b events from voluntary pre-denial read');
+  assert.deepEqual(noPost1b.map((e) => e.enforced), [false, false], 'no post-denial bounded read keeps all 1b events enforced: false');
+
+  const withPostConv = E.analyzeConversation([
+    ...preAndDenyNoPost,
+    planner(6, 15, { input: 900, cacheRead: 12000, calls: [readCall('/w/order.js', 801, 950)] }),
+    generic(7, 16, listing(801, 950, 2000, () => 'o'.repeat(55))),
+    planner(8, 17, { input: 800, cacheRead: 18000 }),
+  ], { convId: 'c1b-withpost' });
+  const withPost1b = withPostConv.events.filter((e) => e.tier === '1b');
+  assert.equal(withPost1b.length, 4);
+  assert.deepEqual(
+    withPost1b.map((e) => e.enforced),
+    [false, false, false, true],
+    'only turns after the post-denial bounded read enters context are marked enforced: true',
+  );
+});

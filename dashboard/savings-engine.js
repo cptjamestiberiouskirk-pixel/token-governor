@@ -260,6 +260,8 @@ function extractConversation(records, opts = {}) {
   const reads = [];
   const childRefs = new Set();
   const childTypes = {};
+  const childSpawnCtx = {};
+  const userInputRecIdxs = [];
   let pending = [];
   let userPrompts = 0;
   let hasTokenGovernorSystemNotice = false;
@@ -267,7 +269,10 @@ function extractConversation(records, opts = {}) {
   for (let i = 0; i < records.length; i++) {
     const rec = records[i];
     if (!rec || typeof rec !== 'object') continue;
-    if (rec.type === 'USER_INPUT') userPrompts += 1;
+    if (rec.type === 'USER_INPUT') {
+      userPrompts += 1;
+      userInputRecIdxs.push(i);
+    }
     if (rec.type === 'SYSTEM_MESSAGE' && typeof rec.content === 'string' && rec.content.includes('[token-governor]')) {
       hasTokenGovernorSystemNotice = true;
     }
@@ -284,6 +289,7 @@ function extractConversation(records, opts = {}) {
         output: num(rec.output_tokens),
         calls: calls.map((c) => ({ name: c && typeof c.name === 'string' ? c.name : '', args: c && c.args && typeof c.args === 'object' ? c.args : {} })),
         results: [],
+        hasSubagentSpawn: false,
       };
       currentTurn.ctx = currentTurn.input + currentTurn.cacheRead;
       turns.push(currentTurn);
@@ -308,10 +314,12 @@ function extractConversation(records, opts = {}) {
       const result = { recIdx: i, name: p.call.name, bytes: resBytes, status: rec.status, read: null };
       p.turn.results.push(result);
       if (rec.status !== 'ERROR' && isInvokeSubagentCall(p.call.name)) {
+        p.turn.hasSubagentSpawn = true;
         const typeName = safeTypeName(p.call.args.TypeName);
         for (const u of conversationIdFields(content)) {
           childRefs.add(u);
           if (typeName && !childTypes[u]) childTypes[u] = typeName;
+          if (!Number.isFinite(childSpawnCtx[u])) childSpawnCtx[u] = p.turn.ctx;
         }
       }
       if (!READ_TOOLS.has(p.call.name)) continue;
@@ -366,7 +374,9 @@ function extractConversation(records, opts = {}) {
     epochs,
     childRefs: [...childRefs],
     childTypes,
+    childSpawnCtx,
     userPrompts,
+    userInputRecIdxs,
     turn1Ctx: turns.length ? turns[0].ctx : 0,
     peakCtx: turns.reduce((m, t) => Math.max(m, t.ctx), 0),
     firstTsMs: tsList.length ? Math.min(...tsList) : NaN,
@@ -595,14 +605,16 @@ function analyzeConversation(records, opts = {}) {
   // 1b telescoping range slicing per (epoch, fileKey).
   const fullBytesByFile = new Map();
   const totalByFile = new Map();
-  const deniedRangeFilesInConv = new Set();
+  const firstDenyRangeRecIdx = new Map();
   for (const r of conv.reads) {
     const k = r.epoch + '|' + r.fileKey;
     if (r.outcome === 'deny_range') {
       if (r.fileKey) {
         fullBytesByFile.set(k, r.denial.fullBytes);
         totalByFile.set(k, r.denial.totalLines);
-        deniedRangeFilesInConv.add(k);
+        if (!firstDenyRangeRecIdx.has(k) || r.recIdx < firstDenyRangeRecIdx.get(k)) {
+          firstDenyRangeRecIdx.set(k, r.recIdx);
+        }
       }
     }
     const fb = telFullBytes.get(r.stepIndex) ?? telFullBytes.get(r.plannerStep);
@@ -634,16 +646,22 @@ function analyzeConversation(records, opts = {}) {
     if (fp.value === null) continue;
     if (!avgBpl && total > 0) avgBpl = fp.value / total;
     const turns = conv.turns.filter((t) => t.epoch === first.epoch && t.recIdx > first.recIdx);
-    const enforced = Boolean(deniedRangeFilesInConv.has(k));
+    const denyRecIdx = firstDenyRangeRecIdx.has(k) ? firstDenyRangeRecIdx.get(k) : Infinity;
     for (const s of telescopeRangeSlicing(fileReads, turns, { fullPrefixedBytes: fp.value, avgBytesPerLine: avgBpl, totalLines: total }, bpt)) {
-      push('1b', conv.turns[s.turnIdx], s.uncached, s.cached, 0, { enforced });
+      const turn = conv.turns[s.turnIdx];
+      const enforced = Number.isFinite(denyRecIdx) &&
+        fileReads.some((r) => r.recIdx > denyRecIdx && r.recIdx < turn.recIdx);
+      push('1b', turn, s.uncached, s.cached, 0, { enforced });
     }
   }
 
   // 1c retry tax.
+  const userInputs = Array.isArray(conv.userInputRecIdxs) ? conv.userInputRecIdxs : [];
   for (let k = 1; k < conv.turns.length; k++) {
     const prevT = conv.turns[k - 1];
     const t = conv.turns[k];
+    if (t.epoch !== prevT.epoch) continue;
+    if (userInputs.some((uIdx) => prevT.recIdx < uIdx && uIdx < t.recIdx)) continue;
     const denied = new Set(prevT.results.filter((r) => r.read && r.read.denial).map((r) => r.read.fileKey));
     if (denied.size === 0 || t.calls.length === 0) continue;
     const retryOnly = t.calls.every((c) => READ_TOOLS.has(c.name) &&
@@ -713,16 +731,31 @@ function headerSheddingEvents(child, parentTurn1Ctx, baselines) {
 function overDelegationEvents(root, subs, bpt = DEFAULT_BYTES_PER_TOKEN) {
   if (!root || !subs || subs.length === 0) return [];
   if (root.userPrompts !== 1 || !(root.turn1Ctx < COLD_CTX_LIMIT)) return [];
+  const rootTurns = Array.isArray(root.turns) ? root.turns : [];
+  const confirmedSpawnTurns = rootTurns.filter((t) => Boolean(t && t.hasSubagentSpawn));
+  const spawnTurns = confirmedSpawnTurns.length > 0
+    ? confirmedSpawnTurns
+    : rootTurns.filter((t) => Array.isArray(t && t.calls) && t.calls.some((c) => isInvokeSubagentCall(c && c.name)));
+  if (spawnTurns.length > 0 && spawnTurns.every((t) => num(t.ctx, 0) >= COLD_CTX_LIMIT)) return [];
+  const childSpawnCtx = root.childSpawnCtx && typeof root.childSpawnCtx === 'object' ? root.childSpawnCtx : null;
+  const fallbackSpawnCtx = spawnTurns.length > 0
+    ? Math.max(...spawnTurns.map((t) => num(t.ctx, 0)))
+    : num(root.turn1Ctx, 0);
+  const coldSubs = subs.filter((s) => {
+    const known = s && childSpawnCtx && Number.isFinite(childSpawnCtx[s.convId]) ? childSpawnCtx[s.convId] : fallbackSpawnCtx;
+    return known < COLD_CTX_LIMIT;
+  });
+  if (coldSubs.length === 0) return [];
   const all = [root, ...subs];
-  const readBytes = all.reduce((s, c) => s + c.readBytesTotal, 0);
+  const readBytes = all.reduce((s, c) => s + num(c && c.readBytesTotal, 0), 0);
   if (!(readBytes < COLD_READ_BYTES) || !(readBytes / bpt < COLD_READ_TOKENS)) return [];
   const subTurns = [];
-  for (const s of subs) for (const t of s.turns) subTurns.push({ conv: s, t });
+  for (const s of coldSubs) for (const t of (s.turns || [])) subTurns.push({ conv: s, t });
   if (subTurns.length === 0) return [];
   const subCumCtx = subTurns.reduce((s, x) => s + x.t.ctx, 0);
-  const spawnTurns = root.turns.filter((t) => t.calls.some((c) => /subagent/i.test(c.name)));
-  const handoffTurnCost = spawnTurns.reduce((s, t) => s + t.ctx, 0);
-  const baseCtx = spawnTurns.length ? spawnTurns[0].ctx : root.turn1Ctx;
+  const coldSpawnTurns = spawnTurns.filter((t) => num(t.ctx, 0) < COLD_CTX_LIMIT);
+  const handoffTurnCost = coldSpawnTurns.reduce((s, t) => s + t.ctx, 0);
+  const baseCtx = coldSpawnTurns.length ? coldSpawnTurns[0].ctx : root.turn1Ctx;
   let inlineCarryCost = 0;
   let carried = 0;
   for (const x of subTurns) {
