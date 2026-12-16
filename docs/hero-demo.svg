@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="558" viewBox="0 0 880 558" role="img" aria-labelledby="title desc" xml:space="preserve">
-<title id="title">Token Governor 0.2.0: Antigravity + Claude Code</title>
-<desc id="desc">Animated terminal session showing Token Governor 0.2.0 (token-governor 0.2.0) across Google Antigravity and Anthropic Claude Code. Step 1 refuses a 68 KB file read without a line range. Step 2 allows lines 1 to 600 and saves its SHA-256 hash. Step 3 skips a repeat read of unchanged lines 1 to 600. Step 4 shows a one-time reminder after passing 80,000 tokens to keep reads small and use lean-worker or lean-auditor. Step 5 runs pwsh -NoProfile -File ./install.ps1 -Check across 38 repository files, 51/51 tests, and strict validation for both hosts.</desc>
+<title id="title">Token Governor 0.3.0: Antigravity + Claude Code</title>
+<desc id="desc">Animated terminal session showing Token Governor 0.3.0 (token-governor 0.3.0) across Google Antigravity and Anthropic Claude Code. Step 1 refuses a 68 KB file read without a line range. Step 2 allows lines 1 to 600 and saves its SHA-256 hash. Step 3 skips a repeat read of unchanged lines 1 to 600. Step 4 shows a one-time reminder after passing 80,000 tokens to keep reads small and use lean-worker or lean-auditor. Step 5 runs pwsh -NoProfile -File ./install.ps1 -Check across pure ASCII repo files, strict CRLF PowerShell scripts, 99 automated tests (Antigravity, Claude Code, and local dashboard), and strict validation for both hosts.</desc>
 <style>
 text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono","DejaVu Sans Mono",monospace;font-size:10.8px;white-space:pre;font-variant-ligatures:none}
 .title{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:12px;font-weight:600;fill:#cbd5e1}
@@ -43,9 +43,9 @@ text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono","D
 <circle cx="20" cy="18" r="5.5" fill="#ef4444" fill-opacity="0.85"/>
 <circle cx="38" cy="18" r="5.5" fill="#f59e0b" fill-opacity="0.85"/>
 <circle cx="56" cy="18" r="5.5" fill="#22c55e" fill-opacity="0.85"/>
-<text class="title" x="392" y="22.5" text-anchor="middle">Token Governor 0.2.0: Antigravity + Claude Code</text>
+<text class="title" x="392" y="22.5" text-anchor="middle">Token Governor 0.3.0: Antigravity + Claude Code</text>
 <rect x="704" y="8" width="162" height="20" rx="5" fill="#172033" stroke="#2b3b54"/>
-<text class="badge" x="785" y="21.5" text-anchor="middle">token-governor 0.2.0</text>
+<text class="badge" x="785" y="21.5" text-anchor="middle">token-governor 0.3.0</text>
 <g class="anim-step r0"><text class="dim" x="18" y="62"># 1. Main session tries to open a 68 KB file without a line range (limit is 32 KB / 600 lines):</text></g>
 <g class="anim-step r1"><text x="18" y="80"><tspan class="dim">PreToolUse  </tspan><tspan class="cmd">read_file / Read</tspan><tspan class="dim">  src/engine.ts (68,420 bytes, 1,840 lines)</tspan></text></g>
 <g class="anim-step r2"><text x="18" y="98"><tspan class="red">deny:</tspan><tspan class="text"> src/engine.ts is 68,420 bytes (1,840 lines). Pass a line range (&lt;= 600 lines via StartLine/EndLine</tspan></text></g>
@@ -61,14 +61,14 @@ text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono","D
 <g class="anim-step r12"><text x="18" y="305"><tspan class="blue">[token-governor]</tspan><tspan class="text"> Session is at ~82,000 tokens (reminder at 80,000). Keep main-session reads small</tspan></text></g>
 <g class="anim-step r13"><text class="text" x="18" y="323">      (&lt;= 600 lines), hand multi-file edits or reviews to lean-worker or lean-auditor (max 2 at once),</text></g>
 <g class="anim-step r14"><text class="text" x="18" y="341">      and do not re-read files after a helper returns its short file:line report.</text></g>
-<g class="anim-step r15"><text class="dim" x="18" y="368"># 5. Run read-only checks for pure ASCII, 51 tests, and both v0.2.0 plugin packages:</text></g>
+<g class="anim-step r15"><text class="dim" x="18" y="368"># 5. Run read-only checks for pure ASCII, CRLF *.ps1, 99 tests, and v0.3.0 bundles:</text></g>
 <g class="anim-step r16"><text x="18" y="386"><tspan class="prompt">$</tspan><tspan class="cmd"> pwsh -NoProfile -File ./install.ps1 -Check</tspan></text></g>
 <g class="cover c16"><rect x="31" y="374" width="832" height="17" fill="#0b1120"/><rect x="31" y="375.5" width="6.5" height="13.5" fill="#e2e8f0"/></g>
-<g class="anim-step r17"><text x="18" y="405"><tspan class="green">[OK]</tspan><tspan class="text"> Pure ASCII verified across 38 repository files; install.ps1 uses strict CRLF (1214 lines).</tspan></text></g>
+<g class="anim-step r17"><text x="18" y="405"><tspan class="green">[OK]</tspan><tspan class="text"> Pure ASCII verified across repo files; strict CRLF on install.ps1 &amp; dashboard.ps1.</tspan></text></g>
 <g class="anim-step r18"><text x="18" y="423"><tspan class="green">[OK]</tspan><tspan class="text"> NoDefaultCurrentDirectoryInExePath=1 confirmed in persistent Windows environment.</tspan></text></g>
-<g class="anim-step r19"><text x="18" y="441"><tspan class="green">[OK]</tspan><tspan class="text"> 51/51 tests passed (22 Antigravity + 29 Claude Code) via node --test.</tspan></text></g>
-<g class="anim-step r20"><text x="18" y="459"><tspan class="green">[OK]</tspan><tspan class="text"> agy plugin validate --strict --json passed for token-governor 0.2.0 (findings=0, agents=2, hooks=1, rules=1).</tspan></text></g>
-<g class="anim-step r21"><text x="18" y="477"><tspan class="green">[OK]</tspan><tspan class="text"> claude plugin validate --strict --json passed for token-governor 0.2.0 (errors=0, hooks=6, agents=2).</tspan></text></g>
+<g class="anim-step r19"><text x="18" y="441"><tspan class="green">[OK]</tspan><tspan class="text"> 99 automated tests passed (Antigravity + Claude Code + dashboard) via node --test.</tspan></text></g>
+<g class="anim-step r20"><text x="18" y="459"><tspan class="green">[OK]</tspan><tspan class="text"> agy plugin validate --strict --json passed for token-governor 0.3.0 (findings=0, agents=2, hooks=1, rules=1).</tspan></text></g>
+<g class="anim-step r21"><text x="18" y="477"><tspan class="green">[OK]</tspan><tspan class="text"> claude plugin validate --strict --json passed for token-governor 0.3.0 (errors=0, hooks=6, agents=2).</tspan></text></g>
 <g class="anim-step r22"><text class="prompt" x="18" y="502">$</text><rect class="cursor" x="31" y="491" width="6.5" height="13.5" fill="#e2e8f0"/></g>
 <g class="prog-wrap">
   <rect x="14" y="551" width="852" height="2" rx="1" fill="#162033"/>

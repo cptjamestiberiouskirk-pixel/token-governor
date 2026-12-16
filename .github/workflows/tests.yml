@@ -34,7 +34,7 @@ jobs:
           node-version: ${{ matrix.node }}
           check-latest: true
 
-      - name: Verify pure ASCII tracked files and strict CRLF on install.ps1
+      - name: Verify pure ASCII tracked files, strict CRLF on *.ps1, and strict LF on *.sh
         run: |
           node -e '
             "use strict";
@@ -60,31 +60,58 @@ jobs:
               }
             }
 
-            const ps1 = fs.readFileSync(path.resolve("install.ps1"));
-            let crlfCount = 0;
-            for (let i = 0; i < ps1.length; i++) {
-              if (ps1[i] === 0x0a) {
-                if (i === 0 || ps1[i - 1] !== 0x0d) {
-                  throw new Error("Bare LF at byte offset " + i + " in install.ps1 (CRLF required).");
+            const ps1Files = files.filter((rel) => rel.toLowerCase().endsWith(".ps1")).sort();
+            if (ps1Files.length === 0) {
+              throw new Error("No tracked .ps1 files found.");
+            }
+            const ps1Summary = [];
+            for (const rel of ps1Files) {
+              const ps1 = fs.readFileSync(path.resolve(rel));
+              let crlfCount = 0;
+              for (let i = 0; i < ps1.length; i++) {
+                if (ps1[i] === 0x0a) {
+                  if (i === 0 || ps1[i - 1] !== 0x0d) {
+                    throw new Error("Bare LF at byte offset " + i + " in " + rel + " (CRLF required).");
+                  }
+                  crlfCount++;
+                } else if (ps1[i] === 0x0d) {
+                  if (i + 1 >= ps1.length || ps1[i + 1] !== 0x0a) {
+                    throw new Error("Bare CR at byte offset " + i + " in " + rel + " (CRLF required).");
+                  }
                 }
-                crlfCount++;
-              } else if (ps1[i] === 0x0d) {
-                if (i + 1 >= ps1.length || ps1[i + 1] !== 0x0a) {
-                  throw new Error("Bare CR at byte offset " + i + " in install.ps1 (CRLF required).");
+              }
+              if (crlfCount === 0) {
+                throw new Error("No CRLF line endings found in " + rel + ".");
+              }
+              ps1Summary.push(rel + " (" + crlfCount + " lines)");
+            }
+
+            const shFiles = files.filter((rel) => rel.toLowerCase().endsWith(".sh")).sort();
+            for (const rel of shFiles) {
+              const sh = fs.readFileSync(path.resolve(rel));
+              for (let i = 0; i < sh.length; i++) {
+                if (sh[i] === 0x0d) {
+                  throw new Error("CR byte at offset " + i + " in " + rel + " (LF required).");
                 }
               }
             }
-            if (crlfCount === 0) {
-              throw new Error("No CRLF line endings found in install.ps1.");
-            }
+
             console.log(
               "[OK] Pure ASCII verified across " +
                 files.length +
-                " tracked files; install.ps1 uses strict CRLF (" +
-                crlfCount +
-                " lines)."
+                " tracked files; strict CRLF on " +
+                ps1Summary.join(", ") +
+                "; strict LF on " +
+                shFiles.length +
+                " shell script(s)."
             );
           '
 
-      - name: Run unit and integration test suite
-        run: node --test tests/token-governor.test.js tests/token-governor-claude.test.js
+      - name: Run unit and integration test suites
+        run: node --test ./tests/token-governor.test.js ./tests/token-governor-claude.test.js ./tests/dashboard.test.js
+
+      - name: Verify dashboard script and assets
+        run: pwsh -NoProfile -File ./dashboard.ps1 -Check
+
+      - name: Run cross-platform installer check (-SkipAgy)
+        run: pwsh -NoProfile -File ./install.ps1 -Check -SkipAgy

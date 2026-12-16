@@ -8,7 +8,7 @@
     {
       "name": "token-governor",
       "source": "./plugins/token-governor-claude",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "description": "Reduces input token use in Claude Code and the Claude Desktop Code tab by reading large text files in line ranges, skipping repeat reads of unchanged files by SHA-256 hash, showing one-time chat size reminders, and using helper subagents without extra MCP tool lists.",
       "author": {
         "name": "Jim Burke"

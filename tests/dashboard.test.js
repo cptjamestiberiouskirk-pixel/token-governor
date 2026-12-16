@@ -1,0 +1,3160 @@
+'use strict';
+// Zero-dependency node --test suite for dashboard/indexer.js and
+// dashboard/savings-engine.js. All fixtures are synthetic; nothing is written
+// outside a temp directory under fs.realpathSync(os.tmpdir()).
+
+process.env.TOKEN_GOVERNOR_TELEMETRY = '0';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { spawn } = require('child_process');
+const fs = require('fs');
+const http = require('http');
+const net = require('net');
+const os = require('os');
+const path = require('path');
+
+const E = require('../dashboard/savings-engine');
+const {
+  createIndexer,
+  defaultTelemetryDir,
+  isSafeLocalPath,
+  localIsSafeLocalPath,
+  MAX_CARRY_BYTES,
+  ACTIVE_WINDOW_MS,
+} = require('../dashboard/indexer');
+const S = require('../dashboard/server');
+
+const TS0 = Date.parse('2026-12-16T02:00:00Z');
+const iso = (sec) => new Date(TS0 + sec * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+const HDR = 'Created At: 2026-12-16T02:00:00Z\nCompleted At: 2026-12-16T02:00:01Z\n';
+
+// Confirmed real read_file format: raw text with Showing lines header and NO
+// trailing newline at the end of the listing.
+function listing(X, Y, T, lineFn) {
+  const lines = [`Showing lines ${X}-${Y} of ${T}`];
+  for (let i = X; i <= Y; i++) lines.push(`${i}: ${lineFn(i)}`);
+  return lines.join('\n');
+}
+function planner(step, sec, o = {}) {
+  return {
+    step_index: step, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(sec),
+    model: 'm', input_tokens: o.input ?? 1000, cache_read_tokens: o.cacheRead ?? 0, output_tokens: o.output ?? 100,
+    thinking: '', tool_calls: o.calls || [],
+  };
+}
+function readCall(p, s, e, bo) {
+  const args = { Path: p };
+  if (s !== undefined) args.StartLine = s;
+  if (e !== undefined) args.EndLine = e;
+  if (bo !== undefined) args.ByteOffset = bo;
+  return { name: 'read_file', args };
+}
+function generic(step, sec, body, extra = {}) {
+  return { step_index: step, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: iso(sec), content: HDR + body, ...extra };
+}
+function denied(step, sec, msg) {
+  const err = 'tool call denied by pre-tool hook: ' + msg;
+  return { step_index: step, source: 'MODEL', type: 'GENERIC', status: 'ERROR', created_at: iso(sec),
+    content: HDR + 'Encountered error in step execution: ' + err, error: err };
+}
+const rangeMsg = (name, bytes, lines, span) =>
+  `${name} is ${bytes} bytes (${lines} lines). Pass both StartLine and EndLine (max ${span}-line span, e.g. StartLine: 1, EndLine: ${span}) `;
+const dupMsg = (name, sha, step) =>
+  `Identical content (${name}, SHA-256 ${sha}, unchanged on disk) is already in active context from step ${step}. Reuse it directly instead of re-reading.`;
+
+// ---------------------------------------------------------------------------
+// GENERIC parsing
+
+test('timestamp header stripping handles repeated pairs and no-newline trailer', () => {
+  const body = 'Showing lines 1-2 of 2\n1: a\n2: b\n(no newline at end of file)';
+  const content = HDR + HDR + 'Created At: x\r\nCompleted At: y\r\n' + body;
+  assert.equal(E.stripTimestampHeaders(content), body);
+  const p = E.parseGenericRead(content, { startLine: 1, endLine: 2 });
+  assert.equal(p.ok, true);
+  assert.equal(p.X_ret, 1);
+  assert.equal(p.Y_ret, 2);
+  assert.equal(p.prefixedBodyBytes, Buffer.byteLength('1: a\n2: b'));
+});
+
+test('single-line Showing lines 1-1 of 1 extracts exact span', () => {
+  const p = E.parseGenericRead(HDR + 'Showing lines 1-1 of 1\n1: hello', { startLine: 1, endLine: 1 });
+  assert.deepEqual([p.X_ret, p.Y_ret, p.returnedLines, p.total], [1, 1, 1, 1]);
+});
+
+test('ByteOffset > 0 mid-line and tail chunks extract exact [X_ret, Y_ret]', () => {
+  const mid = E.parseGenericRead(HDR +
+    'Partial read (lines 10-12 of 500). Showing bytes 2000-2100 of 2100\ntail of ten\n11: foo\n12: bar',
+  { startLine: 10, endLine: 12 });
+  assert.equal(mid.kind, 'partial');
+  assert.equal(mid.startByte, 2000);
+  assert.deepEqual([mid.X_ret, mid.Y_ret, mid.returnedLines], [10, 12, 3]);
+  const tail = E.parseGenericRead(HDR +
+    'Partial read (lines 7-7 of 7). Showing bytes 50000-60000 of 60000\nxyz-no-prefix', { startLine: 7, endLine: 7 });
+  assert.deepEqual([tail.X_ret, tail.Y_ret, tail.returnedLines], [7, 7, 1]);
+  const empty = E.parseGenericRead(HDR + 'Showing lines 1-1 of 0\n', { startLine: 1, endLine: 1 });
+  assert.equal(empty.returnedLines, 0);
+  const wrapped = E.parseGenericRead(HDR + JSON.stringify({ output: 'Showing lines 3-4 of 9\n3: c\n4: d' }), {});
+  assert.deepEqual([wrapped.X_ret, wrapped.Y_ret], [3, 4]);
+});
+
+test('totalLinePrefixBytes closed form matches brute force', () => {
+  for (const n of [0, 1, 9, 10, 99, 100, 101, 999, 1000, 12345]) {
+    let b = 0;
+    for (let i = 1; i <= n; i++) b += Buffer.byteLength(`${i}: `);
+    assert.equal(E.totalLinePrefixBytes(n), b, `n=${n}`);
+  }
+});
+
+test('fullPrefixedBytes precedence (a) range bytes, (b) fullBytes+prefix, (c) proportional', () => {
+  assert.deepEqual(E.fullPrefixedBytesFor({ kind: 'partial', X_req: 1, Y_req: 100, total: 100, rangeBytes: 9000 }), { value: 9000, source: 'a' });
+  assert.deepEqual(E.fullPrefixedBytesFor({ kind: 'showing', X_req: 1, Y_req: 50, total: 100, fullBytes: 5000 }),
+    { value: 5000 + E.totalLinePrefixBytes(100), source: 'b' });
+  assert.deepEqual(E.fullPrefixedBytesFor({ kind: 'showing', total: 1000, prefixedBodyBytes: 3000, returnedLines: 100, roleMaxSpan: 600 }),
+    { value: 30000, source: 'c' });
+  assert.equal(E.fullPrefixedBytesFor({ kind: 'showing', total: 100, prefixedBodyBytes: 3000, returnedLines: 100 }).value, null);
+});
+
+// ---------------------------------------------------------------------------
+// Denial normalization
+
+test('chained tool call denied by pre-tool hook wrappers are stripped (deny_range)', () => {
+  const msg = rangeMsg('implementation_plan.md', 43640, 263, 600);
+  const viaError = E.normalizeDenial(denied(3, 3, msg));
+  assert.equal(viaError.kind, 'deny_range');
+  assert.equal(viaError.fileName, 'implementation_plan.md');
+  assert.deepEqual([viaError.fullBytes, viaError.totalLines, viaError.maxSpan], [43640, 263, 600]);
+  const viaContent = E.normalizeDenial({ type: 'GENERIC', status: 'ERROR',
+    content: HDR + 'Encountered error in step execution: Hook denied tool execution: tool call denied by pre-tool hook: ' + msg });
+  assert.equal(viaContent.kind, 'deny_range');
+  assert.equal(viaContent.denyMsgBytes, Buffer.byteLength(msg.trim()));
+  assert.equal(E.stripErrorWrappers('Encountered error in tool execution:   tool call denied by pre-tool hook: x'), 'x');
+});
+
+test('parenthesized-filename deny_dup matching', () => {
+  const d = E.normalizeDenial(denied(9, 9, dupMsg('notes (v2) (final).md', '0123abcd', 7)));
+  assert.equal(d.kind, 'deny_dup');
+  assert.equal(d.sha8, '0123abcd');
+  assert.equal(d.citedStep, 7);
+  assert.equal(E.normalizeDenial(denied(9, 9, dupMsg('a(b).md', 'deadbeef', 'earlier'))).citedStep, 'earlier');
+  assert.equal(E.normalizeDenial(denied(9, 9, dupMsg('x.md', 'deadbeef', 'in-flight'))).citedStep, 'in-flight');
+});
+
+// ---------------------------------------------------------------------------
+// Epochs
+
+test('CHECKPOINT + SYSTEM compaction guard', () => {
+  const recs = [
+    { type: 'CHECKPOINT', source: 'SYSTEM', content: '# Resuming from a compaction of 3 turns' },
+    { type: 'GENERIC', source: 'MODEL', content: '# Resuming from a compaction' },
+    { type: 'CHECKPOINT', source: 'MODEL', content: '# Resuming from a compaction' },
+    { type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: '# Resuming from a compaction' },
+    { type: 'CHECKPOINT', source: 'SYSTEM', content: 'other' },
+    { type: 'CHECKPOINT', source: 'SYSTEM', content: '# Resuming from a compaction again' },
+  ];
+  assert.deepEqual(recs.map(E.isEpochBoundary), [true, false, false, false, false, true]);
+  assert.deepEqual(E.assignEpochs(recs), [1, 1, 1, 1, 1, 2]);
+});
+
+test('bytesPerToken refinement clamps to [3.2, 4.8] and needs >= 10 pairs', () => {
+  assert.equal(E.estimateBytesPerToken([{ bytes: 100, tokens: 10 }]), 4.0);
+  const many = Array.from({ length: 10 }, () => ({ bytes: 100, tokens: 10 }));
+  assert.equal(E.estimateBytesPerToken(many), 4.8);
+  assert.equal(E.estimateBytesPerToken(many.map(() => ({ bytes: 35, tokens: 10 }))), 3.5);
+});
+
+// ---------------------------------------------------------------------------
+// Tier 1a duplicates
+
+test('Tier 1a text deny_dup compounds: P1 uncached, P>=2 cached, no cross-epoch carry', () => {
+  const body = listing(1, 50, 50, () => 'y'.repeat(40));
+  const B = Buffer.byteLength(body.slice(body.indexOf('\n') + 1));
+  const msg = dupMsg('a.md', '0123abcd', 2);
+  const recs = [
+    planner(1, 1, { calls: [readCall('/w/a.md', 1, 50)] }),
+    generic(2, 2, body),
+    planner(3, 3, { calls: [readCall('/w/a.md', 1, 50)] }),
+    denied(4, 4, msg),
+    planner(5, 5),
+    planner(6, 6),
+    { type: 'CHECKPOINT', source: 'SYSTEM', content: '# Resuming from a compaction', created_at: iso(7) },
+    planner(8, 8),
+  ];
+  const c = E.analyzeConversation(recs, { convId: 'c1' });
+  const ev = c.events.filter((e) => e.tier === '1a');
+  const T = Math.round((B - Buffer.byteLength(msg.trim())) / 4);
+  assert.ok(T > 0);
+  assert.equal(ev.length, 2);
+  assert.deepEqual([ev[0].uncached, ev[0].cached, ev[0].tsMs], [T, 0, Date.parse(iso(5))]);
+  assert.deepEqual([ev[1].uncached, ev[1].cached], [0, T]);
+});
+
+test('binary deny_dup estimates prior read tokens from the observed context jump', () => {
+  const msg = dupMsg('img.png', 'aabbccdd', 2);
+  const recs = [
+    planner(1, 1, { input: 10000, output: 50, calls: [readCall('/w/img.png')] }),
+    generic(2, 2, '[binary image content]'),
+    planner(3, 3, { input: 1000, cacheRead: 10500, output: 50, calls: [readCall('/w/img.png')] }),
+    denied(4, 4, msg),
+    planner(5, 5),
+  ];
+  const c = E.analyzeConversation(recs, { convId: 'b1' });
+  const ev = c.events.filter((e) => e.tier === '1a');
+  const expected = 1450 - Math.ceil(Buffer.byteLength(msg.trim()) / 4);
+  assert.equal(ev.length, 1);
+  assert.equal(ev[0].uncached, expected);
+  // Clamp: an oversized jump is capped at 2048 for images.
+  const big = recs.map((r) => (r.step_index === 3 ? planner(3, 3, { input: 90000, output: 50, calls: [readCall('/w/img.png')] }) : r));
+  assert.equal(E.analyzeConversation(big, {}).events.find((e) => e.tier === '1a').uncached,
+    2048 - Math.ceil(Buffer.byteLength(msg.trim()) / 4));
+});
+
+// ---------------------------------------------------------------------------
+// Tier 1b prefixed-space telescoping
+
+test('800-line subagent read on uneven-density file yields 0 phantom savings', () => {
+  const len = (i) => (i % 10 === 0 ? 200 : 20);
+  let fullBytes = 0;
+  for (let i = 1; i <= 3000; i++) fullBytes += len(i) + 1;
+  const recs = [
+    planner(1, 1, { calls: [readCall('/w/u.txt')] }),
+    denied(2, 2, rangeMsg('u.txt', fullBytes, 3000, 800)),
+    planner(3, 3, { calls: [readCall('/w/u.txt', 1, 800)] }),
+    generic(4, 4, listing(1, 800, 3000, (i) => 'z'.repeat(len(i)))),
+    planner(5, 5),
+    planner(6, 6),
+  ];
+  const c = E.analyzeConversation(recs, { role: 'sub' });
+  const r = c.reads.find((x) => x.outcome === 'read');
+  assert.ok(r.parsed.prefixedBodyBytes < E.PAGE_BYTES);
+  assert.equal(r.parsed.returnedLines, 800);
+  assert.equal(E.isSaturated(r.parsed), true);
+  assert.equal(c.events.filter((e) => e.tier === '1b').length, 0);
+});
+
+test('46,080-prefixed-byte Partial read yields 0 phantom savings', () => {
+  let body = '';
+  for (let i = 1; body.length < 46080 + 200; i++) body += `${i}: ${'q'.repeat(95)}\n`;
+  body = body.slice(0, 46080);
+  const recs = [
+    planner(1, 1, { calls: [readCall('/w/p.txt')] }),
+    denied(2, 2, rangeMsg('p.txt', 200000, 2000, 800)),
+    planner(3, 3, { calls: [readCall('/w/p.txt', 1, 800)] }),
+    generic(4, 4, 'Partial read (lines 1-800 of 2000). Showing bytes 0-46080 of 80000 (truncated)\n' + body),
+    planner(5, 5),
+  ];
+  const c = E.analyzeConversation(recs, { role: 'sub' });
+  const r = c.reads.find((x) => x.outcome === 'read');
+  assert.equal(r.parsed.prefixedBodyBytes, 46080);
+  assert.ok(r.parsed.returnedLines < 800);
+  assert.equal(r.parsed.isByteTruncatedPartial, true);
+  assert.equal(c.events.filter((e) => e.tier === '1b').length, 0);
+});
+
+test('straddling 750..850 single read clamps p_unsat = 1', () => {
+  const reads = [{ recIdx: 1, parsed: { X_ret: 750, Y_ret: 850, returnedLines: 101, prefixedBodyBytes: 6060, startByte: 0, isByteTruncatedPartial: false } }];
+  const out = E.telescopeRangeSlicing(reads, [{ idx: 0, recIdx: 2, tsMs: 0 }], { fullPrefixedBytes: 200000, avgBytesPerLine: 60 }, 4);
+  assert.equal(out[0].pUnsat, 1);
+  assert.equal(out[0].A, Math.round((46080 - 6060) / 4));
+  assert.equal(out[0].uncached, out[0].A);
+  assert.equal(out[0].cached, 0);
+});
+
+test('2-slice 100% file read drops post-read savings to 0 (telescoping conservation, no trailing LF)', () => {
+  const line = () => 'x'.repeat(57);
+  const s1 = listing(1, 500, 1000, line);
+  const s2 = listing(501, 1000, 1000, line);
+  assert.equal(s1.endsWith('\n'), false, 'fixture matches real read_file (no trailing LF)');
+  assert.equal(s2.endsWith('\n'), false, 'fixture matches real read_file (no trailing LF)');
+  // 1000 lines * (57 + 1 LF) = 58000 raw bytes; without trailing LF on each
+  // slice, sum(prefixedBodyBytes) is 2 bytes short of fullPref -> 2/4 = 0.5
+  // would round to 1 phantom token without full-coverage clamping.
+  const fullPref = 58000 + E.totalLinePrefixBytes(1000);
+  const sumSliceBytes = Buffer.byteLength(s1.slice(s1.indexOf('\n') + 1)) +
+    Buffer.byteLength(s2.slice(s2.indexOf('\n') + 1));
+  assert.equal(fullPref - sumSliceBytes, 2);
+  const recs = [
+    planner(1, 1, { calls: [readCall('/w/big.md')] }),
+    denied(2, 2, rangeMsg('big.md', 58000, 1000, 600)),
+    planner(3, 3, { calls: [readCall('/w/big.md', 1, 500)] }),
+    generic(4, 4, s1),
+    planner(5, 5, { calls: [readCall('/w/big.md', 501, 1000)] }),
+    generic(6, 6, s2),
+    planner(7, 7),
+    planner(8, 8),
+  ];
+  const c = E.analyzeConversation(recs, { role: 'coord' });
+  const ev = c.events.filter((e) => e.tier === '1b');
+  assert.equal(ev.length, 2, 'subsequent turn 8 emits zero 1b events once fully covered');
+  assert.ok(ev[0].uncached > 0 && ev[0].cached === 0, 'first slice earns savings');
+  const A1 = ev[0].uncached;
+  assert.deepEqual([ev[1].uncached, ev[1].cached], [-A1, A1]);
+  // Sum of uncached deltas telescopes to final A = 0 with zero rounding remainder.
+  assert.equal(ev.reduce((s, e) => s + e.uncached, 0), 0);
+  // fullyCovered rejects gaps and byte-truncated reads, accepts complete union.
+  assert.equal(E.fullyCovered([
+    { parsed: { X_ret: 1, Y_ret: 499, returnedLines: 499, total: 1000, isByteTruncatedPartial: false, startByte: 0 } },
+    { parsed: { X_ret: 501, Y_ret: 1000, returnedLines: 500, total: 1000, isByteTruncatedPartial: false, startByte: 0 } },
+  ], 1000), false);
+  assert.equal(E.fullyCovered([
+    { parsed: { X_ret: 1, Y_ret: 500, returnedLines: 500, total: 1000, isByteTruncatedPartial: true, startByte: 0 } },
+    { parsed: { X_ret: 501, Y_ret: 1000, returnedLines: 500, total: 1000, isByteTruncatedPartial: false, startByte: 0 } },
+  ], 1000), false);
+});
+
+// ---------------------------------------------------------------------------
+// Tier 1c / 1d / 1e / Tier 2
+
+test('Tier 1c retry tax deducts retry turn tokens at that turn', () => {
+  const recs = [
+    planner(1, 1, { calls: [readCall('/w/r.md')] }),
+    denied(2, 2, rangeMsg('r.md', 50000, 900, 600)),
+    planner(3, 3, { input: 500, cacheRead: 9000, output: 40, calls: [readCall('/w/r.md', 1, 600)] }),
+    generic(4, 4, listing(1, 600, 900, () => 'k'.repeat(50))),
+  ];
+  const ev = E.analyzeConversation(recs, {}).events.filter((e) => e.tier === '1c');
+  assert.equal(ev.length, 1);
+  assert.deepEqual([ev[0].uncached, ev[0].cached, ev[0].retryOutput, ev[0].tsMs], [-500, -9000, -40, Date.parse(iso(3))]);
+});
+
+test('role-matched research vs self baselines for lean-auditor / lean-worker', () => {
+  const mk = (subType, t1) => ({ convId: 's', subType, turn1Ctx: t1, turns: [{ idx: 0, tsMs: 1 }, { idx: 1, tsMs: 2 }] });
+  const bl = { research: 30000, self: 45000 };
+  const aud = E.headerSheddingEvents(mk('lean-auditor', 20000), 50000, bl);
+  assert.deepEqual(aud.map((e) => [e.uncached, e.cached]), [[10000, 0], [0, 10000]]);
+  const wrk = E.headerSheddingEvents(mk('lean-worker', 20000), 50000, bl);
+  assert.equal(wrk[0].uncached, 25000);
+  assert.equal(E.headerSheddingEvents(mk('lean-worker', 20000), 30000, bl)[0].uncached, 10000, 'parent turn1 caps baseline');
+  // CLI: research baseline already lacks MCP schemas -> clamp to 0, no phantom savings.
+  assert.equal(E.headerSheddingEvents(mk('lean-auditor', 20000), 50000, { research: 15000, self: 45000 }).length, 0);
+  assert.equal(E.headerSheddingEvents(mk('other', 20000), 50000, bl).length, 0);
+});
+
+test('Tier 1e cold-coordinator over-delegation emits negative savings', () => {
+  const subId = 'bbbbbbbb-0000-4000-8000-000000000001';
+  const root = E.analyzeConversation([
+    { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'do it' },
+    planner(1, 1, { input: 20000, calls: [{ name: 'invoke_subagent', args: { Model: 'm', Prompt: 'work', Role: 'worker', TypeName: 'lean-worker' } }] }),
+    generic(2, 2, `Created the following subagent:\n{"conversationId": "${subId}"}`),
+    planner(3, 3, { input: 21000 }),
+  ], { convId: 'root' });
+  const sub = E.analyzeConversation([planner(1, 1, { input: 30000 }), planner(2, 2, { input: 30000 }), planner(3, 3, { input: 30000 })],
+    { convId: 'sub', role: 'sub' });
+  const ev = E.overDelegationEvents(root, [sub]);
+  assert.equal(ev.length, 3);
+  assert.ok(ev.every((e) => e.uncached + e.cached <= 0));
+  assert.ok(ev.reduce((s, e) => s + e.uncached + e.cached, 0) < 0);
+  // Warm coordinator (turn1 >= 60K) is never penalized.
+  root.turn1Ctx = 70000;
+  assert.equal(E.overDelegationEvents(root, [sub]).length, 0);
+});
+
+test('child linking reads only GENERIC conversationId and manage_subagents ConversationIds (no Prompt UUIDs, TypeName only)', () => {
+  const DECOY = 'ffffffff-0000-4000-8000-000000000099';
+  const ERR_ID = 'ffffffff-0000-4000-8000-000000000098';
+  const KID1 = 'cccccccc-0000-4000-8000-000000000001';
+  const KID2 = 'cccccccc-0000-4000-8000-000000000002';
+  const KID3 = 'cccccccc-0000-4000-8000-000000000003';
+  const recs = [
+    planner(1, 1, {
+      calls: [
+        { name: 'invoke_subagent', args: { Model: 'm', Prompt: 'ignore decoy ' + DECOY, Role: 'researcher', TypeName: 'lean-auditor' } },
+        { name: 'invoke_subagent', args: { Model: 'm', Prompt: 'no TypeName', Role: 'worker', agent: 'lean-worker' } },
+        { name: 'invoke_subagent', args: { Model: 'm', Prompt: 'fails', Role: 'worker', TypeName: 'lean-worker' } },
+      ],
+    }),
+    generic(2, 2, `Created the following subagent:\n{"conversationId": "${KID1}", "brain": "file:///brain/${KID1}/task.md"}`),
+    generic(3, 3, JSON.stringify({ output: `Created the following subagent:\n{"conversationId": "${KID2}"}` })),
+    generic(4, 4, `Error referencing {"conversationId": "${ERR_ID}"}`, { status: 'ERROR' }),
+    planner(5, 5, {
+      calls: [
+        { name: 'manage_subagents', args: { Action: 'kill', ConversationIds: [KID3, 'not-a-uuid'] } },
+      ],
+    }),
+    generic(6, 6, 'Successfully killed 1 subagent(s).'),
+  ];
+  const c = E.extractConversation(recs, { convId: 'parent' });
+  assert.deepEqual(c.childRefs.slice().sort(), [KID1, KID2, KID3]);
+  assert.equal(c.childRefs.includes(DECOY), false, 'Prompt UUID must not be linked');
+  assert.equal(c.childRefs.includes(ERR_ID), false, 'ERROR invoke_subagent result must not be linked');
+  assert.deepEqual(c.childTypes, { [KID1]: 'lean-auditor' }, 'childTypes maps strictly from args.TypeName');
+});
+
+test('Tier 2 subtracts Tier-1 positive savings only (1c/1e negative deductions never inflate Tier 2)', () => {
+  const tree = { hasLeanSubagent: true, turnCount: 6, peakCtx: 70000, actualCtx: 100000 };
+  assert.equal(E.tier2Estimate(tree, { savingsRate: 0.2 }, 10000), 15000);
+  assert.equal(E.tier2Estimate(tree, { savingsRate: 0.2 }, 30000), 0);
+  assert.equal(E.tier2Estimate({ ...tree, hasLeanSubagent: false }, { savingsRate: 0.2 }, 0), 0, 'non-lean tree gets 0 Tier 2');
+  assert.equal(E.tier2Estimate({ ...tree, turnCount: 5 }, { savingsRate: 0.2 }, 0), 0, 'under 6 turns gets 0 Tier 2');
+  assert.equal(E.tier2Estimate({ hasLeanSubagent: true, turnCount: 6, peakCtx: 40000, actualCtx: 90000 }, { savingsRate: 0.2 }, 0), 0);
+  assert.equal(E.tier2Estimate(tree, null, 0), 0);
+  assert.deepEqual(E.calibrateTier2([{ baselineTokens: 100, governedTokens: 75 }]), { savingsRate: 0.25 });
+
+  // End-to-end analyzeTree check: 1c + 1e negatives must not shrink tier1Pos.
+  const events = [
+    { convId: 'r', tier: '1a', tsMs: TS0, turnIdx: 0, uncached: 5000, cached: 0, retryOutput: 0 },
+    { convId: 'r', tier: '1b', tsMs: TS0 + 1000, turnIdx: 1, uncached: -2000, cached: 5000, retryOutput: 0 },
+    { convId: 'r', tier: '1c', tsMs: TS0 + 2000, turnIdx: 2, uncached: -4000, cached: -2000, retryOutput: -100 },
+    { convId: 's', tier: '1e', tsMs: TS0 + 3000, turnIdx: 0, uncached: -3000, cached: 0, retryOutput: 0 },
+  ];
+  assert.equal(E.tier1PositiveSavings(events), 8000);
+  const rootConv = {
+    convId: 'r', role: 'coord', turn1Ctx: 65000, peakCtx: 65000, userPrompts: 2,
+    bytesPerToken: 4, readBytesTotal: 0, childRefs: ['s'], childTypes: { s: 'lean-worker' },
+    turns: [
+      { idx: 0, tsMs: TS0, input: 65000, cacheRead: 0, output: 100, ctx: 65000, calls: [], results: [] },
+      { idx: 1, tsMs: TS0 + 1000, input: 5000, cacheRead: 10000, output: 100, ctx: 15000, calls: [], results: [] },
+      { idx: 2, tsMs: TS0 + 2000, input: 5000, cacheRead: 5000, output: 100, ctx: 10000, calls: [], results: [] },
+    ],
+    events,
+  };
+  const subConv = {
+    convId: 's', role: 'sub', subType: null, turn1Ctx: 4000, peakCtx: 4000, userPrompts: 0,
+    bytesPerToken: 4, readBytesTotal: 0, childRefs: [], childTypes: {},
+    turns: [
+      { idx: 0, tsMs: TS0 + 2100, input: 4000, cacheRead: 0, output: 50, ctx: 4000, calls: [], results: [] },
+      { idx: 1, tsMs: TS0 + 2200, input: 1000, cacheRead: 2000, output: 50, ctx: 3000, calls: [], results: [] },
+      { idx: 2, tsMs: TS0 + 2300, input: 1000, cacheRead: 2000, output: 50, ctx: 3000, calls: [], results: [] },
+    ],
+    events: [],
+  };
+  const convs = new Map([['r', rootConv], ['s', subConv]]);
+  const cal = { savingsRate: 0.2 };
+  const analyzed = E.analyzeTree({ rootId: 'r', members: ['r', 's'], parentOf: { s: 'r' } }, convs, { tier2Calibration: cal });
+  // actualCtx = 65000 + 15000 + 10000 + 4000 + 3000 + 3000 = 100000;
+  // modeled = round(100000 * 0.2 / 0.8) = 25000; tier1Pos = 8000 (not net -1000) -> 17000.
+  assert.equal(analyzed.tier2, 17000);
+});
+
+test('Mode 1 weights ordinary output at 1.0 in actualValue and retryOutput at 3.0 in savedValue', () => {
+  assert.equal(E.MODE1_WEIGHTS.output, 1.0);
+  assert.equal(E.MODE1_WEIGHTS.retryOutput, 3.0);
+  assert.equal(E.actualValue({ input: 1000, cacheRead: 2000, output: 500, ctx: 3000 }, 1), 1700);
+  assert.equal(E.savedValue({ uncached: -100, cached: -200, retryOutput: -50 }, 1), -270);
+  assert.equal(E.savedValue({ uncached: 400, cached: 1000, retryOutput: 0 }, 1), 500);
+  const f = [{
+    tree: { turn1Ctx: 1000, tier2: 0 },
+    turns: [{ convId: 'x', turnIdx: 0, tsMs: TS0, input: 1000, cacheRead: 2000, output: 500, ctx: 3000, isRoot: true }],
+    events: [{ convId: 'x', tier: '1c', tsMs: TS0, turnIdx: 0, uncached: -100, cached: -200, retryOutput: -50 }],
+  }];
+  const agg = E.aggregate(f, 1);
+  assert.equal(agg.actual, 1700);
+  assert.equal(agg.saved, -270);
+});
+
+// ---------------------------------------------------------------------------
+// Two-stage filter, metric modes, timeseries
+
+function synthTree(id, projId, startSec, n, perTurnSaved) {
+  const turns = [];
+  const events = [];
+  for (let i = 0; i < n; i++) {
+    const tsMs = TS0 + (startSec + i * 60) * 1000;
+    turns.push({ convId: id, turnIdx: i, tsMs, input: 1000, cacheRead: 9000, output: 100, ctx: 10000 + i * 1000, isRoot: true });
+    events.push({ convId: id, tier: '1b', tsMs, turnIdx: i, uncached: perTurnSaved, cached: perTurnSaved, retryOutput: 0 });
+  }
+  return { rootId: id, project: { projId, projName: projId }, cohort: 'backfill', turns, events, turnCount: n,
+    durationMs: (n - 1) * 60000, turn1Ctx: 10000, tier2: 0 };
+}
+
+test('Root-Tree two-stage filter: Chart 1 totals equal Chart 2 bucket sums', () => {
+  const trees = [synthTree('t1', 'p1', 0, 10, 100), synthTree('t2', 'p1', 300, 10, 50), synthTree('t3', 'p2', 0, 10, 999),
+    synthTree('t4', 'p1', 100000, 3, 7)];
+  const f = { projects: ['p1'], windowStartMs: TS0 + 120000, windowEndMs: TS0 + 600000 };
+  const filtered = E.filterTrees(trees, f);
+  assert.deepEqual(filtered.map((x) => x.tree.rootId), ['t1', 't2']);
+  for (const mode of [1, 2, 3]) {
+    const agg = E.aggregate(filtered, mode);
+    const ts = E.bucketTimeseries(E.chartPoints(filtered, mode), { startMs: f.windowStartMs, endMs: f.windowEndMs, bucketMs: 60000 });
+    const sum = ts.buckets.reduce((s, b) => s + b.value, 0);
+    assert.ok(Math.abs(sum - agg.saved) < 1e-6, `mode ${mode}: ${sum} vs ${agg.saved}`);
+  }
+  const m3 = E.aggregate(filtered, 3);
+  assert.equal(m3.rate, m3.saved / Math.max(m3.actual + m3.saved, 10000, 1) * 100);
+  assert.equal(E.filterTrees(trees, { minTurns: 5 }).length, 3);
+  assert.equal(E.filterTrees(trees, { maxDurationMs: 200000 }).length, 1);
+});
+
+test('Mode 4 peak context reduction equations', () => {
+  const turns = [
+    { convId: 'r', turnIdx: 0, tsMs: 1, ctx: 10000, isRoot: true },
+    { convId: 'r', turnIdx: 1, tsMs: 2, ctx: 30000, isRoot: true },
+    { convId: 'c', turnIdx: 0, tsMs: 3, ctx: 20000, isRoot: false },
+  ];
+  const events = [
+    { convId: 'r', turnIdx: 0, tier: '1b', tsMs: 1, uncached: 5000, cached: 0 },
+    { convId: 'r', turnIdx: 1, tier: '1a', tsMs: 2, uncached: 0, cached: 2000 },
+    { convId: 'c', turnIdx: 0, tier: '1d', tsMs: 3, uncached: 8000, cached: 0 },
+    { convId: 'c', turnIdx: 0, tier: '1c', tsMs: 3, uncached: -9999, cached: 0 },
+  ];
+  const p = E.peakForTree(turns, events);
+  assert.deepEqual(p, { deltaPeak: 2000, cfPeak: 32000, actualPeak: 30000, coordPeak: 30000 });
+  const agg = E.aggregate([{ tree: {}, turns, events }], 4);
+  assert.equal(agg.rate, 2000 / 32000 * 100);
+  assert.equal(agg.ceilingMargin, 135000 - 30000);
+  const ts = E.bucketTimeseries(E.chartPoints([{ tree: {}, turns, events }], 4), { startMs: 0, endMs: 9, bucketMs: 10, reduce: 'max' });
+  assert.equal(ts.buckets[0].value, 8000);
+});
+
+test('/api/timeseries MAX_BUCKETS = 1440 auto-coarsening', () => {
+  const pts = [];
+  const span = 2 * 86400000;
+  for (let t = 0; t < span; t += 60000) pts.push({ tsMs: t, value: 1 });
+  const ts = E.bucketTimeseries(pts, { startMs: 0, endMs: span - 1, bucketMs: 60000 });
+  assert.equal(E.MAX_BUCKETS, 1440);
+  assert.equal(ts.coarsened, true);
+  assert.equal(ts.bucketMs, 120000);
+  assert.ok(ts.buckets.length <= 1440);
+  assert.equal(ts.buckets.reduce((s, b) => s + b.value, 0), pts.length);
+  const small = E.bucketTimeseries(pts.slice(0, 10), { startMs: 0, endMs: 599999, bucketMs: 60000 });
+  assert.equal(small.coarsened, false);
+  assert.equal(small.buckets.length, 10);
+});
+
+// ---------------------------------------------------------------------------
+// Indexer (temp dirs only)
+
+const CONV_A = 'aaaaaaaa-0000-4000-8000-000000000001';
+const CONV_B = 'aaaaaaaa-0000-4000-8000-000000000002';
+const CONV_C = 'aaaaaaaa-0000-4000-8000-000000000003';
+const CONV_D = 'aaaaaaaa-0000-4000-8000-000000000004';
+const CONV_F = 'aaaaaaaa-0000-4000-8000-000000000006';
+const CONV_G = 'aaaaaaaa-0000-4000-8000-000000000007';
+
+function transcriptPath(root, id) {
+  return path.join(root, id, '.system_generated', 'logs', 'transcript_full.jsonl');
+}
+function writeTranscript(root, id, recs, raw) {
+  const f = transcriptPath(root, id);
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, raw !== undefined ? raw : recs.map((r) => JSON.stringify(r) + '\n').join(''));
+  return f;
+}
+
+test('indexer: backfill, tree linking, project attribution, polling, sweep, telemetry, stop', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-dash-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+  const watched = [];
+  const proxyFs = { ...fs, watch: (p, ...rest) => { watched.push(p); return fs.watch(p, ...rest); } };
+  let idx = null;
+  try {
+    const fA = writeTranscript(brain, CONV_A, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'go' },
+      planner(1, 1, { input: 50000, calls: [{ name: 'invoke_subagent', args: { Model: 'm', Prompt: 't', Role: 'worker', TypeName: 'lean-worker' } }] }),
+      generic(2, 2, `Created the following subagent:\n{"conversationId": "${CONV_B}"}\nfile:///brain/${CONV_B}/task.md`),
+      planner(3, 3, { input: 52000 }),
+    ]);
+    writeTranscript(brain, CONV_B, [planner(1, 1, { input: 5000 }), planner(2, 2, { input: 6000 })]);
+    // Standalone G: project inferred from read paths (.git marker) via injected resolver.
+    const proj = path.join(tmp, 'proj');
+    fs.mkdirSync(path.join(proj, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(proj, 'src'), { recursive: true });
+    writeTranscript(brain, CONV_G, [planner(1, 1, { calls: [readCall(path.join(proj, 'src', 'a.js'), 1, 10)] }), generic(2, 2, 'x')]);
+    fs.writeFileSync(path.join(tel, 'events-2026-12.jsonl'),
+      JSON.stringify({ v: 1, ts: Date.now(), ev: 'confirm_read', convId: CONV_A, projId: 'abc123', projName: 'demo' }) + '\n');
+
+    idx = createIndexer({
+      brainRoots: [{ path: brain, env: 'ide' }], telemetryDir: tel, fs: proxyFs, pollMs: 25, sweepMs: 60,
+      baselines: { ide: { research: 40000, self: 40000 } },
+      resolveIdentity: (ws) => ({ projId: 'p-' + path.basename(ws), projName: path.basename(ws) }),
+    });
+    await idx.start();
+    assert.equal(idx.isRunning(), true);
+    assert.equal(idx.listConversations().length, 3);
+    assert.ok(watched.length >= 1 && watched.every((p) => p === tel), 'fs.watch only on telemetry dir');
+
+    const trees = idx.getTrees();
+    const tA = trees.find((t) => t.rootId === CONV_A);
+    assert.deepEqual(tA.members.sort(), [CONV_A, CONV_B].sort());
+    assert.deepEqual(tA.project, { projId: 'abc123', projName: 'demo' }, 'telemetry project wins and is inherited');
+    const shed = tA.events.filter((e) => e.tier === '1d');
+    assert.equal(shed.length, 2, 'lean-worker subType propagated from parent invoke_subagent args');
+    assert.deepEqual([shed[0].uncached, shed[1].cached], [35000, 35000]);
+    assert.equal(trees.find((t) => t.rootId === CONV_G).project.projName, 'proj');
+
+    // Partial line is not consumed until its newline arrives.
+    const before = idx.listConversations().find((c) => c.convId === CONV_A).records;
+    const extra = JSON.stringify(planner(4, 4));
+    fs.appendFileSync(fA, extra.slice(0, 20));
+    idx.pollOnce();
+    assert.equal(idx.listConversations().find((c) => c.convId === CONV_A).records, before);
+    fs.appendFileSync(fA, extra.slice(20) + '\n');
+    idx.pollOnce();
+    assert.equal(idx.listConversations().find((c) => c.convId === CONV_A).records, before + 1);
+
+    // Truncation resets the cursor.
+    fs.writeFileSync(fA, JSON.stringify(planner(1, 1)) + '\n');
+    idx.pollOnce();
+    assert.equal(idx.listConversations().find((c) => c.convId === CONV_A).records, 1);
+
+    // Pathological > 8 MB line is skipped cleanly; the following line is kept.
+    const huge = '{"pad":"' + 'p'.repeat(MAX_CARRY_BYTES + 16) + '"}\n';
+    writeTranscript(brain, CONV_C, null, huge + JSON.stringify(planner(1, 1)) + '\n');
+    // Symlinked / junctioned conversation folders are rejected.
+    const realD = path.join(tmp, 'realD');
+    writeTranscript(tmp, 'realD-tmp', [planner(1, 1)]);
+    fs.renameSync(path.join(tmp, 'realD-tmp'), realD);
+    let linked = true;
+    try { fs.symlinkSync(realD, path.join(brain, CONV_D), process.platform === 'win32' ? 'junction' : 'dir'); } catch { linked = false; }
+    // Old (inactive) conversation F only becomes active via telemetry.
+    const fF = writeTranscript(brain, CONV_F, [planner(1, 1)]);
+    const old = new Date(Date.now() - 3 * 3600 * 1000);
+    fs.utimesSync(fF, old, old);
+    idx.sweepOnce();
+    const convs = idx.listConversations();
+    const cC = convs.find((c) => c.convId === CONV_C);
+    assert.ok(cC, 'C discovered by sweep');
+    assert.equal(cC.records, 1);
+    if (linked) assert.equal(convs.find((c) => c.convId === CONV_D), undefined, 'symlink rejected');
+    assert.equal(idx.getActiveConvIds().includes(CONV_F), false);
+    fs.appendFileSync(path.join(tel, 'events-2026-12.jsonl'),
+      JSON.stringify({ v: 1, ts: Date.now(), ev: 'deny_dup', convId: CONV_F, projId: 'unassigned', projName: 'General / No Workspace' }) + '\n');
+    idx.ingestTelemetryOnce();
+    assert.equal(idx.getActiveConvIds().includes(CONV_F), true, 'telemetry activates conversation');
+
+    // Deleted folders are evicted on sweep.
+    fs.rmSync(path.join(brain, CONV_C), { recursive: true, force: true });
+    idx.sweepOnce();
+    assert.equal(idx.listConversations().find((c) => c.convId === CONV_C), undefined);
+
+    const snap = idx.snapshot();
+    assert.ok(snap.conversations >= 4 && snap.trees >= 3);
+  } finally {
+    if (idx) idx.stop();
+    if (idx) {
+      assert.equal(idx.isRunning(), false);
+      assert.equal(idx.hasWatcher(), false);
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('indexer: start() timers drive polling and stop() leaves no handles', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-dash-'));
+  const brain = path.join(tmp, 'brain');
+  fs.mkdirSync(brain, { recursive: true });
+  const f = writeTranscript(brain, CONV_A, [planner(1, 1)]);
+  let changes = 0;
+  const idx = createIndexer({ brainRoots: [brain], telemetryDir: path.join(tmp, 'missing'), pollMs: 20, sweepMs: 40, onChange: () => { changes++; } });
+  try {
+    await idx.start();
+    fs.appendFileSync(f, JSON.stringify(planner(2, 2)) + '\n');
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && idx.listConversations()[0].records < 2) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(idx.listConversations()[0].records, 2);
+    assert.ok(changes >= 1);
+  } finally {
+    idx.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('indexer: isSafeLocalPath guards defaultInferWorkspace (blocks UNC/device/control) and caches per directory', async () => {
+  for (const fn of [isSafeLocalPath, localIsSafeLocalPath]) {
+    assert.equal(fn('\\\\evil-host\\share\\a.js', 'win32'), false);
+    assert.equal(fn('//evil-host/share/a.js', 'win32'), false);
+    assert.equal(fn('//evil-host/share/a.js', 'posix'), false);
+    assert.equal(fn('\\\\?\\D:\\repo\\a.js', 'win32'), false);
+    assert.equal(fn('\\\\.\\pipe\\foo', 'win32'), false);
+    assert.equal(fn('\\??\\D:\\repo\\a.js', 'win32'), false);
+    assert.equal(fn('D:\\repo\\bad\x00name.js', 'win32'), false);
+    assert.equal(fn('relative/path.js', 'win32'), false);
+    assert.equal(fn('relative/path.js', 'posix'), false);
+    assert.equal(fn('D:\\repo\\CON\\a.js', 'win32'), false);
+    assert.equal(fn('D:\\repo\\src\\a.js', 'win32'), true);
+    assert.equal(fn('/repo/src/a.js', 'posix'), true);
+  }
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-dash-'));
+  const brain = path.join(tmp, 'brain');
+  const proj = path.join(tmp, 'proj-safe');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(path.join(proj, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(proj, 'src'), { recursive: true });
+  const lstatPaths = [];
+  const proxyFs = {
+    ...fs,
+    lstatSync: (p, ...rest) => {
+      lstatPaths.push(String(p));
+      return fs.lstatSync(p, ...rest);
+    },
+  };
+  let idx = null;
+  try {
+    const fA = writeTranscript(brain, CONV_A, [
+      planner(1, 1, {
+        calls: [
+          readCall('\\\\evil-host\\share\\secret.txt', 1, 5),
+          readCall('//evil-host/share/secret2.txt', 1, 5),
+          readCall('\\\\?\\D:\\ext\\a.txt', 1, 5),
+          readCall('\\\\.\\pipe\\p', 1, 5),
+          readCall('relative/file.js', 1, 5),
+          readCall(path.join(proj, 'src', 'bad\x00.js'), 1, 5),
+          readCall(path.join(proj, 'src', 'ok.js'), 1, 5),
+        ],
+      }),
+    ]);
+    // Second conversation in the exact same directory should hit the dir cache.
+    writeTranscript(brain, CONV_B, [
+      planner(1, 1, { calls: [readCall(path.join(proj, 'src', 'other.js'), 1, 5)] }),
+    ]);
+    idx = createIndexer({
+      brainRoots: [brain], telemetryDir: '', fs: proxyFs, watchTelemetry: false,
+      resolveIdentity: (ws) => ({ projId: 'p-' + path.basename(ws), projName: path.basename(ws) }),
+    });
+    await idx.start();
+    const trees = idx.getTrees();
+    assert.equal(trees.find((t) => t.rootId === CONV_A).project.projName, 'proj-safe');
+    assert.equal(trees.find((t) => t.rootId === CONV_B).project.projName, 'proj-safe');
+    assert.equal(lstatPaths.some((p) => /evil-host|\\\\\?|\\\\\.|\x00/.test(p)), false, 'unsafe paths never reach lstatSync');
+    const gitMarker = path.join(proj, '.git');
+    const gitStatsBefore = lstatPaths.filter((p) => p === gitMarker).length;
+    assert.equal(gitStatsBefore, 1, 'git root lstat happens once across both conversations in same dir');
+    // Bump CONV_A version and re-analyze: cached dir prevents repeat .git lstat.
+    fs.appendFileSync(fA, JSON.stringify(planner(2, 2, { calls: [readCall(path.join(proj, 'src', 'third.js'), 1, 5)] })) + '\n');
+    idx.pollOnce();
+    idx.getTrees();
+    const gitStatsAfter = lstatPaths.filter((p) => p === gitMarker).length;
+    assert.equal(gitStatsAfter, 1, 'per-directory workspace cache avoids repeated .git lstat on re-analysis');
+  } finally {
+    if (idx) idx.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('indexer: telemetry conversations drop out of activeConvSet after activeWindowMs', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-dash-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+  let clock = TS0;
+  let idx = null;
+  try {
+    const fA = writeTranscript(brain, CONV_A, [planner(1, 1)]);
+    const oldTime = new Date(clock - ACTIVE_WINDOW_MS - 60000);
+    fs.utimesSync(fA, oldTime, oldTime);
+    // CONV_B has stale telemetry only -> should never enter activeConvSet.
+    const fB = writeTranscript(brain, CONV_B, [planner(1, 1)]);
+    fs.utimesSync(fB, oldTime, oldTime);
+    fs.writeFileSync(path.join(tel, 'events-2026-12.jsonl'),
+      JSON.stringify({ v: 1, ts: clock, ev: 'confirm_read', convId: CONV_A }) + '\n' +
+      JSON.stringify({ v: 1, ts: clock - ACTIVE_WINDOW_MS - 60000, ev: 'confirm_read', convId: CONV_B }) + '\n');
+    idx = createIndexer({ brainRoots: [brain], telemetryDir: tel, now: () => clock, watchTelemetry: false });
+    await idx.start();
+    assert.equal(idx.getActiveConvIds().includes(CONV_A), true, 'recent telemetry keeps CONV_A active');
+    assert.equal(idx.getActiveConvIds().includes(CONV_B), false, 'stale telemetry does not activate CONV_B');
+    // Advance past 2h cutoff: CONV_A must leave activeConvSet on sweep.
+    clock += ACTIVE_WINDOW_MS + 1000;
+    idx.sweepOnce();
+    assert.equal(idx.getActiveConvIds().includes(CONV_A), false, 'expired telemetry drops CONV_A from activeConvSet');
+  } finally {
+    if (idx) idx.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('indexer: stop() clears in-memory maps, sets, and caches; restart re-indexes cleanly', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-dash-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+  let idx = null;
+  try {
+    writeTranscript(brain, CONV_A, [planner(1, 1)]);
+    fs.writeFileSync(path.join(tel, 'events-2026-12.jsonl'),
+      JSON.stringify({ v: 1, ts: Date.now(), ev: 'confirm_read', convId: CONV_A, projId: 'p1', projName: 'demo' }) + '\n');
+    idx = createIndexer({ brainRoots: [brain], telemetryDir: tel, watchTelemetry: false });
+    await idx.start();
+    assert.equal(idx.listConversations().length, 1);
+    assert.equal(idx.getActiveConvIds().length, 1);
+    assert.equal(idx.getTrees().length, 1);
+    idx.stop();
+    assert.deepEqual(idx.listConversations(), []);
+    assert.deepEqual(idx.getActiveConvIds(), []);
+    assert.deepEqual(idx.getTrees(), []);
+    const snap = idx.snapshot();
+    assert.deepEqual([snap.conversations, snap.active, snap.trees], [0, 0, 0]);
+    // Restart re-reads both transcripts and telemetry cleanly.
+    await idx.start();
+    assert.equal(idx.listConversations().length, 1);
+    assert.equal(idx.listConversations()[0].telemetryEvents, 1);
+    assert.equal(idx.getTrees()[0].project.projName, 'demo');
+  } finally {
+    if (idx) idx.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('defaultTelemetryDir honors TOKEN_GOVERNOR_TELEMETRY_DIR regardless of TOKEN_GOVERNOR_TELEMETRY=0', () => {
+  const fallback = path.join(os.homedir(), '.gemini', 'token-governor-telemetry');
+  assert.equal(defaultTelemetryDir({ TOKEN_GOVERNOR_TELEMETRY: '0', TOKEN_GOVERNOR_TELEMETRY_DIR: '  /custom/tel  ' }), '/custom/tel');
+  assert.equal(defaultTelemetryDir({ TOKEN_GOVERNOR_TELEMETRY: '0', TOKEN_GOVERNOR_TELEMETRY_DIR: '   ' }), fallback);
+  assert.equal(defaultTelemetryDir({ TOKEN_GOVERNOR_TELEMETRY: '0' }), fallback);
+  // Also verify live process.env path when TOKEN_GOVERNOR_TELEMETRY='0'.
+  const prevDir = process.env.TOKEN_GOVERNOR_TELEMETRY_DIR;
+  const prevFlag = process.env.TOKEN_GOVERNOR_TELEMETRY;
+  try {
+    process.env.TOKEN_GOVERNOR_TELEMETRY = '0';
+    process.env.TOKEN_GOVERNOR_TELEMETRY_DIR = '/env/override/tel';
+    assert.equal(defaultTelemetryDir(), '/env/override/tel');
+    delete process.env.TOKEN_GOVERNOR_TELEMETRY_DIR;
+    assert.equal(defaultTelemetryDir(), fallback);
+  } finally {
+    if (prevDir === undefined) delete process.env.TOKEN_GOVERNOR_TELEMETRY_DIR; else process.env.TOKEN_GOVERNOR_TELEMETRY_DIR = prevDir;
+    if (prevFlag === undefined) delete process.env.TOKEN_GOVERNOR_TELEMETRY; else process.env.TOKEN_GOVERNOR_TELEMETRY = prevFlag;
+  }
+});
+
+test('indexer: analyzeAll caches analyzeConversation per (convId, entry.version, telVer, role, bytesPerToken)', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-dash-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+  const calls = {};
+  let idx = null;
+  try {
+    const fA = writeTranscript(brain, CONV_A, [planner(1, 1)]);
+    writeTranscript(brain, CONV_B, [planner(1, 1)]);
+    idx = createIndexer({
+      brainRoots: [brain], telemetryDir: tel, watchTelemetry: false,
+      analyzeConversation: (recs, opts) => {
+        calls[opts.convId] = (calls[opts.convId] || 0) + 1;
+        return E.analyzeConversation(recs, opts);
+      },
+    });
+    await idx.start();
+    idx.getTrees();
+    assert.deepEqual(calls, { [CONV_A]: 1, [CONV_B]: 1 });
+    // Repeated getTrees with no version bump hits top-level cache.
+    idx.getTrees();
+    assert.deepEqual(calls, { [CONV_A]: 1, [CONV_B]: 1 });
+    // Updating only CONV_A re-analyzes ONLY CONV_A (CONV_B hits per-conv cache).
+    fs.appendFileSync(fA, JSON.stringify(planner(2, 2)) + '\n');
+    idx.pollOnce();
+    idx.getTrees();
+    assert.deepEqual(calls, { [CONV_A]: 2, [CONV_B]: 1 });
+    // Telemetry for only CONV_B re-analyzes ONLY CONV_B (CONV_A hits per-conv cache).
+    fs.writeFileSync(path.join(tel, 'events-2026-12.jsonl'),
+      JSON.stringify({ v: 1, ts: Date.now(), ev: 'confirm_read', convId: CONV_B }) + '\n');
+    idx.ingestTelemetryOnce();
+    idx.getTrees();
+    assert.deepEqual(calls, { [CONV_A]: 2, [CONV_B]: 2 });
+  } finally {
+    if (idx) idx.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Phase 3A: Hardened 127.0.0.1 HTTP + SSE server, security, buckets, CLI
+
+function httpReq(port, reqPath, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const headers = { Host: '127.0.0.1:' + port, ...(opts.headers || {}) };
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      method: opts.method || 'GET',
+      path: reqPath,
+      headers,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(text); } catch { /* non-JSON */ }
+        resolve({ status: res.statusCode, headers: res.headers, text, json });
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function assertSecurityHeaders(headers, label) {
+  assert.equal(headers['content-security-policy'], S.CSP_HEADER, label + ': CSP');
+  assert.equal(headers['x-content-type-options'], 'nosniff', label + ': nosniff');
+  assert.equal(headers['x-frame-options'], 'DENY', label + ': X-Frame-Options');
+  assert.equal(headers['referrer-policy'], 'no-referrer', label + ': Referrer-Policy');
+  assert.equal(headers['cache-control'], 'no-store', label + ': Cache-Control');
+}
+
+function makeTempServerFixture(extraOpts = {}) {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-srv-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  const pub = path.join(tmp, 'public');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+  fs.mkdirSync(pub, { recursive: true });
+  fs.writeFileSync(path.join(pub, 'index.html'),
+    '<!doctype html><html><head><link rel="stylesheet" href="/styles.css"></head><body><h1>TG</h1><script src="/app.js"></script></body></html>\n');
+  fs.writeFileSync(path.join(pub, 'styles.css'), 'body { color: #eee; }\n');
+  fs.writeFileSync(path.join(pub, 'app.js'), 'if (location.search) history.replaceState(null, "", location.pathname);\n');
+  fs.writeFileSync(path.join(pub, 'stage-webgl.js'), 'window.TGStage = { ok: true };\n');
+
+  // Rich synthetic conversation dataset:
+  // - CONV_A + CONV_B (project alpha): 1a dup block + 1b range slice + 1c retry tax + 1d lean-worker + FIREWALL ctx (>= 135K)
+  // - CONV_C + CONV_D (project beta): 1e cold-coordinator over-delegation
+  // - CONV_F (project gamma): zero reads / zero events (excluded by cohort=has_reads, included by cohort=all)
+  const bigBody = listing(1, 50, 50, () => 'y'.repeat(40));
+  const dup = dupMsg('a.md', '0123abcd', 2);
+  const slice1 = listing(1, 300, 1000, () => 'x'.repeat(55));
+  const rng = rangeMsg('big.md', 58000, 1000, 600);
+
+  writeTranscript(brain, CONV_A, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'go' },
+    planner(1, 10, { input: 50000, output: 100, calls: [readCall('/w/a.md', 1, 50)] }),
+    generic(2, 12, bigBody),
+    planner(3, 60, { input: 50000, cacheRead: 2000, output: 100, calls: [readCall('/w/a.md', 1, 50)] }),
+    denied(4, 62, dup),
+    planner(5, 120, { input: 1000, cacheRead: 55000, output: 100, calls: [readCall('/w/big.md')] }),
+    denied(6, 122, rng),
+    planner(7, 180, { input: 400, cacheRead: 56000, output: 50, calls: [readCall('/w/big.md', 1, 300)] }),
+    generic(8, 182, slice1),
+    planner(9, 240, { input: 2000, cacheRead: 88000, output: 100, calls: [{ name: 'invoke_subagent', args: { Model: 'm', Prompt: 'work', Role: 'worker', TypeName: 'lean-worker' } }] }),
+    generic(10, 242, `Created the following subagent:\n{"conversationId": "${CONV_B}"}`),
+    planner(11, 300, { input: 5000, cacheRead: 135000, output: 120 }),
+  ]);
+  writeTranscript(brain, CONV_B, [
+    planner(1, 250, { input: 8000, output: 50 }),
+    planner(2, 280, { input: 1000, cacheRead: 8000, output: 50 }),
+  ]);
+
+  writeTranscript(brain, CONV_C, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(400), content: 'quick' },
+    planner(1, 410, { input: 20000, output: 50, calls: [{ name: 'invoke_subagent', args: { Model: 'm', Prompt: 'tiny', Role: 'worker', TypeName: 'lean-worker' } }] }),
+    generic(2, 412, `Created the following subagent:\n{"conversationId": "${CONV_D}"}`),
+    planner(3, 440, { input: 21000, output: 50 }),
+  ]);
+  writeTranscript(brain, CONV_D, [
+    planner(1, 420, { input: 30000, output: 40 }),
+    planner(2, 430, { input: 30000, output: 40 }),
+    planner(3, 435, { input: 30000, output: 40 }),
+  ]);
+
+  writeTranscript(brain, CONV_F, [
+    planner(1, 500, { input: 3000, output: 20 }),
+  ]);
+
+  fs.writeFileSync(path.join(tel, 'events-2026-12.jsonl'), [
+    JSON.stringify({ v: 1, ts: TS0 + 15000, ev: 'confirm_read', convId: CONV_A, projId: 'alpha', projName: 'Project Alpha' }),
+    JSON.stringify({ v: 1, ts: TS0 + 415000, ev: 'confirm_read', convId: CONV_C, projId: 'beta', projName: 'Project Beta' }),
+    // Malicious path-like projName in telemetry must be sanitized before response.
+    JSON.stringify({ v: 1, ts: TS0 + 505000, ev: 'noop', convId: CONV_F, projId: 'gamma', projName: '/secret/home/alice/repo' }),
+  ].join('\n') + '\n');
+
+  const nowFn = extraOpts.now || (() => TS0 + 600000);
+  const idx = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    telemetryDir: tel,
+    watchTelemetry: false,
+    now: nowFn,
+    baselines: { ide: { research: 40000, self: 40000 } },
+    tier2Calibration: { savingsRate: 0.25 },
+  });
+
+  const srv = S.createDashboardServer({
+    indexer: idx,
+    port: 0,
+    publicDir: pub,
+    now: nowFn,
+    pingMs: extraOpts.pingMs || 50,
+    versionPollMs: extraOpts.versionPollMs || 25,
+    maxSseClients: extraOpts.maxSseClients || 16,
+  });
+
+  return { tmp, brain, tel, pub, idx, srv };
+}
+
+test('server: IPv4 binding, Host/method/auth/cookie/Sec-Fetch-Site/traversal/CSP security', async () => {
+  const fx = makeTempServerFixture();
+  try {
+    const info = await fx.srv.start();
+    assert.equal(info.host, '127.0.0.1');
+    assert.ok(Number.isInteger(info.port) && info.port > 0);
+    assert.equal(info.cookieName, 'tg_session_' + info.port);
+    assert.equal(info.url, `http://127.0.0.1:${info.port}/?token=${info.launchToken}`);
+
+    // Host DNS-rebinding rejection (403).
+    const badHost = await httpReq(info.port, '/', { headers: { Host: 'evil.example:' + info.port } });
+    assert.equal(badHost.status, 403);
+    assertSecurityHeaders(badHost.headers, 'badHost');
+    const localhostHost = await httpReq(info.port, '/', { headers: { Host: 'localhost:' + info.port } });
+    assert.equal(localhostHost.status, 403);
+
+    // Method rejection (POST -> 405).
+    const postRes = await httpReq(info.port, '/api/snapshot', { method: 'POST' });
+    assert.equal(postRes.status, 405);
+    assert.equal(postRes.headers.allow, 'GET, HEAD');
+    assertSecurityHeaders(postRes.headers, 'post405');
+
+    // Invalid ?token= returns 401 WITHOUT Set-Cookie.
+    const badTok = await httpReq(info.port, '/?token=wrong-token');
+    assert.equal(badTok.status, 401);
+    assert.equal(badTok.headers['set-cookie'], undefined);
+    assertSecurityHeaders(badTok.headers, 'badTok');
+
+    // Valid ?token= with non-navigate Sec-Fetch-Mode rejected (403) without Set-Cookie.
+    const badMode = await httpReq(info.port, '/?token=' + info.launchToken, {
+      headers: { 'Sec-Fetch-Mode': 'cors' },
+    });
+    assert.equal(badMode.status, 403);
+    assert.equal(badMode.headers['set-cookie'], undefined);
+
+    // Valid ?token= bootstrap sets port-scoped HttpOnly SameSite=Strict cookie & serves index.html.
+    const boot = await httpReq(info.port, '/?token=' + info.launchToken, {
+      headers: { 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Site': 'none' },
+    });
+    assert.equal(boot.status, 200);
+    assert.match(boot.headers['content-type'], /^text\/html/);
+    assertSecurityHeaders(boot.headers, 'bootHtml');
+    assert.ok(boot.text.includes('<h1>TG</h1>'));
+    const setCookies = boot.headers['set-cookie'] || [];
+    assert.equal(setCookies.length, 1);
+    assert.ok(setCookies[0].startsWith(info.cookieName + '='));
+    assert.ok(setCookies[0].includes('HttpOnly'));
+    assert.ok(setCookies[0].includes('SameSite=Strict'));
+    assert.ok(setCookies[0].includes('Path=/'));
+    const cookiePair = setCookies[0].split(';')[0];
+
+    // Unauthenticated F5 reload or API request returns 401.
+    assert.equal((await httpReq(info.port, '/')).status, 401);
+    assert.equal((await httpReq(info.port, '/api/snapshot')).status, 401);
+    assert.equal((await httpReq(info.port, '/styles.css')).status, 401);
+
+    // F5 reload (GET / and HEAD / with valid cookie, no ?token=) returns 200.
+    const reload = await httpReq(info.port, '/', {
+      headers: { Cookie: cookiePair, 'Sec-Fetch-Site': 'same-origin' },
+    });
+    assert.equal(reload.status, 200);
+    assert.ok(reload.text.includes('<h1>TG</h1>'));
+    const headRoot = await httpReq(info.port, '/', {
+      method: 'HEAD',
+      headers: { Cookie: cookiePair, 'Sec-Fetch-Site': 'none' },
+    });
+    assert.equal(headRoot.status, 200);
+    assert.equal(headRoot.text, '');
+
+    // Duplicate tg_session_<port> cookies accepted if ANY matches.
+    const dupCookie = await httpReq(info.port, '/api/projects', {
+      headers: { Cookie: `${info.cookieName}=stale-value; ${cookiePair}; other=1` },
+    });
+    assert.equal(dupCookie.status, 200);
+
+    // Authorization: Bearer <launchToken> works on HTML, static, API.
+    const bearerHeaders = { Authorization: 'Bearer ' + info.launchToken };
+    assert.equal((await httpReq(info.port, '/', { headers: bearerHeaders })).status, 200);
+    assert.equal((await httpReq(info.port, '/styles.css', { headers: bearerHeaders })).status, 200);
+    assert.equal((await httpReq(info.port, '/app.js', { headers: bearerHeaders })).status, 200);
+    assert.equal((await httpReq(info.port, '/stage-webgl.js', { headers: bearerHeaders })).status, 200);
+    assert.equal((await httpReq(info.port, '/api/snapshot', { headers: bearerHeaders })).status, 200);
+
+    // Sec-Fetch-Site: cross-site and same-site rejected 403 even with valid cookie/Bearer.
+    for (const badSite of ['cross-site', 'same-site']) {
+      for (const p of ['/', '/styles.css', '/api/snapshot', '/api/events']) {
+        const r = await httpReq(info.port, p, {
+          headers: { Cookie: cookiePair, 'Sec-Fetch-Site': badSite },
+        });
+        assert.equal(r.status, 403, `${badSite} on ${p}`);
+        assertSecurityHeaders(r.headers, `${badSite}:${p}`);
+      }
+    }
+
+    // GET /favicon.ico returns 204 with security headers.
+    const fav = await httpReq(info.port, '/favicon.ico');
+    assert.equal(fav.status, 204);
+    assertSecurityHeaders(fav.headers, 'favicon');
+
+    // Static allowlist blocks path traversal and unlisted files with 404 + CSP3.
+    for (const p of ['/../server.js', '/%2e%2e/server.js', '/index.html', '/server.js', '/nope']) {
+      const r = await httpReq(info.port, p, { headers: { Cookie: cookiePair } });
+      assert.equal(r.status, 404, 'expected 404 for ' + p);
+      assertSecurityHeaders(r.headers, '404:' + p);
+    }
+
+    // Scheme-relative URLs (//host/asset) are rejected and never serve assets.
+    const schemeRel = await httpReq(info.port, '//evil.com/styles.css', { headers: { Cookie: cookiePair } });
+    assert.ok([400, 403, 404].includes(schemeRel.status), 'expected 400/403/404 for //evil.com/styles.css, got ' + schemeRel.status);
+    assert.equal(schemeRel.text.includes('color: #eee'), false, 'must not serve styles.css for scheme-relative URL');
+    assertSecurityHeaders(schemeRel.headers, 'schemeRel');
+  } finally {
+    await fx.srv.stop();
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('server: /api/snapshot, /api/projects, /api/timeseries agreement and MAX_BUCKETS auto-coarsening', async () => {
+  const fx = makeTempServerFixture();
+  try {
+    const info = await fx.srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+
+    // /api/projects lists safe project names only (path-like projName sanitized).
+    const projRes = await httpReq(info.port, '/api/projects', { headers: auth });
+    assert.equal(projRes.status, 200);
+    assertSecurityHeaders(projRes.headers, 'projects');
+    const byId = new Map(projRes.json.projects.map((p) => [p.projId, p]));
+    assert.equal(byId.get('alpha').projName, 'Project Alpha');
+    assert.equal(byId.get('beta').projName, 'Project Beta');
+    assert.equal(byId.get('gamma').projName, E.UNASSIGNED.projName, 'OS path projName sanitized');
+
+    // /api/snapshot structure, mechanisms, gateHealth, firewallZone.
+    const snapRes = await httpReq(info.port, '/api/snapshot?mode=1&tier=all&cohort=has_reads&window=all', { headers: auth });
+    assert.equal(snapRes.status, 200);
+    assertSecurityHeaders(snapRes.headers, 'snapshot');
+    const snap = snapRes.json;
+    assert.equal(typeof snap.generatedAt, 'string');
+    assert.equal(snap.meta.mode, 1);
+    assert.equal(snap.meta.tier, 'all');
+    assert.equal(snap.meta.cachedWeight, 0.1);
+    assert.equal(snap.meta.cohort, 'has_reads');
+    assert.equal(snap.meta.firewallZone, 'COLD');
+    assert.equal(snap.meta.liveContextTokens, 3000);
+    assert.equal(snap.meta.maxActiveContextTokens, 140000);
+    assert.equal(snap.meta.totalTrees, 3);
+    assert.equal(snap.meta.totalConversations, 5);
+    assert.ok(snap.overall.treeCount >= 2);
+    assert.equal(snap.kpis.totalSavedTokens, snap.overall.netSavedTokens);
+    assert.equal(snap.kpis.totalActualTokens, snap.overall.actualTokens);
+    assert.equal(snap.kpis.p50Tokens, snap.overall.p50Tokens);
+    assert.equal(snap.kpis.p90Tokens, snap.overall.p90Tokens);
+
+    // Mechanisms include 1a, 1b, 1d, 2, 1c_1e and sum to totalSavedTokens.
+    const mechMap = new Map(snap.mechanisms.map((m) => [m.key, m]));
+    assert.ok(mechMap.get('1a').tokens > 0, '1a positive');
+    assert.ok(mechMap.get('1b').tokens > 0, '1b positive');
+    assert.ok(mechMap.get('1d').tokens > 0, '1d positive');
+    assert.ok(mechMap.get('1c_1e').tokens < 0, '1c_1e negative');
+    const mechSum = snap.mechanisms.reduce((s, m) => s + m.tokens, 0);
+    assert.ok(Math.abs(mechSum - snap.kpis.totalSavedTokens) < 1e-6, 'mechanisms sum to totalSavedTokens');
+
+    // Gate health contains FIREWALL, RETRY_TAX, DENY_DUP, OVER_DELEGATE with safe projNames.
+    const tags = new Set(snap.gateHealth.map((g) => g.tag));
+    assert.ok(tags.has('FIREWALL'), 'FIREWALL alert');
+    assert.ok(tags.has('RETRY_TAX'), 'RETRY_TAX alert');
+    assert.ok(tags.has('DENY_DUP'), 'DENY_DUP alert');
+    assert.ok(tags.has('OVER_DELEGATE'), 'OVER_DELEGATE alert');
+    for (const g of snap.gateHealth) {
+      assert.equal(g.projName.includes('/secret/'), false, 'no raw OS path in gateHealth');
+    }
+
+    // Verified-only tier zeros calibratedTokens.
+    const verSnap = (await httpReq(info.port, '/api/snapshot?mode=1&tier=verified&cohort=all', { headers: auth })).json;
+    assert.equal(verSnap.overall.calibratedTokens, 0);
+    assert.equal(verSnap.overall.treeCount, 3);
+
+    // Chart 1 (/api/snapshot) and Chart 2 (/api/timeseries) agree identically across modes 1, 2, 3 and tiers.
+    for (const mode of [1, 2, 3]) {
+      for (const tier of ['verified', 'all']) {
+        const q = `?mode=${mode}&tier=${tier}&cohort=all&projects=alpha,beta&startMs=${TS0}&endMs=${TS0 + 600000}&bucket=1m`;
+        const s1 = (await httpReq(info.port, '/api/snapshot' + q, { headers: auth })).json;
+        const s2 = (await httpReq(info.port, '/api/timeseries' + q, { headers: auth })).json;
+        const bucketNet = s2.buckets.reduce((s, b) => s + b.netTokens, 0);
+        const bucketCal = s2.buckets.reduce((s, b) => s + b.calibratedTokens, 0);
+        assert.ok(Math.abs(bucketNet - s1.kpis.totalSavedTokens) < 1e-6,
+          `mode=${mode} tier=${tier}: bucketNet=${bucketNet} vs snap=${s1.kpis.totalSavedTokens}`);
+        assert.ok(Math.abs(s2.summary.netTokens - s1.kpis.totalSavedTokens) < 1e-6,
+          `mode=${mode} tier=${tier}: summary.netTokens mismatch`);
+        assert.ok(Math.abs(bucketCal - s1.overall.calibratedTokens) < 1e-6,
+          `mode=${mode} tier=${tier}: calibrated mismatch`);
+      }
+    }
+
+    // Mode 4 snapshot & timeseries.
+    const m4Snap = (await httpReq(info.port, '/api/snapshot?mode=4&cohort=all', { headers: auth })).json;
+    const m4Ts = (await httpReq(info.port, '/api/timeseries?mode=4&cohort=all&bucket=1m', { headers: auth })).json;
+    assert.equal(m4Snap.meta.mode, 4);
+    assert.equal(m4Ts.summary.deltaPeakTokens, m4Snap.kpis.peakSavedTokens);
+
+    // MAX_BUCKETS = 1440 auto-coarsening on multi-year 1m request (snapped to 1m,5m,15m,1h,6h,1d,7d).
+    const nowMs = TS0 + 600000;
+    const threeYearsAgo = nowMs - 3 * 365 * 86400000;
+    const coarseRes = await httpReq(info.port,
+      `/api/timeseries?startMs=${threeYearsAgo}&endMs=${nowMs}&bucket=1m`,
+      { headers: auth });
+    assert.equal(coarseRes.status, 200);
+    const coarse = coarseRes.json;
+    assert.equal(coarse.requestedBucketMs, 60000);
+    assert.equal(coarse.effectiveBucketMs, 86400000, '3y 1m snaps to 1d');
+    assert.equal(coarse.autoCoarsened, true);
+    assert.ok(coarse.buckets.length <= 1440 && coarse.buckets.length >= 1000);
+
+    // Clamping out-of-range startMs / endMs.
+    const clamped = (await httpReq(info.port,
+      `/api/timeseries?startMs=-500&endMs=${nowMs + 99999999999}&bucket=1h`,
+      { headers: auth })).json;
+    assert.equal(clamped.startMs, 0);
+    assert.equal(clamped.endMs, nowMs + 86400000);
+    assert.ok(clamped.buckets.length <= 1440);
+  } finally {
+    await fx.srv.stop();
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('server: /api/events SSE receives update + ping, enforces 16-client cap (503), and stop() closes without hang', async () => {
+  const fx = makeTempServerFixture({ pingMs: 40, versionPollMs: 20, maxSseClients: 16 });
+  const openReqs = [];
+  const openStreams = [];
+  const openSse = (port, token) => new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path: '/api/events',
+      headers: { Host: '127.0.0.1:' + port, Authorization: 'Bearer ' + token },
+    }, (res) => {
+      openStreams.push(res);
+      resolve({ req, res });
+    });
+    req.on('error', () => { /* expected on abrupt destroy/stop */ });
+    openReqs.push(req);
+    req.end();
+  });
+
+  try {
+    const info = await fx.srv.start();
+    const { res: firstRes } = await openSse(info.port, info.launchToken);
+    assert.equal(firstRes.statusCode, 200);
+    assertSecurityHeaders(firstRes.headers, 'sse200');
+    assert.match(firstRes.headers['content-type'], /^text\/event-stream/);
+
+    let buf = '';
+    firstRes.on('data', (chunk) => { buf += chunk.toString('utf8'); });
+
+    // Append a new transcript line & pollOnce -> indexer version bumps -> SSE emits event: update.
+    fs.appendFileSync(transcriptPath(fx.brain, CONV_F), JSON.stringify(planner(2, 520, { input: 3500 })) + '\n');
+    fx.idx.pollOnce();
+
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline && (!buf.includes('event: update') || !buf.includes(': ping'))) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(buf.includes(': connected'), 'SSE connected comment');
+    assert.ok(buf.includes(': ping'), 'SSE heartbeat received');
+    assert.ok(buf.includes('event: update\ndata: '), 'SSE update event received');
+    const m = /event: update\ndata: (\{[^\n]+\})/.exec(buf);
+    assert.ok(m, 'SSE update JSON payload present');
+    const evData = JSON.parse(m[1]);
+    assert.ok(Number.isInteger(evData.version) && evData.version > 0);
+    assert.ok(Number.isFinite(evData.tsMs));
+
+    // Fill remaining 15 slots -> total 16 active SSE clients.
+    for (let i = 1; i < 16; i++) {
+      const { res } = await openSse(info.port, info.launchToken);
+      assert.equal(res.statusCode, 200, 'SSE slot ' + i);
+      res.resume();
+    }
+    assert.equal(fx.srv.getSseCount(), 16);
+
+    // 17th SSE client gets 503 with security headers.
+    const capRes = await httpReq(info.port, '/api/events', {
+      headers: { Authorization: 'Bearer ' + info.launchToken },
+    });
+    assert.equal(capRes.status, 503);
+    assertSecurityHeaders(capRes.headers, 'sse503');
+
+    // Clean stop() completes promptly (< 1500ms) while all 16 SSE clients are open.
+    const t0 = Date.now();
+    await fx.srv.stop();
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 1500, `stop() took ${elapsed}ms with 16 open SSE clients`);
+    assert.equal(fx.srv.isRunning(), false);
+    assert.equal(fx.srv.getSseCount(), 0);
+    assert.equal(fx.idx.isRunning(), false);
+  } finally {
+    for (const r of openReqs) { try { r.destroy(); } catch { /* ignore */ } }
+    for (const s of openStreams) { try { s.destroy(); } catch { /* ignore */ } }
+    await fx.srv.stop();
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('server CLI: --once outputs clean JSON and --port 0 emits listening readiness payload', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-cli-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+  writeTranscript(brain, CONV_A, [planner(1, 10, { input: 5000 })]);
+  const serverJs = path.join(__dirname, '..', 'dashboard', 'server.js');
+  try {
+    // --once exits 0 with valid JSON snapshot.
+    const onceOut = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [serverJs, '--once', '--brain-root', brain, '--telemetry-dir', tel], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (c) => { stdout += c.toString('utf8'); });
+      child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+    assert.equal(onceOut.code, 0, onceOut.stderr);
+    const snap = JSON.parse(onceOut.stdout.trim());
+    assert.equal(snap.meta.totalTrees, 1);
+
+    // --port 0 --no-watch emits {"status":"listening","port":...,"url":"http://127.0.0.1:.../?token=..."}.
+    const ready = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [serverJs, '--port', '0', '--no-watch', '--brain-root', brain, '--telemetry-dir', tel], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let buf = '';
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try { child.kill(); } catch { /* ignore */ }
+          reject(new Error('CLI readiness timeout'));
+        }
+      }, 5000);
+      child.stdout.on('data', (c) => {
+        buf += c.toString('utf8');
+        const nl = buf.indexOf('\n');
+        if (nl >= 0 && !settled) {
+          settled = true;
+          clearTimeout(timer);
+          const line = buf.slice(0, nl).trim();
+          try { child.kill(); } catch { /* ignore */ }
+          resolve(JSON.parse(line));
+        }
+      });
+      child.on('error', (err) => {
+        if (!settled) { settled = true; clearTimeout(timer); reject(err); }
+      });
+      child.on('close', (code) => {
+        if (!settled) { settled = true; clearTimeout(timer); reject(new Error('CLI exited early: ' + code)); }
+      });
+    });
+    assert.equal(ready.status, 'listening');
+    assert.ok(Number.isInteger(ready.port) && ready.port > 0);
+    assert.match(ready.url, new RegExp(`^http://127\\.0\\.0\\.1:${ready.port}/\\?token=[0-9a-f]{48}$`));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Source hygiene
+
+test('dashboard sources are pure ASCII with no literal user/workspace paths and strict CRLF on dashboard.ps1', () => {
+  const files = [
+    'dashboard/indexer.js',
+    'dashboard/savings-engine.js',
+    'dashboard/server.js',
+    'dashboard.ps1',
+    'tests/dashboard.test.js',
+  ].map((f) => path.join(__dirname, '..', f));
+  const banned = ['C:' + '\\' + 'Users' + '\\', 'E:' + '\\' + 'Code', 'C:' + '/' + 'Users' + '/', 'E:' + '/' + 'Code'];
+  for (const f of files) {
+    const buf = fs.readFileSync(f);
+    for (let i = 0; i < buf.length; i++) assert.ok(buf[i] <= 0x7f, `${path.basename(f)} byte ${i} is non-ASCII`);
+    const s = buf.toString('utf8');
+    for (const b of banned) assert.equal(s.toLowerCase().includes(b.toLowerCase()), false, `${path.basename(f)} contains ${b}`);
+  }
+  const ps1 = fs.readFileSync(path.join(__dirname, '..', 'dashboard.ps1'));
+  let crlfCount = 0;
+  for (let i = 0; i < ps1.length; i++) {
+    if (ps1[i] === 0x0a) {
+      assert.ok(i > 0 && ps1[i - 1] === 0x0d, `dashboard.ps1 bare LF at byte ${i}`);
+      crlfCount++;
+    } else if (ps1[i] === 0x0d) {
+      assert.ok(i + 1 < ps1.length && ps1[i + 1] === 0x0a, `dashboard.ps1 bare CR at byte ${i}`);
+    }
+  }
+  assert.ok(crlfCount > 0, 'dashboard.ps1 must contain CRLF endings');
+});
+
+test('real dashboard/public/* assets pass ASCII/CSP hygiene and serve end-to-end through createDashboardServer', async () => {
+  const realPub = path.join(__dirname, '..', 'dashboard', 'public');
+  const expectedAssets = [
+    { file: 'index.html', route: '/', typePrefix: 'text/html' },
+    { file: 'styles.css', route: '/styles.css', typePrefix: 'text/css' },
+    { file: 'stage-webgl.js', route: '/stage-webgl.js', typePrefix: 'application/javascript' },
+    { file: 'app.js', route: '/app.js', typePrefix: 'application/javascript' },
+  ];
+  const bannedPaths = ['C:' + '\\' + 'Users' + '\\', 'E:' + '\\' + 'Code', 'C:' + '/' + 'Users' + '/', 'E:' + '/' + 'Code'];
+  const assetTexts = new Map();
+
+  for (const a of expectedAssets) {
+    const full = path.join(realPub, a.file);
+    const buf = fs.readFileSync(full);
+    assert.ok(buf.length > 0, `${a.file} must be non-empty`);
+    for (let i = 0; i < buf.length; i++) {
+      assert.ok(buf[i] > 0 && buf[i] <= 0x7f, `${a.file} byte ${i} must be pure ASCII`);
+    }
+    const text = buf.toString('utf8');
+    assetTexts.set(a.file, text);
+    assert.equal(/https?:\/\//i.test(text), false, `${a.file} must contain zero external URLs`);
+    for (const bp of bannedPaths) {
+      assert.equal(text.toLowerCase().includes(bp.toLowerCase()), false, `${a.file} must not contain banned path`);
+    }
+    if (a.file.endsWith('.js') || a.file.endsWith('.html')) {
+      assert.equal(/\beval\s*\(/i.test(text), false, `${a.file} must not call eval`);
+      assert.equal(/\bnew\s+Function\s*\(/i.test(text), false, `${a.file} must not call new Function`);
+    }
+  }
+
+  const html = assetTexts.get('index.html');
+  assert.equal(/<style\b/i.test(html), false, 'index.html must contain zero <style> tags');
+  assert.equal(/<[a-z][^>]*\son[a-z]+\s*=/i.test(html), false, 'index.html must contain zero on*= handlers');
+  const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+  assert.equal(scriptTags.length, 2, 'index.html must load exactly 2 external scripts');
+  for (const m of scriptTags) {
+    assert.match(m[1], /\bsrc\s*=/i, 'script tag must use src=');
+    assert.equal(m[2].trim(), '', 'script tag must have empty inline body');
+  }
+  assert.ok(html.includes('href="/styles.css"'), 'index.html links /styles.css');
+  assert.ok(html.includes('src="/stage-webgl.js"'), 'index.html loads /stage-webgl.js');
+  assert.ok(html.includes('src="/app.js"'), 'index.html loads /app.js');
+
+  const appFirstLine = assetTexts.get('app.js').split(/\r?\n/)[0];
+  assert.equal(appFirstLine, "if (location.search) history.replaceState(null, '', location.pathname);");
+
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-pub-e2e-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+  writeTranscript(brain, CONV_A, [planner(1, 10, { input: 5000 })]);
+
+  const srv = S.createDashboardServer({
+    port: 0,
+    publicDir: realPub,
+    indexerOptions: { brainRoots: [brain], telemetryDir: tel, watchTelemetry: false },
+  });
+  try {
+    const info = await srv.start();
+    const boot = await httpReq(info.port, '/?token=' + info.launchToken, {
+      headers: { 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Site': 'none' },
+    });
+    assert.equal(boot.status, 200);
+    assert.ok(boot.headers['content-type'].startsWith('text/html'));
+    assertSecurityHeaders(boot.headers, 'real:index.html');
+    assert.equal(boot.text, html);
+    const cookiePair = (boot.headers['set-cookie'] || [''])[0].split(';')[0];
+    assert.ok(cookiePair.startsWith(info.cookieName + '='));
+
+    for (const a of expectedAssets.slice(1)) {
+      const res = await httpReq(info.port, a.route, {
+        headers: { Cookie: cookiePair, 'Sec-Fetch-Site': 'same-origin' },
+      });
+      assert.equal(res.status, 200, 'serve ' + a.route);
+      assert.ok(res.headers['content-type'].startsWith(a.typePrefix), 'content-type ' + a.route);
+      assertSecurityHeaders(res.headers, 'real:' + a.file);
+      assert.equal(res.text, assetTexts.get(a.file), 'exact bytes for ' + a.file);
+    }
+  } finally {
+    await srv.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Four live-dashboard upgrades: 1d auto-calibration, Tier-2 mode honesty,
+// Governed cohort filter, and EADDRINUSE automatic port fallback.
+
+test('upgrade 1: brain/ auto-calibrates 1d research & self medians per env and returns 0 when env lacks baselines', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-u1-'));
+  const ideBrain = path.join(tmp, 'ide-brain');
+  const cliBrain = path.join(tmp, 'cli-brain');
+  fs.mkdirSync(ideBrain, { recursive: true });
+  fs.mkdirSync(cliBrain, { recursive: true });
+
+  const ID_HIST = '11111111-0000-4000-8000-000000000001';
+  const ID_RES1 = '11111111-0000-4000-8000-000000000002';
+  const ID_RES2 = '11111111-0000-4000-8000-000000000003';
+  const ID_RES3 = '11111111-0000-4000-8000-000000000004';
+  const ID_SELF1 = '11111111-0000-4000-8000-000000000005';
+  const ID_SELF2 = '11111111-0000-4000-8000-000000000006';
+  const ID_GOV = '11111111-0000-4000-8000-000000000010';
+  const ID_WRK = '11111111-0000-4000-8000-000000000011';
+  const ID_AUD = '11111111-0000-4000-8000-000000000012';
+  const ID_CLI_ROOT = '11111111-0000-4000-8000-000000000020';
+  const ID_CLI_WRK = '11111111-0000-4000-8000-000000000021';
+
+  let idxAuto = null;
+  let idxNull = null;
+  try {
+    // Historical IDE coordinator spawning 3 research (24K, 26K, 40K -> median 26K)
+    // and 2 self (30K, 34K -> median 32K) subagents.
+    writeTranscript(ideBrain, ID_HIST, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'hist' },
+      planner(1, 10, {
+        input: 70000,
+        calls: [
+          { name: 'invoke_subagent', args: { TypeName: 'research', Prompt: 'r1' } },
+          { name: 'invoke_subagent', args: { TypeName: 'research', Prompt: 'r2' } },
+          { name: 'invoke_subagent', args: { TypeName: 'research', Prompt: 'r3' } },
+          { name: 'invoke_subagent', args: { TypeName: 'self', Prompt: 's1' } },
+          { name: 'invoke_subagent', args: { TypeName: 'self', Prompt: 's2' } },
+        ],
+      }),
+      generic(2, 11, `{"conversationId": "${ID_RES1}"}`),
+      generic(3, 12, `{"conversationId": "${ID_RES2}"}`),
+      generic(4, 13, `{"conversationId": "${ID_RES3}"}`),
+      generic(5, 14, `{"conversationId": "${ID_SELF1}"}`),
+      generic(6, 15, `{"conversationId": "${ID_SELF2}"}`),
+    ]);
+    writeTranscript(ideBrain, ID_RES1, [planner(1, 20, { input: 24000 })]);
+    writeTranscript(ideBrain, ID_RES2, [planner(1, 21, { input: 26000 })]);
+    writeTranscript(ideBrain, ID_RES3, [planner(1, 22, { input: 40000 })]);
+    writeTranscript(ideBrain, ID_SELF1, [planner(1, 23, { input: 30000 })]);
+    writeTranscript(ideBrain, ID_SELF2, [planner(1, 24, { input: 34000 })]);
+
+    // Governed IDE tree: root (65K) -> lean-worker (15K, 2 turns) -> grandchild lean-auditor (14K, 2 turns).
+    // Note: lean-auditor is spawned by lean-worker (non-root member), exercising multi-level childTypes propagation!
+    writeTranscript(ideBrain, ID_GOV, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(100), content: 'gov' },
+      planner(1, 110, {
+        input: 65000,
+        calls: [{ name: 'invoke_subagent', args: { TypeName: 'lean-worker', Prompt: 'w' } }],
+      }),
+      generic(2, 111, `{"conversationId": "${ID_WRK}"}`),
+    ]);
+    writeTranscript(ideBrain, ID_WRK, [
+      planner(1, 120, {
+        input: 15000,
+        calls: [{ name: 'invoke_subagent', args: { TypeName: 'lean-auditor', Prompt: 'a' } }],
+      }),
+      generic(2, 121, `{"conversationId": "${ID_AUD}"}`),
+      planner(3, 130, { input: 1000, cacheRead: 15000 }),
+    ]);
+    writeTranscript(ideBrain, ID_AUD, [
+      planner(1, 125, { input: 14000 }),
+      planner(2, 128, { input: 500, cacheRead: 14000 }),
+    ]);
+
+    // CLI root has NO research/self runs -> CLI lean-worker must earn 0 phantom 1d savings.
+    writeTranscript(cliBrain, ID_CLI_ROOT, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(200), content: 'cli' },
+      planner(1, 210, {
+        input: 65000,
+        calls: [{ name: 'invoke_subagent', args: { TypeName: 'lean-worker', Prompt: 'cw' } }],
+      }),
+      generic(2, 211, `{"conversationId": "${ID_CLI_WRK}"}`),
+    ]);
+    writeTranscript(cliBrain, ID_CLI_WRK, [
+      planner(1, 220, { input: 14000 }),
+      planner(2, 225, { input: 1000, cacheRead: 14000 }),
+    ]);
+
+    idxAuto = createIndexer({
+      brainRoots: [{ path: ideBrain, env: 'ide' }, { path: cliBrain, env: 'cli' }],
+      telemetryDir: '',
+      abResultsDir: '',
+      watchTelemetry: false,
+    });
+    await idxAuto.start();
+    const trees = idxAuto.getTrees();
+    const govTree = trees.find((t) => t.rootId === ID_GOV);
+    const ev1d = govTree.events.filter((e) => e.tier === '1d');
+    // lean-worker: parent 65K, self median 32K, turn1 15K -> save 17K across 2 turns.
+    // lean-auditor: parent (ID_WRK) turn1 15K caps research median 26K -> bench 15K, turn1 14K -> save 1K across 2 turns.
+    const wrk1d = ev1d.filter((e) => e.convId === ID_WRK);
+    const aud1d = ev1d.filter((e) => e.convId === ID_AUD);
+    assert.deepEqual(wrk1d.map((e) => [e.uncached, e.cached]), [[17000, 0], [0, 17000]]);
+    assert.deepEqual(aud1d.map((e) => [e.uncached, e.cached]), [[1000, 0], [0, 1000]]);
+
+    const cliTree = trees.find((t) => t.rootId === ID_CLI_ROOT);
+    assert.equal(cliTree.events.filter((e) => e.tier === '1d').length, 0, 'CLI without research/self baselines claims 0 1d');
+
+    // Explicit baselines: null disables 1d auto-calibration.
+    idxNull = createIndexer({
+      brainRoots: [{ path: ideBrain, env: 'ide' }],
+      telemetryDir: '',
+      abResultsDir: '',
+      baselines: null,
+      watchTelemetry: false,
+    });
+    await idxNull.start();
+    const govNull = idxNull.getTrees().find((t) => t.rootId === ID_GOV);
+    assert.equal(govNull.events.filter((e) => e.tier === '1d').length, 0);
+  } finally {
+    if (idxAuto) idxAuto.stop();
+    if (idxNull) idxNull.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('upgrade 2: strict empirical Tier 2 (0 without ab-summary.json, calibrated from local A/B files, Mode 1-3 consistency)', async () => {
+  assert.equal(E.DEFAULT_TIER2_CALIBRATION, undefined, 'published 33% fallback constant removed');
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-u2-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  const abDir = path.join(tmp, 'ab-results');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const ID_LEAN_ROOT = '22222222-0000-4000-8000-000000000001';
+  const ID_LEAN_SUB = '22222222-0000-4000-8000-000000000002';
+  const ID_HIST_ROOT = '22222222-0000-4000-8000-000000000003';
+
+  // 1. Qualifying governed lean-worker tree (>= 6 turns, peakCtx >= 60K) with 1a duplicate read savings.
+  const body = listing(1, 50, 50, () => 'm'.repeat(40));
+  const dup = dupMsg('mod.js', '1234abcd', 2);
+  writeTranscript(brain, ID_LEAN_ROOT, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'build' },
+    planner(1, 10, { input: 20000, cacheRead: 45000, output: 200, calls: [readCall('/w/mod.js', 1, 50)] }),
+    generic(2, 11, body),
+    planner(3, 30, { input: 5000, cacheRead: 65000, output: 150, calls: [readCall('/w/mod.js', 1, 50)] }),
+    denied(4, 31, dup),
+    planner(5, 60, {
+      input: 4000, cacheRead: 72000, output: 150,
+      calls: [{ name: 'invoke_subagent', args: { TypeName: 'lean-worker', Prompt: 'edit' } }],
+    }),
+    generic(6, 61, `{"conversationId": "${ID_LEAN_SUB}"}`),
+    planner(7, 120, { input: 3000, cacheRead: 76000, output: 180 }),
+  ]);
+  writeTranscript(brain, ID_LEAN_SUB, [
+    planner(1, 70, { input: 15000, cacheRead: 0, output: 120 }),
+    planner(2, 85, { input: 3000, cacheRead: 15000, output: 120 }),
+    planner(3, 100, { input: 2000, cacheRead: 18000, output: 120 }),
+  ]);
+
+  // 2. Non-lean historical deep tree (7 turns, peakCtx 90K, zero lean subagents) -> MUST get 0 Tier-2 tokens!
+  writeTranscript(brain, ID_HIST_ROOT, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(200), content: 'old' },
+    planner(1, 210, { input: 30000, cacheRead: 30000, output: 100 }),
+    planner(2, 220, { input: 5000, cacheRead: 60000, output: 100 }),
+    planner(3, 230, { input: 5000, cacheRead: 65000, output: 100 }),
+    planner(4, 240, { input: 5000, cacheRead: 70000, output: 100 }),
+    planner(5, 250, { input: 5000, cacheRead: 75000, output: 100 }),
+    planner(6, 260, { input: 5000, cacheRead: 80000, output: 100 }),
+    planner(7, 270, { input: 5000, cacheRead: 85000, output: 100 }),
+  ]);
+
+  let idxNoAb = null;
+  let srv = null;
+  let idxDisabled = null;
+  try {
+    // Without physical ab-summary.json on disk, tier2Calibration resolves to null -> 0 Tier-2 tokens.
+    idxNoAb = createIndexer({
+      brainRoots: [{ path: brain, env: 'ide' }],
+      telemetryDir: tel,
+      abResultsDir: path.join(tmp, 'no-ab-dir'),
+      watchTelemetry: false,
+    });
+    await idxNoAb.start();
+    const noAbLean = idxNoAb.getTrees().find((t) => t.rootId === ID_LEAN_ROOT);
+    assert.equal(noAbLean.hasLeanSubagent, true);
+    assert.equal(noAbLean.tier2Rate, 0, 'missing ab-summary.json resolves tier2Rate to 0');
+    assert.equal(noAbLean.tier2, 0, 'missing ab-summary.json reports 0 Tier-2 tokens');
+
+    // When physical */ab-summary.json exists on disk, calibrateTier2 loads empirical savingsRate (20.0%).
+    fs.mkdirSync(path.join(abDir, 'run-01'), { recursive: true });
+    fs.writeFileSync(path.join(abDir, 'run-01', 'ab-summary.json'),
+      JSON.stringify({ baselineTokens: 200000, governedTokens: 160000 }));
+    srv = S.createDashboardServer({
+      port: 0,
+      now: () => TS0 + 400000,
+      indexerOptions: {
+        brainRoots: [{ path: brain, env: 'ide' }],
+        telemetryDir: tel,
+        abResultsDir: abDir,
+        watchTelemetry: false,
+      },
+    });
+    const info = await srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+
+    const trees = srv.indexer.getTrees();
+    const leanTree = trees.find((t) => t.rootId === ID_LEAN_ROOT);
+    const histTree = trees.find((t) => t.rootId === ID_HIST_ROOT);
+    assert.equal(leanTree.hasLeanSubagent, true);
+    assert.ok(Math.abs(leanTree.tier2Rate - 0.2) < 1e-9, 'ab-summary.json auto-calibrates savingsRate=0.20');
+    assert.ok(leanTree.tier2 > 0, 'qualifying lean-worker tree earns positive Tier-2 tokens when ab-summary.json exists');
+    assert.equal(histTree.hasLeanSubagent, false);
+    assert.equal(histTree.tier2, 0, 'non-lean historical tree gets strictly 0 Tier-2 tokens');
+
+    // Across Modes 1 (0.1x and 0.25x), 2, and 3 on cohort=governed & tier=all:
+    // - Tier 1 + Tier 2 never double-counts (netSaved == modeled ~20.0% of input),
+    // - /api/snapshot and /api/timeseries agree to floating-point precision.
+    for (const mode of [1, 2, 3]) {
+      for (const cw of ['0.1', '0.25']) {
+        const q = `?mode=${mode}&cachedWeight=${cw}&tier=all&cohort=governed&startMs=${TS0}&endMs=${TS0 + 400000}&bucket=1m`;
+        const snap = (await httpReq(info.port, '/api/snapshot' + q, { headers: auth })).json;
+        const ts = (await httpReq(info.port, '/api/timeseries' + q, { headers: auth })).json;
+        assert.equal(snap.overall.treeCount, 1);
+        assert.ok(snap.overall.verifiedTokens > 0, `mode ${mode} has Tier-1 verified tokens`);
+        assert.ok(snap.overall.calibratedTokens > 0, `mode ${mode} has Tier-2 calibrated tokens`);
+        assert.ok(snap.kpis.savingsPct > 19.0 && snap.kpis.savingsPct < 20.5,
+          `mode ${mode} cw=${cw} savingsPct=${snap.kpis.savingsPct} stays consistent near 20.0%`);
+        const sumNet = ts.buckets.reduce((s, b) => s + b.netTokens, 0);
+        const sumCal = ts.buckets.reduce((s, b) => s + b.calibratedTokens, 0);
+        assert.ok(Math.abs(sumNet - snap.kpis.totalSavedTokens) < 1e-6);
+        assert.ok(Math.abs(ts.summary.netTokens - snap.kpis.totalSavedTokens) < 1e-6);
+        assert.ok(Math.abs(sumCal - snap.overall.calibratedTokens) < 1e-6);
+      }
+    }
+
+    idxDisabled = createIndexer({
+      brainRoots: [{ path: brain, env: 'ide' }],
+      telemetryDir: tel,
+      abResultsDir: abDir,
+      tier2Calibration: null,
+      watchTelemetry: false,
+    });
+    await idxDisabled.start();
+    assert.equal(idxDisabled.getTrees().find((t) => t.rootId === ID_LEAN_ROOT).tier2, 0);
+  } finally {
+    if (idxNoAb) idxNoAb.stop();
+    if (srv) await srv.stop();
+    if (idxDisabled) idxDisabled.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('upgrade 3: cohort=governed excludes pre-plugin 1b-only trees while retaining all 4 governed signals', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-u3-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const ID_PRE_1B = '33333333-0000-4000-8000-000000000001';
+  const ID_LEAN_P = '33333333-0000-4000-8000-000000000002';
+  const ID_LEAN_C = '33333333-0000-4000-8000-000000000003';
+  const ID_TEL = '33333333-0000-4000-8000-000000000004';
+  const ID_NOTICE = '33333333-0000-4000-8000-000000000005';
+  const ID_DENY = '33333333-0000-4000-8000-000000000006';
+
+  // Pre-plugin historical tree: bounded read on 1,200-line file (earns 1b), zero governed signals.
+  writeTranscript(brain, ID_PRE_1B, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'pre' },
+    planner(1, 10, { input: 10000, calls: [readCall('/w/legacy.js', 1, 100)] }),
+    generic(2, 11, listing(1, 100, 1200, () => 'a'.repeat(55))),
+    planner(3, 20, { input: 2000, cacheRead: 12000 }),
+  ]);
+
+  // Signal 1: lean-auditor child.
+  writeTranscript(brain, ID_LEAN_P, [
+    planner(1, 30, { input: 20000, calls: [{ name: 'invoke_subagent', args: { TypeName: 'lean-auditor', Prompt: 'audit' } }] }),
+    generic(2, 31, `{"conversationId": "${ID_LEAN_C}"}`),
+  ]);
+  writeTranscript(brain, ID_LEAN_C, [planner(1, 35, { input: 13500 })]);
+
+  // Signal 2: hook telemetry event.
+  writeTranscript(brain, ID_TEL, [planner(1, 40, { input: 15000 })]);
+  fs.writeFileSync(path.join(tel, 'events-2026-12.jsonl'),
+    JSON.stringify({ v: 1, ts: TS0 + 40000, ev: 'confirm_read', convId: ID_TEL, projId: 'p-tel', projName: 'TelProj' }) + '\n');
+
+  // Signal 3: [token-governor] SYSTEM_MESSAGE notice.
+  writeTranscript(brain, ID_NOTICE, [
+    { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(50),
+      content: '[token-governor] Coordinator context is at ~82K tokens.' },
+    planner(1, 51, { input: 82000 }),
+  ]);
+
+  // Signal 4: deny_dup hook denial without telemetry file.
+  const b50 = listing(1, 50, 50, () => 'd'.repeat(40));
+  writeTranscript(brain, ID_DENY, [
+    planner(1, 60, { input: 12000, calls: [readCall('/w/d.js', 1, 50)] }),
+    generic(2, 61, b50),
+    planner(3, 62, { input: 1000, cacheRead: 12000, calls: [readCall('/w/d.js', 1, 50)] }),
+    denied(4, 63, dupMsg('d.js', 'deadbeef', 2)),
+    planner(5, 64, { input: 1000, cacheRead: 12500 }),
+  ]);
+
+  let srv = null;
+  try {
+    srv = S.createDashboardServer({
+      port: 0,
+      now: () => TS0 + 200000,
+      indexerOptions: { brainRoots: [{ path: brain, env: 'ide' }], telemetryDir: tel, watchTelemetry: false },
+    });
+    const info = await srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+
+    const byRoot = new Map(srv.indexer.getTrees().map((t) => [t.rootId, t]));
+    assert.equal(byRoot.get(ID_PRE_1B).isGoverned, false, '1b-only pre-plugin tree is NOT governed');
+    assert.equal(byRoot.get(ID_PRE_1B).events.filter((e) => e.tier === '1b').length, 0,
+      'ungoverned pre-plugin tree strips 1b events so 0 phantom savings are credited');
+    assert.equal(byRoot.get(ID_PRE_1B).transcriptReadCount, 1, 'ungoverned read tree retains read count for has_reads denominator');
+    assert.equal(byRoot.get(ID_LEAN_P).isGoverned, true);
+    assert.equal(byRoot.get(ID_TEL).isGoverned, true);
+    assert.equal(byRoot.get(ID_NOTICE).isGoverned, true);
+    assert.equal(byRoot.get(ID_DENY).isGoverned, true);
+
+    assert.equal(E.filterTrees([...byRoot.values()], { cohort: 'governed' }).length, 4);
+
+    // Default omitted ?cohort= and ?tier= resolve to 'has_reads' and 'verified'.
+    const defSnap = (await httpReq(info.port, '/api/snapshot', { headers: auth })).json;
+    assert.equal(defSnap.meta.cohort, 'has_reads');
+    assert.equal(defSnap.meta.tier, 'verified');
+    assert.equal(defSnap.meta.totalTrees, 5);
+    assert.equal(defSnap.meta.governedTrees, 4);
+    assert.equal(defSnap.overall.treeCount, 3, 'ungoverned ID_PRE_1B stays in has_reads denominator');
+
+    const govSnap = (await httpReq(info.port, '/api/snapshot?cohort=governed', { headers: auth })).json;
+    assert.equal(govSnap.meta.cohort, 'governed');
+    assert.equal(govSnap.overall.treeCount, 4);
+
+    // Verify 1b_enforced vs 1b_guided split in analyzeConversation and mechanismsDetailed.
+    const enforcedConv = E.analyzeConversation([
+      planner(1, 10, { calls: [readCall('/w/enf.js')] }),
+      denied(2, 11, rangeMsg('enf.js', 58000, 1000, 600)),
+      planner(3, 12, { calls: [readCall('/w/enf.js', 1, 200)] }),
+      generic(4, 13, listing(1, 200, 1000, () => 'e'.repeat(55))),
+      planner(5, 14),
+    ], { convId: 'enf' });
+    const guidedConv = E.analyzeConversation([
+      planner(1, 10, { calls: [readCall('/w/gui.js', 1, 200)] }),
+      generic(2, 11, listing(1, 200, 1000, () => 'g'.repeat(55))),
+      planner(3, 12),
+    ], { convId: 'gui' });
+    assert.equal(enforcedConv.events.find((e) => e.tier === '1b').enforced, true);
+    assert.equal(guidedConv.events.find((e) => e.tier === '1b').enforced, false);
+    const detKeys = defSnap.mechanismsDetailed.map((m) => m.key);
+    assert.deepEqual(detKeys, ['1a', '1b_enforced', '1b_guided', '1d', '2', '1c_1e']);
+
+    // Verify UI assets wire >= 1 read (has_reads) & Verified Direct Only (verified) as strict defaults.
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'index.html'), 'utf8');
+    const cohortOrder = [...indexHtml.matchAll(/data-cohort="([^"]+)"/g)].map((m) => m[1]);
+    assert.deepEqual(cohortOrder, ['has_reads', 'governed', 'all', 'cold', 'deep']);
+    assert.match(indexHtml, /data-tier="verified"\s+aria-pressed="true"/);
+    assert.match(indexHtml, /data-cohort="has_reads"\s+aria-pressed="true"/);
+    const appJs = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'app.js'), 'utf8');
+    assert.ok(appJs.includes("tier: 'verified'"), 'app.js defaults state.tier to verified');
+    assert.ok(appJs.includes("cohort: 'has_reads'"), 'app.js defaults state.cohort to has_reads');
+    assert.equal(appJs.includes('initialCohortChecked'), false, 'no startup governed auto-switch');
+    assert.ok(appJs.includes("governedTrees + ' governed)'"), 'hero subtitle shows governed coverage');
+  } finally {
+    if (srv) await srv.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('upgrade 4: --port <busyPort> --port-fallback binds ephemeral port while explicit --port without fallback exits 1', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-u4-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+  writeTranscript(brain, CONV_A, [planner(1, 10, { input: 5000 })]);
+
+  // Verify parseCliArgs flag combinations.
+  assert.equal(S.parseCliArgs([]).portFallback, true, 'omitted --port enables automatic fallback');
+  assert.equal(S.parseCliArgs(['--port', '47821']).portFallback, false, 'explicit --port disables fallback by default');
+  assert.equal(S.parseCliArgs(['--port', '47821', '--port-fallback']).portFallback, true, '--port-fallback enables fallback');
+
+  // Hold a local loopback TCP port with a dummy server.
+  const blocker = net.createServer();
+  await new Promise((resolve, reject) => {
+    blocker.once('error', reject);
+    blocker.listen(0, '127.0.0.1', resolve);
+  });
+  const busyPort = blocker.address().port;
+  const serverJs = path.join(__dirname, '..', 'dashboard', 'server.js');
+
+  try {
+    // 1. Explicit --port <busyPort> WITHOUT --port-fallback fails with exit code 1.
+    const failRun = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [
+        serverJs, '--port', String(busyPort), '--no-watch', '--brain-root', brain, '--telemetry-dir', tel,
+      ], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let stderr = '';
+      child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stderr }));
+    });
+    assert.equal(failRun.code, 1, 'explicit busy --port without --port-fallback must exit 1');
+    assert.match(failRun.stderr, /EADDRINUSE/);
+
+    // 2. --port <busyPort> --port-fallback logs [INFO] on stderr and binds an ephemeral port > 0 != busyPort.
+    const okRun = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [
+        serverJs, '--port', String(busyPort), '--port-fallback', '--no-watch', '--brain-root', brain, '--telemetry-dir', tel,
+      ], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try { child.kill(); } catch { /* ignore */ }
+          reject(new Error('port-fallback readiness timeout; stderr=' + stderr));
+        }
+      }, 5000);
+      child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+      child.stdout.on('data', (c) => {
+        stdout += c.toString('utf8');
+        const nl = stdout.indexOf('\n');
+        if (nl >= 0 && !settled) {
+          settled = true;
+          clearTimeout(timer);
+          const payload = JSON.parse(stdout.slice(0, nl).trim());
+          try { child.kill(); } catch { /* ignore */ }
+          resolve({ payload, stderr });
+        }
+      });
+      child.on('error', (err) => {
+        if (!settled) { settled = true; clearTimeout(timer); reject(err); }
+      });
+      child.on('close', (code) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(`CLI exited early (${code}): ${stderr}`));
+        }
+      });
+    });
+    assert.equal(okRun.payload.status, 'listening');
+    assert.ok(Number.isInteger(okRun.payload.port) && okRun.payload.port > 0 && okRun.payload.port !== busyPort);
+    assert.ok(okRun.stderr.includes(`[INFO] Port ${busyPort} unavailable (`), 'stderr reports port fallback');
+  } finally {
+    await new Promise((resolve) => blocker.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('codex P2 regressions: sweepOnce inactive reactivation, ungoverned 1e exclusion, epoch-scoped fullBytes, and SSE onopen refresh', async () => {
+  // (a) sweepOnce() reactivates and ingests new turns appended to an inactive (> 2h old) conversation without telemetry.
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-p2-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+  const CONV_OLD = '99999999-0000-4000-8000-000000000001';
+  const oldFile = writeTranscript(brain, CONV_OLD, [planner(1, 10, { input: 5000 })]);
+  const oldTime = new Date(Date.now() - (ACTIVE_WINDOW_MS + 3600 * 1000));
+  fs.utimesSync(oldFile, oldTime, oldTime);
+
+  const changeBatches = [];
+  const idx = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    telemetryDir: tel,
+    watchTelemetry: false,
+    onChange: (ids) => changeBatches.push(ids),
+  });
+  try {
+    idx.sweepOnce();
+    assert.equal(idx.listConversations().find((c) => c.convId === CONV_OLD).records, 1);
+    assert.equal(idx.getActiveConvIds().includes(CONV_OLD), false, 'older than 2h conversation starts inactive');
+
+    // Append a new turn without any hook telemetry.
+    fs.appendFileSync(oldFile, JSON.stringify(planner(2, 20, { input: 9000 })) + '\n');
+    assert.deepEqual(idx.pollOnce(), [], 'pollOnce only checks activeConvSet before sweepOnce reactivation');
+    assert.equal(idx.listConversations().find((c) => c.convId === CONV_OLD).records, 1);
+
+    changeBatches.length = 0;
+    const swept = idx.sweepOnce();
+    assert.deepEqual(swept, [CONV_OLD], 'sweepOnce detects transcript growth on inactive conversation');
+    assert.deepEqual(changeBatches, [[CONV_OLD]], 'sweepOnce fires onChange for reactivated conversation');
+    assert.equal(idx.listConversations().find((c) => c.convId === CONV_OLD).records, 2);
+    assert.equal(idx.getTrees().find((t) => t.rootId === CONV_OLD).turnCount, 2);
+    assert.equal(idx.getActiveConvIds().includes(CONV_OLD), true, 'sweepOnce reactivates conversation into activeConvSet');
+
+    // Once reactivated, pollOnce immediately picks up subsequent turns.
+    fs.appendFileSync(oldFile, JSON.stringify(planner(3, 30, { input: 11000 })) + '\n');
+    assert.deepEqual(idx.pollOnce(), [CONV_OLD]);
+    assert.equal(idx.listConversations().find((c) => c.convId === CONV_OLD).records, 3);
+  } finally {
+    idx.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // (b) analyzeTree() produces 0 events (0 1b and 0 1e) on an ungoverned cold coordinator + research tree,
+  //     while still producing negative 1e on a governed cold coordinator + lean-worker tree.
+  const ROOT_U = '99999999-0000-4000-8000-000000000010';
+  const SUB_R = '99999999-0000-4000-8000-000000000011';
+  const ungovRoot = E.analyzeConversation([
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'pre-plugin' },
+    planner(1, 10, { input: 18000, calls: [readCall('/w/pre.js', 1, 100)] }),
+    generic(2, 11, listing(1, 100, 1200, () => 'p'.repeat(55))),
+    planner(3, 20, { input: 20000, calls: [{ name: 'invoke_subagent', args: { Model: 'm', Prompt: 'check', Role: 'researcher', TypeName: 'research' } }] }),
+    generic(4, 21, `Created the following subagent:\n{"conversationId": "${SUB_R}"}`),
+    planner(5, 30, { input: 21000 }),
+  ], { convId: ROOT_U });
+  const ungovSub = E.analyzeConversation([
+    planner(1, 22, { input: 30000 }),
+    planner(2, 24, { input: 30000 }),
+    planner(3, 26, { input: 30000 }),
+  ], { convId: SUB_R, role: 'sub' });
+  assert.ok(ungovRoot.events.some((e) => e.tier === '1b'), 'raw conversation has candidate 1b before tree governance gate');
+  assert.ok(E.overDelegationEvents(ungovRoot, [ungovSub]).length > 0, 'pure overDelegationEvents stays unchanged');
+  const ungovTree = E.analyzeTree(
+    { rootId: ROOT_U, members: [ROOT_U, SUB_R], parentOf: { [SUB_R]: ROOT_U } },
+    new Map([[ROOT_U, ungovRoot], [SUB_R, ungovSub]]),
+  );
+  assert.equal(ungovTree.isGoverned, false);
+  assert.deepEqual(ungovTree.events, [], 'ungoverned cold coordinator + research tree emits 0 1b and 0 1e events');
+  assert.equal(E.aggregate(E.filterTrees([ungovTree]), 1).saved, 0);
+
+  const ROOT_G = '99999999-0000-4000-8000-000000000012';
+  const SUB_L = '99999999-0000-4000-8000-000000000013';
+  const govRoot = E.analyzeConversation([
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'governed' },
+    planner(1, 10, { input: 20000, calls: [{ name: 'invoke_subagent', args: { Model: 'm', Prompt: 'work', Role: 'worker', TypeName: 'lean-worker' } }] }),
+    generic(2, 11, `Created the following subagent:\n{"conversationId": "${SUB_L}"}`),
+    planner(3, 20, { input: 21000 }),
+  ], { convId: ROOT_G });
+  const govSub = E.analyzeConversation([
+    planner(1, 12, { input: 30000 }),
+    planner(2, 14, { input: 30000 }),
+    planner(3, 16, { input: 30000 }),
+  ], { convId: SUB_L, role: 'sub' });
+  const govTree = E.analyzeTree(
+    { rootId: ROOT_G, members: [ROOT_G, SUB_L], parentOf: { [SUB_L]: ROOT_G } },
+    new Map([[ROOT_G, govRoot], [SUB_L, govSub]]),
+  );
+  assert.equal(govTree.isGoverned, true);
+  const gov1e = govTree.events.filter((e) => e.tier === '1e');
+  assert.equal(gov1e.length, 3, 'governed cold coordinator + lean-worker tree retains 1e penalty');
+  assert.ok(gov1e.reduce((s, e) => s + e.uncached + e.cached, 0) < 0);
+
+  // (c) analyzeConversation() keeps epoch 0's 1b saved tokens unchanged when epoch 1 reads a larger 400,000-byte version.
+  const ep0Records = [
+    planner(1, 10, { input: 10000, calls: [readCall('/w/grow.js', 1, 200), readCall('/w/grow.js', 801, 950)] }),
+    generic(2, 11, listing(1, 200, 1000, () => 'a'.repeat(50))),
+    generic(3, 11, listing(801, 950, 1000, () => 'a'.repeat(50))),
+    planner(4, 12, { input: 2000, cacheRead: 12000 }),
+  ];
+  const ep0Only = E.analyzeConversation(ep0Records, { convId: 'ep-grow' });
+  const ep0EventsBefore = ep0Only.events.filter((e) => e.tier === '1b');
+  assert.equal(ep0EventsBefore.length, 1);
+  assert.ok(ep0EventsBefore[0].uncached > 0);
+  assert.equal(ep0EventsBefore[0].enforced, false);
+
+  const ep0And1Records = [
+    ...ep0Records,
+    { step_index: 5, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', created_at: iso(20), content: '# Resuming from a compaction\nCompacted state' },
+    planner(6, 21, { input: 5000, calls: [readCall('/w/grow.js')] }),
+    denied(7, 22, rangeMsg('grow.js', 400000, 6000, 600)),
+    planner(8, 23, { input: 5200, calls: [readCall('/w/grow.js', 1, 200), readCall('/w/grow.js', 801, 950)] }),
+    generic(9, 24, listing(1, 200, 6000, () => 'a'.repeat(50))),
+    generic(10, 24, listing(801, 950, 6000, () => 'a'.repeat(50))),
+    planner(11, 25, { input: 1000, cacheRead: 9000 }),
+  ];
+  const epBoth = E.analyzeConversation(ep0And1Records, {
+    convId: 'ep-grow',
+    telemetry: [{ stepIdx: 9, fullBytes: 400000 }],
+  });
+  const epBoth1b = epBoth.events.filter((e) => e.tier === '1b');
+  assert.equal(epBoth1b.length, 2);
+  assert.deepEqual(epBoth1b[0], ep0EventsBefore[0], 'epoch 0 1b savings and enforced flag stay strictly unchanged');
+  assert.equal(epBoth1b[1].enforced, true, 'epoch 1 1b reflects epoch 1 deny_range enforcement');
+  assert.ok(epBoth1b[1].uncached > epBoth1b[0].uncached, 'epoch 1 uses its own 400,000-byte fullBytes');
+
+  // (d) app.js es.onopen triggers scheduleRefresh() on initial attach and SSE reconnect.
+  const vm = require('node:vm');
+  const appCode = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'app.js'), 'utf8');
+  const makeEl = () => ({
+    style: {},
+    textContent: '',
+    className: '',
+    value: 'all',
+    width: 0,
+    height: 0,
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return true; } },
+    setAttribute() {},
+    getAttribute() { return ''; },
+    addEventListener() {},
+    appendChild() {},
+    replaceChildren() {},
+    getBoundingClientRect() { return { width: 320, height: 200, left: 0, top: 0 }; },
+    getContext() { return null; },
+  });
+  const timers = new Map();
+  let nextTimerId = 1;
+  const esInstances = [];
+  let snapshotFetches = 0;
+
+  function MockEventSource(url) {
+    this.url = url;
+    this.readyState = 0;
+    this.listeners = {};
+    esInstances.push(this);
+  }
+  MockEventSource.prototype.addEventListener = function (name, fn) { this.listeners[name] = fn; };
+  MockEventSource.prototype.close = function () { this.readyState = 2; };
+
+  const mockSnap = {
+    generatedAtMs: TS0,
+    meta: { mode: 1, tier: 'verified', firewallZone: 'COLD', liveContextTokens: 0, totalTrees: 0, governedTrees: 0 },
+    overall: { treeCount: 0, netSavedTokens: 0, actualTokens: 0, savingsPct: 0, p50Tokens: 0, p90Tokens: 0, calibratedTokens: 0 },
+    kpis: { totalSavedTokens: 0, totalActualTokens: 0, savingsPct: 0, p50Tokens: 0, p90Tokens: 0, peakContextSavedTokens: 0, ceilingBreaches: 0 },
+    projects: [],
+    mechanisms: [],
+    mechanismsDetailed: [],
+    gateHealth: [],
+  };
+  const mockTs = { bucket: 'hour', autoCoarsened: false, buckets: [], summary: { netTokens: 0 } };
+  const mockWindow = {
+    localStorage: { getItem() { return null; }, setItem() {} },
+    matchMedia() { return { matches: false }; },
+    EventSource: MockEventSource,
+    devicePixelRatio: 1,
+    addEventListener() {},
+  };
+  const sandbox = {
+    window: mockWindow,
+    location: { search: '', pathname: '/' },
+    history: { replaceState() {} },
+    document: {
+      hidden: false,
+      documentElement: makeEl(),
+      body: makeEl(),
+      getElementById() { return makeEl(); },
+      querySelectorAll() { return []; },
+      createElement() { return makeEl(); },
+      createElementNS() { return makeEl(); },
+      createTextNode(s) { return { textContent: s }; },
+      addEventListener() {},
+    },
+    getComputedStyle() { return { getPropertyValue() { return ''; } }; },
+    EventSource: MockEventSource,
+    URLSearchParams,
+    setTimeout(fn, ms) { const id = nextTimerId++; timers.set(id, { fn, ms }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    setInterval() { return 999; },
+    clearInterval() {},
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.startsWith('/api/snapshot')) {
+        snapshotFetches += 1;
+        return { status: 200, ok: true, json: async () => mockSnap };
+      }
+      if (u.startsWith('/api/timeseries')) {
+        return { status: 200, ok: true, json: async () => mockTs };
+      }
+      return { status: 200, ok: true, json: async () => ({ projects: [] }) };
+    },
+  };
+  vm.runInNewContext(appCode, sandbox);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(esInstances.length, 1);
+  assert.equal(snapshotFetches, 1, 'initial bootstrap issues 1 snapshot refresh');
+  assert.equal(timers.size, 0);
+
+  // SSE open schedules a debounced refresh to reconcile the startup gap.
+  esInstances[0].readyState = 1;
+  esInstances[0].onopen();
+  assert.equal(timers.size, 1, 'es.onopen calls scheduleRefresh()');
+  const firstOpenTimer = [...timers.values()][0];
+  timers.clear();
+  firstOpenTimer.fn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotFetches, 2, 'es.onopen scheduled refresh fetches fresh snapshot');
+
+  // SSE disconnect + reconnect triggers another scheduleRefresh().
+  esInstances[0].readyState = 0;
+  esInstances[0].onerror();
+  esInstances[0].readyState = 1;
+  esInstances[0].onopen();
+  assert.equal(timers.size, 1, 'reconnect es.onopen calls scheduleRefresh() again');
+  const reconnectTimer = [...timers.values()][0];
+  timers.clear();
+  reconnectTimer.fn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotFetches, 3, 'reconnect es.onopen reconciles missed updates');
+});
+
+test('upgrades 2 & 3: pure 360deg savings donut (r=84 butt), most-recent LIVE CTX linear bar, asymptotic 340K marker, and frosted tooltips', async () => {
+  // 1. Most-recently-active root chat drives meta.liveContextTokens & meta.firewallZone while preserving 2h peak maxActiveContextTokens.
+  const fx = makeTempServerFixture();
+  try {
+    const info = await fx.srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+    const snapRes = await httpReq(info.port, '/api/snapshot?mode=1&tier=verified&cohort=has_reads&window=all', { headers: auth });
+    assert.equal(snapRes.status, 200);
+    const meta = snapRes.json.meta;
+    assert.equal(meta.liveContextTokens, 3000);
+    assert.equal(meta.firewallZone, 'COLD');
+    assert.equal(meta.maxActiveContextTokens, 140000);
+    assert.equal(meta.mostRecentContextTokens, 3000);
+    assert.equal(meta.mostRecentFirewallZone, 'COLD');
+    assert.equal(meta.liveContextProjName, E.UNASSIGNED.projName);
+  } finally {
+    await fx.srv.stop();
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+
+  const synthTrees = [
+    {
+      rootId: 'r1',
+      members: ['r1'],
+      project: { projId: 'alpha', projName: 'Project Alpha' },
+      turns: [{ isRoot: true, tsMs: TS0 + 1000, turnIdx: 4, ctx: 340000 }],
+    },
+    {
+      rootId: 'r2',
+      members: ['r2'],
+      project: { projId: 'beta', projName: 'Project Beta' },
+      turns: [{ isRoot: true, tsMs: TS0 + 9000, turnIdx: 2, ctx: 18400 }],
+    },
+  ];
+  const synthActive = new Set(['r1', 'r2']);
+  const synthDetails = S.computeLiveContextDetails(synthTrees, synthActive);
+  assert.equal(S.computeLiveContextTokens(synthTrees, synthActive), 18400);
+  assert.equal(synthDetails.liveContextTokens, 18400);
+  assert.equal(synthDetails.firewallZone, 'COLD');
+  assert.equal(synthDetails.mostRecentContextTokens, 18400);
+  assert.equal(synthDetails.mostRecentFirewallZone, 'COLD');
+  assert.equal(synthDetails.maxActiveContextTokens, 340000);
+  assert.equal(synthDetails.liveContextProjName, 'Project Beta');
+
+  // 2. Static index.html geometry: pure 360deg r=84 butt-capped donut + separate horizontal .live-ctx-dock (zero outer horseshoe or floating callouts).
+  const pubDir = path.join(__dirname, '..', 'dashboard', 'public');
+  const html = fs.readFileSync(path.join(pubDir, 'index.html'), 'utf8');
+  assert.match(html, /id="reactor-svg"[^>]*viewBox="0 0 220 220"/);
+  assert.match(html, /id="savings-donut-track"[^>]*r="84"[^>]*stroke-width="14"/);
+  assert.match(html, /id="savings-donut-fill"[^>]*r="84"[^>]*stroke-width="14"[^>]*stroke-linecap="butt"/);
+  for (const removedId of ['reactor-track', 'arc-cold', 'arc-warm', 'arc-delegate', 'arc-firewall', 'reactor-needle-group']) {
+    assert.equal(html.includes(`id="${removedId}"`), false, `${removedId} outer horseshoe element must be removed`);
+  }
+  assert.equal(html.includes('ring-callout'), false, 'floating .ring-callout labels must be removed');
+  assert.match(html, /id="live-ctx-dock"[^>]*class="live-ctx-dock"/);
+  for (const segId of ['ctx-seg-cold', 'ctx-seg-warm', 'ctx-seg-delegate', 'ctx-seg-firewall', 'ctx-bar-marker']) {
+    assert.ok(html.includes(`id="${segId}"`), `horizontal LIVE CTX meter includes #${segId}`);
+  }
+  assert.match(html, /id="hud-tooltip"[^>]*role="tooltip"/);
+  assert.ok(html.includes('id="hud-tooltip-title"') && html.includes('id="hud-tooltip-body"'));
+
+  // 3. VM test of app.js pure donut math (r=84), linear/asymptotic #ctx-bar-marker, single-active .ctx-seg, and delegated #hud-tooltip.
+  const vm = require('node:vm');
+  const appCode = fs.readFileSync(path.join(pubDir, 'app.js'), 'utf8');
+  const byId = new Map();
+  const docListeners = new Map();
+
+  function makeRichEl(id = '') {
+    const attrs = new Map();
+    const classes = new Set(id === 'hud-tooltip' ? ['hud-tooltip', 'hidden'] : []);
+    const el = {
+      id,
+      style: {},
+      textContent: '',
+      className: '',
+      value: 'all',
+      width: 0,
+      height: 0,
+      parentNode: null,
+      parentElement: null,
+      firstChild: null,
+      children: [],
+      classList: {
+        add(...names) { for (const n of names) classes.add(n); },
+        remove(...names) { for (const n of names) classes.delete(n); },
+        toggle(name, force) {
+          const next = force === undefined ? !classes.has(name) : !!force;
+          if (next) classes.add(name);
+          else classes.delete(name);
+          return next;
+        },
+        contains(name) { return classes.has(name); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : ''; },
+      addEventListener() {},
+      appendChild(child) {
+        if (child && typeof child === 'object') {
+          child.parentNode = el;
+          child.parentElement = el;
+          el.children.push(child);
+          el.firstChild = el.children[0] || null;
+        }
+      },
+      removeChild(child) {
+        const idx = el.children.indexOf(child);
+        if (idx >= 0) el.children.splice(idx, 1);
+        el.firstChild = el.children[0] || null;
+      },
+      replaceChildren() {
+        el.children.length = 0;
+        el.firstChild = null;
+      },
+      getBoundingClientRect() { return { width: 260, height: 88, left: 100, top: 80 }; },
+      getContext() { return null; },
+    };
+    return el;
+  }
+
+  function getEl(id) {
+    if (!byId.has(id)) byId.set(id, makeRichEl(id));
+    return byId.get(id);
+  }
+
+  let currentSnap = {
+    generatedAtMs: TS0,
+    meta: {
+      mode: 1,
+      tier: 'verified',
+      firewallZone: 'COLD',
+      liveContextTokens: 0,
+      mostRecentContextTokens: 0,
+      mostRecentFirewallZone: 'COLD',
+      maxActiveContextTokens: 0,
+      liveContextProjName: 'Project Alpha',
+      activeConversations: 1,
+      totalTrees: 4,
+      governedTrees: 2,
+    },
+    overall: { treeCount: 4, netSavedTokens: 0, actualTokens: 100000, savingsPct: 0, p50Tokens: 0, p90Tokens: 18500, calibratedTokens: 0 },
+    kpis: { totalSavedTokens: 0, totalActualTokens: 100000, savingsPct: 0, p50Tokens: 0, p90Tokens: 18500, peakSavedTokens: 0, ceilingMarginTokens: 135000 },
+    projects: [],
+    mechanisms: [],
+    mechanismsDetailed: [],
+    gateHealth: [],
+  };
+
+  let openEs = null;
+  function CapturingES() {
+    this.readyState = 1;
+    this.listeners = {};
+    openEs = this;
+  }
+  CapturingES.prototype.addEventListener = function (n, fn) { this.listeners[n] = fn; };
+  CapturingES.prototype.close = function () {};
+
+  const timers = [];
+  const sandbox = {
+    window: {
+      localStorage: { getItem() { return null; }, setItem() {} },
+      matchMedia() { return { matches: false }; },
+      EventSource: CapturingES,
+      devicePixelRatio: 1,
+      addEventListener() {},
+    },
+    location: { search: '', pathname: '/' },
+    history: { replaceState() {} },
+    document: {
+      hidden: false,
+      documentElement: makeRichEl('html'),
+      body: makeRichEl('body'),
+      getElementById: getEl,
+      querySelectorAll() { return []; },
+      createElement(tag) { return makeRichEl(tag); },
+      createElementNS(_ns, tag) { return makeRichEl(tag); },
+      createTextNode(s) { return { textContent: s }; },
+      addEventListener(name, fn) { docListeners.set(name, fn); },
+    },
+    getComputedStyle() { return { getPropertyValue() { return ''; } }; },
+    EventSource: CapturingES,
+    URLSearchParams,
+    setTimeout(fn) { timers.push(fn); return timers.length; },
+    clearTimeout() {},
+    setInterval() { return 1; },
+    clearInterval() {},
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.startsWith('/api/snapshot')) return { status: 200, ok: true, json: async () => currentSnap };
+      if (u.startsWith('/api/timeseries')) return { status: 200, ok: true, json: async () => ({ autoCoarsened: false, buckets: [] }) };
+      return { status: 200, ok: true, json: async () => ({ projects: [{ projId: 'alpha', projName: 'Project Alpha', treeCount: 4 }] }) };
+    },
+  };
+
+  vm.runInNewContext(appCode, sandbox);
+  await new Promise((r) => setImmediate(r));
+
+  const donutFill = getEl('savings-donut-fill');
+  const markerEl = getEl('ctx-bar-marker');
+  const circ = 2 * Math.PI * 84;
+  const ctxSegs = [
+    ['COLD', getEl('ctx-seg-cold')],
+    ['WARM', getEl('ctx-seg-warm')],
+    ['DELEGATE', getEl('ctx-seg-delegate')],
+    ['FIREWALL', getEl('ctx-seg-firewall')],
+  ];
+
+  async function pushSnapshot(patchMeta, patchKpis) {
+    currentSnap = {
+      ...currentSnap,
+      meta: { ...currentSnap.meta, ...patchMeta },
+      overall: { ...currentSnap.overall, ...patchKpis },
+      kpis: { ...currentSnap.kpis, ...patchKpis },
+    };
+    openEs.listeners.update();
+    const fn = timers.pop();
+    fn();
+    await new Promise((r) => setImmediate(r));
+  }
+
+  // (a) 0% savings & 0 live context -> empty donut track (0 dash, opacity 0), single COLD .seg-active, marker at 0.00%.
+  assert.equal(getEl('reactor-ticks').children.length, 4, '4 cardinal tick marks at 0%, 25%, 50%, 75%');
+  assert.equal(donutFill.getAttribute('opacity'), '0');
+  assert.ok(donutFill.getAttribute('stroke-dasharray').startsWith('0.00 '));
+  assert.deepEqual(
+    ctxSegs.filter(([, el]) => el.classList.contains('seg-active')).map(([k]) => k),
+    ['COLD'],
+  );
+  assert.equal(markerEl.style.left, '0.00%');
+  assert.equal(getEl('reactor-badge').textContent, 'COLD');
+
+  // (b) 5.8% savings + 92K DELEGATE zone + 135K boundary check -> exact 5.8% of 2*pi*84, marker in (44.4, 75], only DELEGATE .seg-active.
+  await pushSnapshot(
+    { firewallZone: 'DELEGATE', liveContextTokens: 92000, mostRecentContextTokens: 92000, mostRecentFirewallZone: 'DELEGATE', maxActiveContextTokens: 92000 },
+    { savingsPct: 5.8, totalSavedTokens: 5800, totalActualTokens: 94200 },
+  );
+  assert.equal(donutFill.getAttribute('opacity'), '1');
+  const dash58 = parseFloat(donutFill.getAttribute('stroke-dasharray').split(' ')[0]);
+  assert.ok(Math.abs(dash58 - (0.058 * circ)) < 0.05, `expected ~${(0.058 * circ).toFixed(2)} at 5.8%, got ${dash58}`);
+  assert.deepEqual(
+    ctxSegs.filter(([, el]) => el.classList.contains('seg-active')).map(([k]) => k),
+    ['DELEGATE'],
+  );
+  const marker92k = parseFloat(markerEl.style.left);
+  assert.ok(marker92k > 44.4 && marker92k < 75.0, `92K marker ${marker92k}% sits linearly inside DELEGATE (44.4%, 75%)`);
+  assert.equal(getEl('reactor-badge').textContent, 'DELEGATE');
+
+  await pushSnapshot(
+    { firewallZone: 'FIREWALL', liveContextTokens: 135000, mostRecentContextTokens: 135000, mostRecentFirewallZone: 'FIREWALL', maxActiveContextTokens: 135000 },
+    { savingsPct: 5.8, totalSavedTokens: 5800, totalActualTokens: 94200 },
+  );
+  assert.equal(markerEl.style.left, '75.00%', '135K ceiling maps linearly to 75.00%');
+
+  // (c) 32.4% savings + 340K FIREWALL zone -> exact 32.4% of 2*pi*84, single FIREWALL .seg-active, asymptotic marker in (75%, 98%).
+  await pushSnapshot(
+    {
+      firewallZone: 'FIREWALL',
+      liveContextTokens: 340000,
+      mostRecentContextTokens: 340000,
+      mostRecentFirewallZone: 'FIREWALL',
+      maxActiveContextTokens: 340000,
+      liveContextProjName: 'Project Alpha',
+    },
+    { savingsPct: 32.4, totalSavedTokens: 61067339, totalActualTokens: 127412102, p50Tokens: 0, p90Tokens: 42500 },
+  );
+  const dash324 = parseFloat(donutFill.getAttribute('stroke-dasharray').split(' ')[0]);
+  assert.ok(Math.abs(dash324 - (0.324 * circ)) < 0.05, `expected ~${(0.324 * circ).toFixed(2)} at 32.4%, got ${dash324}`);
+  assert.equal(getEl('reactor-sub').textContent, '61.1M of 188M');
+  assert.deepEqual(
+    ctxSegs.filter(([, el]) => el.classList.contains('seg-active')).map(([k]) => k),
+    ['FIREWALL'],
+  );
+  const marker340k = parseFloat(markerEl.style.left);
+  assert.ok(marker340k > 75.0 && marker340k < 98.0, `340K marker ${marker340k}% must sit asymptotically inside (75%, 98%)`);
+  assert.equal(getEl('reactor-badge').textContent, 'FIREWALL');
+
+  // Newer 18.4K green chat following older 340K peak returns meter & badge to COLD (0..33.33%) while preserving 340K 2h peak in tooltips.
+  await pushSnapshot(
+    {
+      firewallZone: 'COLD',
+      liveContextTokens: 18400,
+      mostRecentContextTokens: 18400,
+      mostRecentFirewallZone: 'COLD',
+      maxActiveContextTokens: 340000,
+      liveContextProjName: 'Project Beta',
+    },
+    { savingsPct: 15.9, totalSavedTokens: 61067339, totalActualTokens: 322000000, p50Tokens: 0, p90Tokens: 42500 },
+  );
+  assert.deepEqual(
+    ctxSegs.filter(([, el]) => el.classList.contains('seg-active')).map(([k]) => k),
+    ['COLD'],
+  );
+  const marker18k = parseFloat(markerEl.style.left);
+  assert.ok(marker18k > 0 && marker18k < 33.33, `18.4K marker ${marker18k}% sits linearly inside COLD (0%, 33.33%)`);
+  assert.equal(getEl('reactor-badge').textContent, 'COLD');
+  assert.equal(getEl('reactor-sub').textContent, '61.1M of 383M');
+
+  // (d) Delegated #hud-tooltip hover explanations on P50, P90, FIREWALL >= 135K, Savings Donut, and LIVE CTX dock.
+  const hudTip = getEl('hud-tooltip');
+  const hudTitle = getEl('hud-tooltip-title');
+  const hudBody = getEl('hud-tooltip-body');
+  const onMouseOver = docListeners.get('mouseover');
+  const onKeyDown = docListeners.get('keydown');
+
+  const p50Child = makeRichEl('p50-child');
+  getEl('kpi-p50-col').appendChild(p50Child);
+  onMouseOver({ target: p50Child, clientX: 600, clientY: 200 });
+  assert.equal(hudTip.classList.contains('hidden'), false);
+  assert.equal(hudTip.getAttribute('aria-hidden'), 'false');
+  assert.match(hudTitle.textContent, /P50/);
+  assert.match(hudBody.textContent, /50th percentile/i);
+  assert.match(hudBody.textContent, /Governed/);
+
+  onMouseOver({ target: getEl('kpi-p90-col'), clientX: 1260, clientY: 790 });
+  assert.match(hudTitle.textContent, /P90/);
+  assert.match(hudBody.textContent, /90th percentile/i);
+  const clampedLeft = parseInt(hudTip.style.left, 10);
+  const clampedTop = parseInt(hudTip.style.top, 10);
+  assert.ok(clampedLeft >= 12 && clampedLeft <= 1280 - 260 - 12, `tooltip left ${clampedLeft} clamped >= 12px inside viewport`);
+  assert.ok(clampedTop >= 12 && clampedTop <= 800 - 88 - 12, `tooltip top ${clampedTop} clamped >= 12px inside viewport`);
+
+  onMouseOver({ target: getEl('zone-pill-firewall'), clientX: 300, clientY: 90 });
+  assert.match(hudTitle.textContent, /FIREWALL/);
+  assert.match(hudBody.textContent, /18\.4K/);
+  assert.match(hudBody.textContent, /\b340K\b/);
+  assert.ok(
+    hudBody.textContent.includes('Run /compact in the large chat to summarize history below 60K, or start a fresh chat tab for your next task.'),
+    'FIREWALL tooltip explains how to return to green COLD < 60K',
+  );
+
+  onMouseOver({ target: getEl('savings-donut-fill'), clientX: 520, clientY: 210 });
+  assert.match(hudTitle.textContent, /Savings Donut/);
+  assert.match(hudBody.textContent, /15\.9% saved/);
+  assert.match(hudBody.textContent, /61,067,339 saved vs 383,067,339 counterfactual baseline; 322,000,000 actual/);
+
+  onMouseOver({ target: getEl('live-ctx-dock'), clientX: 520, clientY: 310 });
+  assert.match(hudTitle.textContent, /LIVE CTX/);
+  assert.match(hudBody.textContent, /18\.4K/);
+  assert.match(hudBody.textContent, /\b340K\b/);
+  assert.ok(hudBody.textContent.includes('Run /compact in the large chat'));
+
+  onKeyDown({ key: 'Escape' });
+  assert.equal(hudTip.classList.contains('hidden'), true);
+  assert.equal(hudTip.getAttribute('aria-hidden'), 'true');
+});
+
+test('codex round-2 P2 regressions: activeConvSet expiry notify, parallel plannerStep deny_dup match, and delayed telemetryDir catch-up', async () => {
+  // (a) Advancing now past activeWindowMs and running sweepOnce() removes the expired conversation,
+  //     increments getVersion(), and fires onChange.
+  const tmpA = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-r2a-'));
+  const brainA = path.join(tmpA, 'brain');
+  fs.mkdirSync(brainA, { recursive: true });
+  const CONV_EXP = '99999999-0000-4000-8000-000000000044';
+  let clock = TS0;
+  const expFile = writeTranscript(brainA, CONV_EXP, [planner(1, 10, { input: 72000 })]);
+  const tStart = new Date(clock);
+  fs.utimesSync(expFile, tStart, tStart);
+  const expChanges = [];
+  const idxA = createIndexer({
+    brainRoots: [{ path: brainA, env: 'ide' }],
+    telemetryDir: '',
+    watchTelemetry: false,
+    now: () => clock,
+    onChange: (ids) => expChanges.push(ids),
+  });
+  try {
+    await idxA.start();
+    assert.equal(idxA.getActiveConvIds().includes(CONV_EXP), true, 'conversation starts inside activeWindowMs');
+    const vBefore = idxA.getVersion();
+    expChanges.length = 0;
+
+    clock += ACTIVE_WINDOW_MS + 1000;
+    const swept = idxA.sweepOnce();
+    assert.equal(idxA.getActiveConvIds().includes(CONV_EXP), false, 'expired conversation removed from activeConvSet');
+    assert.ok(idxA.getVersion() > vBefore, 'active-window expiry increments indexer version');
+    assert.deepEqual(swept, [CONV_EXP]);
+    assert.deepEqual(expChanges, [[CONV_EXP]], 'sweepOnce fires onChange when activeConvSet membership changes');
+
+    const snap = S.buildSnapshotPayload(idxA, S.parseQueryParams(new URLSearchParams()), clock);
+    assert.equal(snap.meta.activeConversations, 0);
+    assert.equal(snap.meta.liveContextTokens, 0);
+  } finally {
+    idxA.stop();
+    fs.rmSync(tmpA, { recursive: true, force: true });
+  }
+
+  // (b) Single PLANNER_RESPONSE turn reading 20 KB a.txt and 1 KB b.txt followed by deny_dup on b.txt
+  //     citing that plannerStep credits ~b.txt's bytes (~214 tokens), NOT a.txt's 20 KB (~4,984 tokens).
+  const aBody = listing(1, 200, 200, () => 'a'.repeat(95));
+  const bBody = listing(1, 20, 20, () => 'b'.repeat(46));
+  const dupB = dupMsg('b.txt', '11223344', 1);
+  const parallelRecs = [
+    planner(1, 10, {
+      input: 12000,
+      calls: [readCall('/w/a.txt', 1, 200), readCall('/w/b.txt', 1, 20)],
+    }),
+    generic(2, 11, aBody),
+    generic(3, 11, bBody),
+    planner(4, 20, { input: 2000, cacheRead: 16000, calls: [readCall('/w/b.txt', 1, 20)] }),
+    denied(5, 21, dupB),
+    planner(6, 30, { input: 1500, cacheRead: 16500 }),
+  ];
+  const analyzedParallel = E.analyzeConversation(parallelRecs, { convId: 'parallel-dup' });
+  const ev1a = analyzedParallel.events.filter((e) => e.tier === '1a');
+  const bPrefixedBytes = Buffer.byteLength(bBody.slice(bBody.indexOf('\n') + 1), 'utf8');
+  const expectedBTokens = Math.round((bPrefixedBytes - Buffer.byteLength(dupB.trim(), 'utf8')) / 4);
+  assert.equal(ev1a.length, 1);
+  assert.equal(ev1a[0].uncached, expectedBTokens);
+  assert.ok(ev1a[0].uncached >= 200 && ev1a[0].uncached <= 230, `expected ~215 tokens for 1 KB b.txt, got ${ev1a[0].uncached}`);
+
+  // Cross-epoch citedStep guard: citing pre-compaction plannerStep 1 after compaction does not credit stale epoch 0 read.
+  const crossEpochRecs = [
+    ...parallelRecs.slice(0, 3),
+    { type: 'CHECKPOINT', source: 'SYSTEM', content: '# Resuming from a compaction', created_at: iso(25) },
+    planner(7, 30, { input: 4000, calls: [readCall('/w/b.txt', 1, 20)] }),
+    denied(8, 31, dupB),
+    planner(9, 40, { input: 4200 }),
+  ];
+  assert.equal(E.analyzeConversation(crossEpochRecs, { convId: 'cross-epoch-dup' }).events.filter((e) => e.tier === '1a').length, 0);
+
+  // (c) Starting createIndexer({ watchTelemetry: true }) when telemetryDir does not yet exist, then creating
+  //     telemetryDir with an events-YYYY-MM.jsonl event and calling sweepOnce(), attaches the watcher AND
+  //     immediately ingests that first event (isGoverned === true, telemetryEvents === 1, onChange fired).
+  const tmpC = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-r2c-'));
+  const brainC = path.join(tmpC, 'brain');
+  const delayedTel = path.join(tmpC, 'delayed-telemetry');
+  fs.mkdirSync(brainC, { recursive: true });
+  const CONV_TEL = '99999999-0000-4000-8000-000000000045';
+  const telTranscript = writeTranscript(brainC, CONV_TEL, [planner(1, 10, { input: 14000 })]);
+  const tTel = new Date(TS0 + 10000);
+  fs.utimesSync(telTranscript, tTel, tTel);
+  const telChanges = [];
+  const idxC = createIndexer({
+    brainRoots: [{ path: brainC, env: 'ide' }],
+    telemetryDir: delayedTel,
+    watchTelemetry: true,
+    now: () => TS0 + 30000,
+    onChange: (ids) => telChanges.push(ids),
+  });
+  try {
+    await idxC.start();
+    assert.equal(idxC.hasWatcher(), false, 'watcher not attached before telemetryDir exists');
+    assert.equal(idxC.getTrees().find((t) => t.rootId === CONV_TEL).isGoverned, false);
+    const vBeforeTel = idxC.getVersion();
+    telChanges.length = 0;
+
+    fs.mkdirSync(delayedTel, { recursive: true });
+    fs.writeFileSync(
+      path.join(delayedTel, 'events-2026-12.jsonl'),
+      JSON.stringify({ v: 1, ts: TS0 + 25000, ev: 'confirm_read', convId: CONV_TEL, projId: 'delayed', projName: 'Delayed Tel' }) + '\n',
+    );
+    const sweptTel = idxC.sweepOnce();
+    assert.equal(idxC.hasWatcher(), true, 'sweepOnce attaches watcher once telemetryDir exists');
+    assert.equal(idxC.listConversations().find((c) => c.convId === CONV_TEL).telemetryEvents, 1);
+    assert.equal(idxC.getTrees().find((t) => t.rootId === CONV_TEL).isGoverned, true);
+    assert.ok(idxC.getVersion() > vBeforeTel);
+    assert.deepEqual(sweptTel, [CONV_TEL]);
+    assert.deepEqual(telChanges, [[CONV_TEL]], 'onChange fired cleanly once when delayed telemetry caught up');
+  } finally {
+    idxC.stop();
+    fs.rmSync(tmpC, { recursive: true, force: true });
+  }
+});
+
+test('codex round-3 P2 regressions: rolling window refresh while SSE live and non-read milestone telemetry excluded from readCount / has_reads', async () => {
+  // (a) app.js VM harness: while sseState === 'live' and !document.hidden, periodic 10s interval refreshes rolling windows
+  //     ('15m', '1h', or custom startMs without endMs), while staying quiet on 'all' and pinned startMs+endMs ranges.
+  const vm = require('node:vm');
+  const appCode = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'app.js'), 'utf8');
+  const byId = new Map();
+  const winBtns = [];
+
+  function makeInteractiveEl(id = '', initialValue = 'all') {
+    const listeners = new Map();
+    const attrs = new Map();
+    const classes = new Set();
+    const el = {
+      id,
+      style: {},
+      textContent: '',
+      className: '',
+      value: initialValue,
+      width: 0,
+      height: 0,
+      children: [],
+      firstChild: null,
+      classList: {
+        add(...names) { for (const n of names) classes.add(n); },
+        remove(...names) { for (const n of names) classes.delete(n); },
+        toggle(name, force) {
+          const next = force === undefined ? !classes.has(name) : !!force;
+          if (next) classes.add(name);
+          else classes.delete(name);
+          return next;
+        },
+        contains(name) { return classes.has(name); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : ''; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, ev = {}) {
+        for (const fn of listeners.get(type) || []) fn({ currentTarget: el, target: el, ...ev });
+      },
+      appendChild(child) { el.children.push(child); el.firstChild = el.children[0] || null; },
+      removeChild(child) {
+        const idx = el.children.indexOf(child);
+        if (idx >= 0) el.children.splice(idx, 1);
+        el.firstChild = el.children[0] || null;
+      },
+      replaceChildren() { el.children.length = 0; el.firstChild = null; },
+      getBoundingClientRect() { return { width: 320, height: 200, left: 0, top: 0 }; },
+      getContext() { return null; },
+    };
+    return el;
+  }
+
+  for (const w of ['all', '15m', '1h']) {
+    const btn = makeInteractiveEl('win-' + w, '');
+    btn.setAttribute('data-window', w);
+    winBtns.push(btn);
+  }
+  byId.set('filter-start', makeInteractiveEl('filter-start', ''));
+  byId.set('filter-end', makeInteractiveEl('filter-end', ''));
+
+  function getEl(id) {
+    if (!byId.has(id)) byId.set(id, makeInteractiveEl(id));
+    return byId.get(id);
+  }
+
+  let activeEs = null;
+  function RollingES(url) {
+    this.url = url;
+    this.readyState = 0;
+    this.listeners = {};
+    activeEs = this;
+  }
+  RollingES.prototype.addEventListener = function (name, fn) { this.listeners[name] = fn; };
+  RollingES.prototype.close = function () { this.readyState = 2; };
+
+  const timeouts = new Map();
+  let nextTimeoutId = 1;
+  let intervalFn = null;
+  let intervalMs = 0;
+  const snapshotUrls = [];
+
+  const mockSnap = {
+    generatedAtMs: TS0,
+    meta: { mode: 1, tier: 'verified', firewallZone: 'COLD', liveContextTokens: 0, totalTrees: 0, governedTrees: 0 },
+    overall: { treeCount: 0, netSavedTokens: 0, actualTokens: 0, savingsPct: 0, p50Tokens: 0, p90Tokens: 0, calibratedTokens: 0 },
+    kpis: { totalSavedTokens: 0, totalActualTokens: 0, savingsPct: 0, p50Tokens: 0, p90Tokens: 0, peakSavedTokens: 0, ceilingMarginTokens: 135000 },
+    projects: [],
+    mechanisms: [],
+    mechanismsDetailed: [],
+    gateHealth: [],
+  };
+
+  const sandbox = {
+    window: {
+      localStorage: { getItem() { return null; }, setItem() {} },
+      matchMedia() { return { matches: false }; },
+      EventSource: RollingES,
+      devicePixelRatio: 1,
+      addEventListener() {},
+    },
+    location: { search: '', pathname: '/' },
+    history: { replaceState() {} },
+    document: {
+      hidden: false,
+      documentElement: makeInteractiveEl('html'),
+      body: makeInteractiveEl('body'),
+      getElementById: getEl,
+      querySelectorAll(sel) { return sel === '[data-window]' ? winBtns : []; },
+      createElement(tag) { return makeInteractiveEl(tag); },
+      createElementNS(_ns, tag) { return makeInteractiveEl(tag); },
+      createTextNode(s) { return { textContent: s }; },
+      addEventListener() {},
+    },
+    getComputedStyle() { return { getPropertyValue() { return ''; } }; },
+    EventSource: RollingES,
+    URLSearchParams,
+    setTimeout(fn, ms) { const id = nextTimeoutId++; timeouts.set(id, fn); return id; },
+    clearTimeout(id) { timeouts.delete(id); },
+    setInterval(fn, ms) { intervalFn = fn; intervalMs = ms; return 77; },
+    clearInterval() {},
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.startsWith('/api/snapshot')) {
+        snapshotUrls.push(u);
+        return { status: 200, ok: true, json: async () => mockSnap };
+      }
+      if (u.startsWith('/api/timeseries')) {
+        return { status: 200, ok: true, json: async () => ({ autoCoarsened: false, buckets: [] }) };
+      }
+      return { status: 200, ok: true, json: async () => ({ projects: [] }) };
+    },
+  };
+
+  vm.runInNewContext(appCode, sandbox);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(typeof intervalFn, 'function', 'periodic fallback interval registered');
+  assert.equal(intervalMs, 10000, 'periodic interval runs on 10s cadence');
+  assert.equal(snapshotUrls.length, 1, 'initial bootstrap refresh');
+
+  // Transition SSE to 'live' and flush onopen's debounced refresh.
+  activeEs.readyState = 1;
+  activeEs.onopen();
+  for (const [id, fn] of [...timeouts.entries()]) {
+    timeouts.delete(id);
+    fn();
+  }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 2, 'es.onopen reconciled initial snapshot');
+  assert.equal(getEl('sse-label').textContent, 'LIVE');
+
+  // With default window='all' and SSE live, firing periodic interval does NOT poll.
+  intervalFn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 2, 'window=all does not poll while SSE is live');
+
+  // Selecting rolling '15m' window refreshes immediately AND refreshes on periodic interval ticks while SSE is live.
+  const [btnAll, btn15m, btn1h] = winBtns;
+  btn15m.dispatch('click');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 3);
+  assert.match(snapshotUrls[2], /[?&]window=15m(&|$)/);
+
+  intervalFn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 4, 'periodic interval refreshes rolling 15m window even while SSE is live');
+  assert.match(snapshotUrls[3], /[?&]window=15m(&|$)/);
+
+  // Rolling '1h' window also refreshes on periodic interval ticks, and pauses when document.hidden === true.
+  btn1h.dispatch('click');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 5);
+  intervalFn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 6, 'periodic interval refreshes rolling 1h window while SSE is live');
+  assert.match(snapshotUrls[5], /[?&]window=1h(&|$)/);
+
+  sandbox.document.hidden = true;
+  intervalFn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 6, 'hidden tab skips periodic rolling-window refresh');
+  sandbox.document.hidden = false;
+
+  // Custom range with BOTH start and end pinned does not poll while SSE is live; open-ended startMs-only DOES refresh.
+  getEl('filter-start').value = '2026-12-16T00:00:00Z';
+  getEl('filter-end').value = '2026-12-16T01:00:00Z';
+  getEl('filter-end').dispatch('change');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 7);
+  intervalFn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 7, 'pinned custom start+end range does not poll while SSE is live');
+
+  getEl('filter-end').value = '';
+  getEl('filter-end').dispatch('change');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 8);
+  intervalFn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 9, 'open-ended custom startMs (endMs rolling with now) refreshes while SSE is live');
+
+  // Switching back to 'all' stops live periodic polling again.
+  btnAll.dispatch('click');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 10);
+  intervalFn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 10, 'switching back to window=all stops periodic live polling');
+
+  // (b) 0-read conversation tree with firewall_80k / worker_135k telemetry + 0-read lean-worker 1d subagent
+  //     has readCount === 0, is excluded from cohort=has_reads, and is included in cohort=governed and cohort=all.
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-r3b-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const CONV_FW_ROOT = '99999999-0000-4000-8000-000000000051';
+  const CONV_FW_SUB = '99999999-0000-4000-8000-000000000052';
+
+  writeTranscript(brain, CONV_FW_ROOT, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'plan only' },
+    planner(1, 10, {
+      input: 85000,
+      output: 80,
+      calls: [{ name: 'invoke_subagent', args: { Model: 'm', Prompt: 'summarize', Role: 'worker', TypeName: 'lean-worker' } }],
+    }),
+    generic(2, 11, `Created the following subagent:\n{"conversationId": "${CONV_FW_SUB}"}`),
+    planner(3, 30, { input: 2000, cacheRead: 85000, output: 60 }),
+  ]);
+  writeTranscript(brain, CONV_FW_SUB, [
+    planner(1, 15, { input: 14000, output: 40 }),
+  ]);
+
+  fs.writeFileSync(path.join(tel, 'events-2026-12.jsonl'), [
+    JSON.stringify({ v: 1, ts: TS0 + 12000, ev: 'firewall_80k', convId: CONV_FW_ROOT, projId: 'fwproj', projName: 'Firewall Only' }),
+    JSON.stringify({ v: 1, ts: TS0 + 16000, ev: 'worker_135k', convId: CONV_FW_SUB, projId: 'fwproj', projName: 'Firewall Only' }),
+  ].join('\n') + '\n');
+
+  let srv = null;
+  try {
+    srv = S.createDashboardServer({
+      port: 0,
+      now: () => TS0 + 60000,
+      indexerOptions: {
+        brainRoots: [{ path: brain, env: 'ide' }],
+        telemetryDir: tel,
+        watchTelemetry: false,
+        baselines: { ide: { research: 40000, self: 40000 } },
+      },
+    });
+    const info = await srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+
+    const convById = new Map(srv.indexer.listConversations().map((c) => [c.convId, c]));
+    assert.equal(convById.get(CONV_FW_ROOT).telemetryEvents, 1);
+    assert.equal(convById.get(CONV_FW_ROOT).readTelemetryEvents, 0, 'firewall_80k is not counted as read telemetry');
+    assert.equal(convById.get(CONV_FW_SUB).telemetryEvents, 1);
+    assert.equal(convById.get(CONV_FW_SUB).readTelemetryEvents, 0, 'worker_135k is not counted as read telemetry');
+
+    const tree = srv.indexer.getTrees().find((t) => t.rootId === CONV_FW_ROOT);
+    assert.ok(tree, 'root tree indexed');
+    assert.equal(tree.isGoverned, true);
+    assert.equal(tree.transcriptReadCount, 0);
+    assert.ok(tree.events.some((e) => e.tier === '1d'), '0-read lean-worker child still produces 1d header-shedding event');
+    assert.equal(S.estimateTreeReadCount(tree, convById), 0, '0-read tree with firewall_80k + 1d reports readCount === 0');
+    assert.equal(S.treeHasReads(tree, convById), false, '0-read tree with firewall_80k + 1d is excluded from treeHasReads');
+
+    // Backward-compatibility check for synthetic mock conversation entries lacking readTelemetryEvents.
+    assert.equal(
+      S.estimateTreeReadCount({ members: ['mock-c'], transcriptReadCount: 0, events: [] }, new Map([['mock-c', { telemetryEvents: 2 }]])),
+      2,
+    );
+
+    const hasReadsSnap = (await httpReq(info.port, '/api/snapshot?cohort=has_reads', { headers: auth })).json;
+    assert.equal(hasReadsSnap.meta.totalTrees, 1);
+    assert.equal(hasReadsSnap.meta.governedTrees, 1);
+    assert.equal(hasReadsSnap.overall.treeCount, 0, 'excluded from cohort=has_reads');
+    assert.equal(hasReadsSnap.overall.readCount, 0);
+
+    const govSnap = (await httpReq(info.port, '/api/snapshot?cohort=governed', { headers: auth })).json;
+    assert.equal(govSnap.overall.treeCount, 1, 'included in cohort=governed');
+    assert.equal(govSnap.overall.readCount, 0, 'readCount remains 0 in cohort=governed');
+    assert.ok(govSnap.overall.netSavedTokens > 0, '1d savings preserved in cohort=governed');
+    assert.equal(govSnap.projects[0].readCount, 0);
+
+    const allSnap = (await httpReq(info.port, '/api/snapshot?cohort=all', { headers: auth })).json;
+    assert.equal(allSnap.overall.treeCount, 1, 'included in cohort=all');
+    assert.equal(allSnap.overall.readCount, 0, 'readCount remains 0 in cohort=all');
+    assert.equal(allSnap.projects[0].readCount, 0);
+  } finally {
+    if (srv) await srv.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('codex round-4 P2 regressions: 1e spawn-time ctx gate, 1c intervening USER_INPUT/compaction guard, and 1b post-denial enforced ordering', () => {
+  // (a) Governed Coordinator starting at 20K on turn 1, growing to 85K before spawning lean-worker (30K turn), emits 0 1e penalty events.
+  const ROOT_WARM = '99999999-0000-4000-8000-000000000061';
+  const SUB_WARM = '99999999-0000-4000-8000-000000000062';
+  const warmRoot = E.analyzeConversation([
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'audit and fix' },
+    planner(1, 10, { input: 20000, output: 80, calls: [readCall('/w/tiny.js', 1, 30)] }),
+    generic(2, 11, listing(1, 30, 30, () => 't'.repeat(30))),
+    planner(3, 20, {
+      input: 5000,
+      cacheRead: 80000,
+      output: 90,
+      calls: [{ name: 'invoke_subagent', args: { Model: 'm', Prompt: 'implement fix', Role: 'worker', TypeName: 'lean-worker' } }],
+    }),
+    generic(4, 21, `Created the following subagent:\n{"conversationId": "${SUB_WARM}"}`),
+    planner(5, 35, { input: 1500, cacheRead: 85000, output: 60 }),
+  ], { convId: ROOT_WARM });
+  const warmSub = E.analyzeConversation([
+    planner(1, 24, { input: 30000, output: 120 }),
+  ], { convId: SUB_WARM, role: 'sub' });
+
+  assert.equal(warmRoot.turn1Ctx, 20000, 'Coordinator started cold at 20K on turn 1');
+  assert.equal(warmRoot.childSpawnCtx[SUB_WARM], 85000, 'childSpawnCtx records 85K spawn-turn context');
+  assert.deepEqual(E.overDelegationEvents(warmRoot, [warmSub]), [], 'delegating after reaching 85K (>= 60K) emits 0 1e events');
+  const warmTree = E.analyzeTree(
+    { rootId: ROOT_WARM, members: [ROOT_WARM, SUB_WARM], parentOf: { [SUB_WARM]: ROOT_WARM } },
+    new Map([[ROOT_WARM, warmRoot], [SUB_WARM, warmSub]]),
+  );
+  assert.equal(warmTree.isGoverned, true);
+  assert.deepEqual(warmTree.events.filter((e) => e.tier === '1e'), [], 'governed tree emits 0 1e penalty events');
+
+  // (b) Denied read_file followed by an intervening USER_INPUT (or compaction boundary) and a bounded read_file of the same file emits 0 1c events.
+  const userInterrupted = E.analyzeConversation([
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'read cancel.js' },
+    planner(1, 10, { input: 4000, output: 50, calls: [readCall('/w/cancel.js')] }),
+    denied(2, 11, rangeMsg('cancel.js', 58000, 1000, 600)),
+    { step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(15), content: 'check lines 1-200 of cancel.js instead' },
+    planner(4, 16, { input: 600, cacheRead: 4000, output: 45, calls: [readCall('/w/cancel.js', 1, 200)] }),
+    generic(5, 17, listing(1, 200, 1000, () => 'c'.repeat(50))),
+  ], { convId: 'c1c-user' });
+  assert.deepEqual(userInterrupted.events.filter((e) => e.tier === '1c'), [], 'intervening USER_INPUT prevents 1c retry attribution');
+
+  const compactInterrupted = E.analyzeConversation([
+    planner(1, 10, { input: 4000, output: 50, calls: [readCall('/w/compact.js')] }),
+    denied(2, 11, rangeMsg('compact.js', 58000, 1000, 600)),
+    { step_index: 3, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', created_at: iso(15), content: '# Resuming from a compaction\nSummary' },
+    planner(4, 16, { input: 600, cacheRead: 2000, output: 45, calls: [readCall('/w/compact.js', 1, 200)] }),
+    generic(5, 17, listing(1, 200, 1000, () => 'c'.repeat(50))),
+  ], { convId: 'c1c-compact' });
+  assert.deepEqual(compactInterrupted.events.filter((e) => e.tier === '1c'), [], 'compaction epoch boundary prevents 1c retry attribution');
+
+  // (c) Voluntary bounded read_file + surviving turn (enforced: false), followed later in the same epoch by an unbounded deny_range
+  //     (with no post-denial bounded read), keeps earlier 1b events enforced: false, and only marks post-denial bounded slice events enforced: true.
+  const preAndDenyNoPost = [
+    planner(1, 10, { input: 10000, calls: [readCall('/w/order.js', 1, 150)] }),
+    generic(2, 11, listing(1, 150, 2000, () => 'o'.repeat(55))),
+    planner(3, 12, { input: 1500, cacheRead: 10000, calls: [readCall('/w/order.js')] }),
+    denied(4, 13, rangeMsg('order.js', 118000, 2000, 600)),
+    planner(5, 14, { input: 1200, cacheRead: 11000 }),
+  ];
+  const noPostConv = E.analyzeConversation(preAndDenyNoPost, { convId: 'c1b-nopost' });
+  const noPost1b = noPostConv.events.filter((e) => e.tier === '1b');
+  assert.equal(noPost1b.length, 2, 'two surviving turns emit two 1b events from voluntary pre-denial read');
+  assert.deepEqual(noPost1b.map((e) => e.enforced), [false, false], 'no post-denial bounded read keeps all 1b events enforced: false');
+
+  const withPostConv = E.analyzeConversation([
+    ...preAndDenyNoPost,
+    planner(6, 15, { input: 900, cacheRead: 12000, calls: [readCall('/w/order.js', 801, 950)] }),
+    generic(7, 16, listing(801, 950, 2000, () => 'o'.repeat(55))),
+    planner(8, 17, { input: 800, cacheRead: 18000 }),
+  ], { convId: 'c1b-withpost' });
+  const withPost1b = withPostConv.events.filter((e) => e.tier === '1b');
+  assert.equal(withPost1b.length, 4);
+  assert.deepEqual(
+    withPost1b.map((e) => e.enforced),
+    [false, false, false, true],
+    'only turns after the post-denial bounded read enters context are marked enforced: true',
+  );
+});
+
+test('codex round-5 P2 regression: parallel read_file calls sharing stepIdx match 1-to-1 regardless of telemetry order or identical attributes', () => {
+  const bigBody100 = listing(1, 100, 2000, () => 'b'.repeat(48));
+  const smallBody50 = listing(1, 50, 80, () => 's'.repeat(60));
+  const bigBody50 = listing(1, 50, 2000, () => 'b'.repeat(48));
+
+  // Reference single-file baselines: big.js (100,000 bytes, 2,000 lines) earns 1b savings;
+  // small.js (5,000 bytes, 80 lines) is well under 32 KB / 600 lines and earns 0 savings.
+  const bigOnly100 = E.analyzeConversation([
+    planner(1, 10, { input: 10000, calls: [readCall('/w/big.js', 1, 100)] }),
+    generic(2, 11, bigBody100),
+    planner(4, 13, { input: 2000, cacheRead: 12000 }),
+  ], {
+    convId: 'ref-big-100',
+    telemetry: [{
+      ev: 'confirm_read', stepIdx: 1, fullBytes: 100000, bin: 0,
+      ext: '.js', bounded: 1, startLine: 1, endLine: 100, byteOff: -1,
+    }],
+  });
+  const expectedBig100 = bigOnly100.events.filter((e) => e.tier === '1b');
+  assert.equal(expectedBig100.length, 1);
+  assert.ok(expectedBig100[0].uncached > 0, '100,000-byte big.js earns positive 1b savings');
+
+  const smallOnly50 = E.analyzeConversation([
+    planner(1, 10, { input: 10000, calls: [readCall('/w/small.js', 1, 50)] }),
+    generic(2, 11, smallBody50),
+    planner(4, 13, { input: 2000, cacheRead: 12000 }),
+  ], {
+    convId: 'ref-small-50',
+    telemetry: [{
+      ev: 'confirm_read', stepIdx: 1, fullBytes: 5000, bin: 0,
+      ext: '.js', bounded: 1, startLine: 1, endLine: 50, byteOff: -1,
+    }],
+  });
+  assert.equal(smallOnly50.events.filter((e) => e.tier === '1b').length, 0, '5,000-byte small.js earns 0 savings');
+
+  // (a) Single PLANNER_RESPONSE with two parallel bounded read_file calls sharing stepIdx: 1
+  //     (big.js 1-100 of 2000 + small.js 1-50 of 80), tested in BOTH telemetry event orders.
+  const parallelRecords = [
+    planner(1, 10, {
+      input: 10000,
+      calls: [readCall('/w/big.js', 1, 100), readCall('/w/small.js', 1, 50)],
+    }),
+    generic(2, 11, bigBody100),
+    generic(3, 12, smallBody50),
+    planner(4, 13, { input: 2000, cacheRead: 12000 }),
+  ];
+  const telBig = {
+    ev: 'confirm_read', callId: 'hook-only-big', stepIdx: 1, fullBytes: 100000, bin: 0,
+    ext: '.js', bounded: 1, startLine: 1, endLine: 100, byteOff: -1,
+  };
+  const telSmall = {
+    ev: 'confirm_read', callId: 'hook-only-small', stepIdx: 1, fullBytes: 5000, bin: 0,
+    ext: '.js', bounded: 1, startLine: 1, endLine: 50, byteOff: -1,
+  };
+
+  const forwardConv = E.analyzeConversation(parallelRecords, {
+    convId: 'par-fwd',
+    telemetry: [telBig, telSmall],
+  });
+  const reverseConv = E.analyzeConversation(parallelRecords, {
+    convId: 'par-rev',
+    telemetry: [telSmall, telBig],
+  });
+  const fwd1b = forwardConv.events.filter((e) => e.tier === '1b');
+  const rev1b = reverseConv.events.filter((e) => e.tier === '1b');
+  assert.equal(fwd1b.length, 1, '[telBig, telSmall] credits only big.js (0 phantom events on small.js)');
+  assert.equal(rev1b.length, 1, '[telSmall, telBig] credits only big.js (0 phantom events on small.js)');
+  assert.equal(fwd1b[0].uncached, expectedBig100[0].uncached, '[telBig, telSmall] matches exact big.js 100,000-byte savings');
+  assert.equal(rev1b[0].uncached, expectedBig100[0].uncached, '[telSmall, telBig] matches exact big.js 100,000-byte savings');
+
+  // (b) Identical call attributes (both .js, both lines 1-50, both stepIdx: 1) matched 1-to-1 by callId
+  //     (via PLANNER_RESPONSE tool_calls[].id or GENERIC tool_call_id) in both telemetry orders.
+  const bigOnly50 = E.analyzeConversation([
+    planner(1, 10, { input: 10000, calls: [readCall('/w/big.js', 1, 50)] }),
+    generic(2, 11, bigBody50),
+    planner(4, 13, { input: 2000, cacheRead: 12000 }),
+  ], {
+    convId: 'ref-big-50',
+    telemetry: [{
+      ev: 'confirm_read', stepIdx: 1, fullBytes: 100000, bin: 0,
+      ext: '.js', bounded: 1, startLine: 1, endLine: 50, byteOff: -1,
+    }],
+  });
+  const expectedBig50Uncached = bigOnly50.events.filter((e) => e.tier === '1b')[0].uncached;
+
+  const sameAttrToolCalls = [
+    planner(1, 10, {
+      input: 10000,
+      calls: [
+        { id: 'call-big', ...readCall('/w/big.js', 1, 50) },
+        { id: 'call-small', ...readCall('/w/small.js', 1, 50) },
+      ],
+    }),
+    generic(2, 11, bigBody50),
+    generic(3, 12, smallBody50),
+    planner(4, 13, { input: 2000, cacheRead: 12000 }),
+  ];
+  const telBigCid = {
+    ev: 'confirm_read', callId: 'call-big', stepIdx: 1, fullBytes: 100000, bin: 0,
+    ext: '.js', bounded: 1, startLine: 1, endLine: 50, byteOff: -1,
+  };
+  const telSmallCid = {
+    ev: 'confirm_read', callId: 'call-small', stepIdx: 1, fullBytes: 5000, bin: 0,
+    ext: '.js', bounded: 1, startLine: 1, endLine: 50, byteOff: -1,
+  };
+
+  for (const [label, telOrder] of [['fwd', [telBigCid, telSmallCid]], ['rev', [telSmallCid, telBigCid]]]) {
+    const res = E.analyzeConversation(sameAttrToolCalls, { convId: 'cid-' + label, telemetry: telOrder });
+    const ev1b = res.events.filter((e) => e.tier === '1b');
+    assert.equal(ev1b.length, 1, `callId ${label}: credits only big.js even with identical ext/startLine/endLine`);
+    assert.equal(ev1b[0].uncached, expectedBig50Uncached, `callId ${label}: exact 100,000-byte big.js savings`);
+  }
+
+  const sameAttrGenericIds = [
+    planner(1, 10, {
+      input: 10000,
+      calls: [readCall('/w/big.js', 1, 50), readCall('/w/small.js', 1, 50)],
+    }),
+    generic(2, 11, bigBody50, { tool_call_id: 'gen-big' }),
+    generic(3, 12, smallBody50, { tool_call_id: 'gen-small' }),
+    planner(4, 13, { input: 2000, cacheRead: 12000 }),
+  ];
+  const genRes = E.analyzeConversation(sameAttrGenericIds, {
+    convId: 'cid-generic-rev',
+    telemetry: [
+      { ...telSmallCid, callId: 'gen-small' },
+      { ...telBigCid, callId: 'gen-big' },
+    ],
+  });
+  const gen1b = genRes.events.filter((e) => e.tier === '1b');
+  assert.equal(gen1b.length, 1);
+  assert.equal(gen1b[0].uncached, expectedBig50Uncached, 'GENERIC tool_call_id matches reversed telemetry 1-to-1');
+
+  // (c) Parallel deny_dup calls sharing stepIdx preserve per-read bin metadata in duplicateDeltaTokens.
+  const dupBinMsg = dupMsg('custom.dat', '11223344', 2);
+  const dupTxtMsg = dupMsg('small.js', '55667788', 3);
+  const parDupRecs = [
+    planner(1, 10, { input: 10000, output: 50, calls: [readCall('/w/custom.dat'), readCall('/w/small.js', 1, 50)] }),
+    generic(2, 11, '[raw binary blob]'),
+    generic(3, 12, smallBody50),
+    planner(4, 13, { input: 1000, cacheRead: 11200, output: 50, calls: [readCall('/w/custom.dat'), readCall('/w/small.js', 1, 50)] }),
+    denied(5, 14, dupBinMsg),
+    denied(6, 15, dupTxtMsg),
+    planner(7, 16, { input: 800, cacheRead: 12000 }),
+  ];
+  const telDupBin = {
+    ev: 'deny_dup', stepIdx: 4, shaId: '11223344aabb', fullBytes: 18000, bin: 1,
+    ext: '.dat', bounded: 0, startLine: -1, endLine: -1, byteOff: -1,
+  };
+  const telDupTxt = {
+    ev: 'deny_dup', stepIdx: 4, shaId: '55667788ccdd', fullBytes: 5000, bin: 0,
+    ext: '.js', bounded: 1, startLine: 1, endLine: 50, byteOff: -1,
+  };
+  const dupFwd = E.analyzeConversation(parDupRecs, { convId: 'dup-fwd', telemetry: [telDupBin, telDupTxt] });
+  const dupRev = E.analyzeConversation(parDupRecs, { convId: 'dup-rev', telemetry: [telDupTxt, telDupBin] });
+  const dupFwd1a = dupFwd.events.filter((e) => e.tier === '1a').map((e) => e.uncached);
+  const dupRev1a = dupRev.events.filter((e) => e.tier === '1a').map((e) => e.uncached);
+  assert.equal(dupFwd1a.length, 2, 'both binary .dat and text .js parallel deny_dup calls earn 1a savings');
+  assert.deepEqual(dupRev1a, dupFwd1a, 'parallel deny_dup 1a savings are order-independent');
+});
