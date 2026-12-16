@@ -432,30 +432,12 @@ function summarizeGroup(groupFiltered, projId, projName, params, convById) {
 }
 
 function computeLiveContextTokens(allTrees, activeSet) {
-  let maxCtx = 0;
-  for (const t of allTrees) {
-    const isActive = activeSet.has(t.rootId) || (Array.isArray(t.members) && t.members.some((m) => activeSet.has(m)));
-    if (!isActive) continue;
-    let latestTs = -Infinity;
-    let latestTurnIdx = -1;
-    let latestCtx = 0;
-    for (const u of Array.isArray(t.turns) ? t.turns : []) {
-      if (!u.isRoot) continue;
-      const ts = Number.isFinite(u.tsMs) ? u.tsMs : -Infinity;
-      const idx = Number.isFinite(u.turnIdx) ? u.turnIdx : -1;
-      if (ts > latestTs || (ts === latestTs && idx >= latestTurnIdx)) {
-        latestTs = ts;
-        latestTurnIdx = idx;
-        latestCtx = Number.isFinite(u.ctx) ? u.ctx : 0;
-      }
-    }
-    if (latestCtx > maxCtx) maxCtx = latestCtx;
-  }
-  return maxCtx;
+  return computeLiveContextDetails(allTrees, activeSet).mostRecentContextTokens;
 }
 
 function computeLiveContextDetails(allTrees, activeSet) {
   let maxCtx = 0;
+  let maxAnyCtx = 0;
   let foundRoot = false;
   let bestRootTs = -Infinity;
   let bestRootTurnIdx = -1;
@@ -487,14 +469,22 @@ function computeLiveContextDetails(allTrees, activeSet) {
       const ts = Number.isFinite(u.tsMs) ? u.tsMs : -Infinity;
       const idx = Number.isFinite(u.turnIdx) ? u.turnIdx : -1;
       const ctx = Number.isFinite(u.ctx) ? u.ctx : 0;
-      if (ts > anyLatestTs || (ts === anyLatestTs && idx >= anyLatestTurnIdx)) {
+      if (
+        ts > anyLatestTs ||
+        (ts === anyLatestTs && idx > anyLatestTurnIdx) ||
+        (ts === anyLatestTs && idx === anyLatestTurnIdx && ctx >= anyLatestCtx)
+      ) {
         hasAny = true;
         anyLatestTs = ts;
         anyLatestTurnIdx = idx;
         anyLatestCtx = ctx;
       }
       if (!u.isRoot) continue;
-      if (ts > latestTs || (ts === latestTs && idx >= latestTurnIdx)) {
+      if (
+        ts > latestTs ||
+        (ts === latestTs && idx > latestTurnIdx) ||
+        (ts === latestTs && idx === latestTurnIdx && ctx >= latestCtx)
+      ) {
         hasRoot = true;
         latestTs = ts;
         latestTurnIdx = idx;
@@ -502,7 +492,8 @@ function computeLiveContextDetails(allTrees, activeSet) {
       }
     }
 
-    if (latestCtx > maxCtx) maxCtx = latestCtx;
+    if (hasRoot && latestCtx > maxCtx) maxCtx = latestCtx;
+    if (hasAny && anyLatestCtx > maxAnyCtx) maxAnyCtx = anyLatestCtx;
 
     if (hasRoot) {
       if (
@@ -536,14 +527,17 @@ function computeLiveContextDetails(allTrees, activeSet) {
   }
 
   const mostRecentContextTokens = foundRoot ? bestRootCtx : (foundAny ? bestAnyCtx : 0);
-  const maxActiveContextTokens = foundRoot ? maxCtx : (foundAny ? Math.max(maxCtx, bestAnyCtx) : 0);
+  const mostRecentFirewallZone = firewallZoneFor(mostRecentContextTokens);
+  const maxActiveContextTokens = foundRoot ? maxCtx : (foundAny ? Math.max(maxCtx, maxAnyCtx) : 0);
   const liveContextProjName = foundRoot
     ? bestRootProjName
     : (foundAny ? bestAnyProjName : engine.UNASSIGNED.projName);
 
   return {
+    liveContextTokens: mostRecentContextTokens,
+    firewallZone: mostRecentFirewallZone,
     mostRecentContextTokens,
-    mostRecentFirewallZone: firewallZoneFor(mostRecentContextTokens),
+    mostRecentFirewallZone,
     maxActiveContextTokens,
     liveContextProjName,
   };
@@ -730,9 +724,9 @@ function buildSnapshotPayload(indexer, params, nowMs) {
   const { allTrees, convList, convById, filtered, startMs, endMs } = filterDataset(indexer, params, nowMs);
   const activeIds = indexer.getActiveConvIds();
   const activeSet = new Set(activeIds);
-  const liveContextTokens = computeLiveContextTokens(allTrees, activeSet);
-  const firewallZone = firewallZoneFor(liveContextTokens);
   const liveContextDetails = computeLiveContextDetails(allTrees, activeSet);
+  const liveContextTokens = liveContextDetails.mostRecentContextTokens;
+  const firewallZone = liveContextDetails.mostRecentFirewallZone;
 
   const overall = summarizeGroup(filtered, '__overall__', 'Overall', params, convById);
   const mode4Agg = engine.aggregate(filtered, 4, { cachedWeight: params.cachedWeight });

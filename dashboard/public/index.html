@@ -143,79 +143,73 @@
           <div id="kpi-saved-sub" class="kpi-footnote">Actual context: 0 | Mode 1 (0.1x cached) | Verified only</div>
         </article>
 
-        <div class="reactor-stage" aria-label="Savings Rate and Live Context Firewall Ring">
-          <svg id="reactor-svg" class="reactor-svg" viewBox="0 0 260 260" role="img" aria-label="Token savings percentage donut and live context firewall halo">
-            <defs>
-              <radialGradient id="reactor-core-grad" cx="50%" cy="42%" r="58%">
-                <stop offset="0%" stop-color="#143242" stop-opacity="0.92"></stop>
-                <stop offset="70%" stop-color="#0a1924" stop-opacity="0.95"></stop>
-                <stop offset="100%" stop-color="#061018" stop-opacity="0.98"></stop>
-              </radialGradient>
-              <radialGradient id="reactor-aura" cx="50%" cy="50%" r="50%">
-                <stop offset="60%" stop-color="#2be3c6" stop-opacity="0.16"></stop>
-                <stop offset="100%" stop-color="#2be3c6" stop-opacity="0"></stop>
-              </radialGradient>
-              <linearGradient id="grad-cold" x1="0%" y1="100%" x2="100%" y2="0%">
-                <stop offset="0%" stop-color="#2be3c6"></stop>
-                <stop offset="100%" stop-color="#34e89e"></stop>
-              </linearGradient>
-              <linearGradient id="grad-delegate" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stop-color="#f0b44c"></stop>
-                <stop offset="100%" stop-color="#e39434"></stop>
-              </linearGradient>
-              <linearGradient id="grad-firewall" x1="0%" y1="0%" x2="0%" y2="100%">
-                <stop offset="0%" stop-color="#f05a6d"></stop>
-                <stop offset="100%" stop-color="#d4354c"></stop>
-              </linearGradient>
-              <filter id="ring-glow" x="-30%" y="-30%" width="160%" height="160%">
-                <feGaussianBlur stdDeviation="3.2" result="blur"></feGaussianBlur>
-                <feMerge>
-                  <feMergeNode in="blur"></feMergeNode>
-                  <feMergeNode in="SourceGraphic"></feMergeNode>
-                </feMerge>
-              </filter>
-            </defs>
+        <div class="reactor-stage" aria-label="Savings Rate Donut and Live Context Meter">
+          <div id="reactor-donut-wrap" class="reactor-donut-wrap" data-tip-title="Savings Donut: Overall Savings Rate" data-tip-body="Savings Donut: 0.0% saved (0 saved vs 0 counterfactual baseline; 0 actual).">
+            <svg id="reactor-svg" class="reactor-svg" viewBox="0 0 220 220" role="img" aria-label="360-degree token savings percentage donut chart">
+              <defs>
+                <radialGradient id="reactor-core-grad" cx="50%" cy="42%" r="58%">
+                  <stop offset="0%" stop-color="#143242" stop-opacity="0.92"></stop>
+                  <stop offset="70%" stop-color="#0a1924" stop-opacity="0.95"></stop>
+                  <stop offset="100%" stop-color="#061018" stop-opacity="0.98"></stop>
+                </radialGradient>
+                <radialGradient id="reactor-aura" cx="50%" cy="50%" r="50%">
+                  <stop offset="62%" stop-color="#2be3c6" stop-opacity="0.16"></stop>
+                  <stop offset="100%" stop-color="#2be3c6" stop-opacity="0"></stop>
+                </radialGradient>
+                <linearGradient id="grad-cold" x1="0%" y1="100%" x2="100%" y2="0%">
+                  <stop offset="0%" stop-color="#2be3c6"></stop>
+                  <stop offset="100%" stop-color="#34e89e"></stop>
+                </linearGradient>
+                <linearGradient id="grad-firewall" x1="0%" y1="0%" x2="0%" y2="100%">
+                  <stop offset="0%" stop-color="#f05a6d"></stop>
+                  <stop offset="100%" stop-color="#d4354c"></stop>
+                </linearGradient>
+                <filter id="ring-glow" x="-30%" y="-30%" width="160%" height="160%">
+                  <feGaussianBlur stdDeviation="2.8" result="blur"></feGaussianBlur>
+                  <feMerge>
+                    <feMergeNode in="blur"></feMergeNode>
+                    <feMergeNode in="SourceGraphic"></feMergeNode>
+                  </feMerge>
+                </filter>
+              </defs>
 
-            <circle cx="130" cy="130" r="122" fill="url(#reactor-aura)"></circle>
-            <circle cx="130" cy="130" r="117" fill="none" stroke="rgba(139,169,184,0.14)" stroke-width="1"></circle>
-            <circle cx="130" cy="130" r="93" fill="none" stroke="rgba(139,169,184,0.13)" stroke-width="1"></circle>
-            <circle cx="130" cy="130" r="71" fill="url(#reactor-core-grad)" stroke="rgba(43,227,198,0.20)" stroke-width="1"></circle>
-            <circle cx="130" cy="130" r="66" fill="none" stroke="rgba(139,169,184,0.12)" stroke-width="1" stroke-dasharray="2 6"></circle>
+              <circle cx="110" cy="110" r="106" fill="url(#reactor-aura)"></circle>
+              <circle cx="110" cy="110" r="98" fill="none" stroke="rgba(139,169,184,0.14)" stroke-width="1"></circle>
+              <g id="reactor-ticks" aria-hidden="true"></g>
 
-            <circle id="savings-donut-track" class="savings-donut-track" cx="130" cy="130" r="80" fill="none" stroke="rgba(22,48,62,0.88)" stroke-width="10" data-tip-title="Inner Ring: Overall Savings Rate" data-tip-body="360-degree donut fills from 0% to 100% by exact savings share: Net Saved / (Actual + Net Saved). Separated from the outer LIVE CTX context-size halo."></circle>
-            <circle id="savings-donut-fill" class="savings-donut-fill" cx="130" cy="130" r="80" transform="rotate(-90 130 130)" fill="none" stroke="url(#grad-cold)" stroke-width="10" stroke-linecap="round" filter="url(#ring-glow)" opacity="0" data-tip-title="Inner Ring: Overall Savings Rate" data-tip-body="360-degree donut fills from 0% to 100% by exact savings share: Net Saved / (Actual + Net Saved). Separated from the outer LIVE CTX context-size halo."></circle>
+              <circle id="savings-donut-track" class="savings-donut-track" cx="110" cy="110" r="84" fill="none" stroke="rgba(22,48,62,0.88)" stroke-width="14"></circle>
+              <circle id="savings-donut-fill" class="savings-donut-fill" cx="110" cy="110" r="84" transform="rotate(-90 110 110)" fill="none" stroke="url(#grad-cold)" stroke-width="14" stroke-linecap="butt" filter="url(#ring-glow)" opacity="0"></circle>
+              <line id="savings-origin-tick" x1="110" y1="19" x2="110" y2="33" stroke="rgba(234,246,248,0.42)" stroke-width="1" aria-hidden="true"></line>
 
-            <path id="reactor-track" class="reactor-track" fill="none" stroke="rgba(22,48,62,0.58)" stroke-width="5" stroke-linecap="round" data-tip-title="Outer Halo: LIVE CTX Firewall Gauge" data-tip-body="Tracks Coordinator context replayed per turn across chats active in the last 2 hours against the 60K, 80K, and 135K thresholds. To return to green COLD &lt; 60K: Run /compact in the large chat to summarize history below 60K, or start a fresh chat tab for your next task."></path>
+              <circle cx="110" cy="110" r="68" fill="url(#reactor-core-grad)" stroke="rgba(43,227,198,0.20)" stroke-width="1"></circle>
+              <circle cx="110" cy="110" r="63" fill="none" stroke="rgba(139,169,184,0.11)" stroke-width="1" stroke-dasharray="2 6"></circle>
+            </svg>
 
-            <path id="arc-cold" class="reactor-arc arc-cold arc-active" fill="none" stroke="url(#grad-cold)" stroke-width="5" stroke-linecap="round" filter="url(#ring-glow)" opacity="0.95" data-tip-title="Outer Halo: COLD Zone (&lt; 60K Context)" data-tip-body="Coordinator context is below 60,000 tokens. Fast, low-cost turns; handle &lt;= 5-turn tasks directly with &lt;= 600-line reads."></path>
-            <path id="arc-warm" class="reactor-arc arc-warm" fill="none" stroke="#96dfc9" stroke-width="5" stroke-linecap="round" opacity="0.22" data-tip-title="Outer Halo: WARM Zone (60K-80K Context)" data-tip-body="Coordinator context is between 60,000 and 79,999 tokens. Prefer delegating multi-file edits and searches to lean-worker or lean-auditor."></path>
-            <path id="arc-delegate" class="reactor-arc arc-delegate" fill="none" stroke="url(#grad-delegate)" stroke-width="5" stroke-linecap="round" opacity="0.22" data-tip-title="Outer Halo: DELEGATE Zone (80K-135K Context)" data-tip-body="Coordinator crossed 80,000 tokens. Delegate multi-file work to lean-worker or lean-auditor. Run /compact in the large chat to summarize history below 60K, or start a fresh chat tab for your next task."></path>
-            <path id="arc-firewall" class="reactor-arc arc-firewall" fill="none" stroke="url(#grad-firewall)" stroke-width="5" stroke-linecap="round" opacity="0.22" data-tip-title="Outer Halo: FIREWALL Zone (&gt;= 135K Context)" data-tip-body="Coordinator reached &gt;= 135,000 tokens (stage-split ceiling). Run /compact in the large chat to summarize history below 60K, or start a fresh chat tab for your next task."></path>
-
-            <g id="reactor-ticks" aria-hidden="true"></g>
-
-            <g id="reactor-needle-group" filter="url(#ring-glow)" data-tip-title="LIVE CTX Gauge Pointer" data-tip-body="Points to active Coordinator context size on the outer halo (asymptotically compressed above 135K). Run /compact in the large chat to summarize history below 60K, or start a fresh chat tab for your next task.">
-              <line id="reactor-needle-line" x1="130" y1="38" x2="130" y2="27" stroke="#eaf6f8" stroke-width="2.2" stroke-linecap="round"></line>
-              <circle id="reactor-needle-halo" cx="130" cy="27" r="7.5" fill="rgba(43,227,198,0.32)"></circle>
-              <circle id="reactor-needle-dot" cx="130" cy="27" r="4" fill="#eaf6f8" stroke="#2be3c6" stroke-width="2"></circle>
-            </g>
-          </svg>
-
-          <span class="ring-callout callout-cold">0-60K<br>COLD</span>
-          <span class="ring-callout callout-delegate">80K-135K<br>DELEGATE</span>
-          <span class="ring-callout callout-firewall">135K+<br>FIREWALL</span>
-
-          <div class="reactor-center">
-            <div id="reactor-donut-tip" class="reactor-donut-hit" tabindex="0" data-tip-title="Inner Ring: Overall Savings Rate" data-tip-body="360-degree donut fills from 0% to 100% by exact savings share: Net Saved / (Actual + Net Saved). Separated from the outer LIVE CTX context-size halo.">
-              <div id="reactor-title" class="reactor-title">Token-Weighted<br>Savings %</div>
-              <div id="reactor-pct" class="reactor-pct">0.0%</div>
+            <div class="reactor-center">
+              <div id="reactor-donut-tip" class="reactor-donut-hit" tabindex="0" data-tip-title="Savings Donut: Overall Savings Rate" data-tip-body="Savings Donut: 0.0% saved (0 saved vs 0 counterfactual baseline; 0 actual).">
+                <div id="reactor-title" class="reactor-title">Token-Weighted<br>Savings %</div>
+                <div id="reactor-pct" class="reactor-pct">0.0%</div>
+                <div id="reactor-sub" class="reactor-sub">0 of 0</div>
+              </div>
             </div>
-            <div id="reactor-ctx-tip" class="reactor-ctx-hit" tabindex="0" data-tip-title="Outer Halo: LIVE CTX Firewall Gauge" data-tip-body="Tracks Coordinator context replayed per turn across chats active in the last 2 hours. To return to green COLD &lt; 60K: Run /compact in the large chat to summarize history below 60K, or start a fresh chat tab for your next task.">
-              <div id="reactor-badge" class="reactor-badge zone-cold">COLD ZONE</div>
-              <div class="reactor-ctx">
+          </div>
+
+          <div id="live-ctx-dock" class="live-ctx-dock" tabindex="0" data-tip-title="LIVE CTX Linear Meter (COLD)" data-tip-body="Tracks the most recently active Coordinator chat's context replayed per turn against 60K, 80K, and 135K thresholds. Run /compact in the large chat to summarize history below 60K, or start a fresh chat tab for your next task.">
+            <div class="live-ctx-top">
+              <div class="live-ctx-readout">
                 <span class="reactor-ctx-label">LIVE CTX</span>
                 <span id="reactor-ctx-val" class="reactor-ctx-val">0 / 135K</span>
               </div>
+              <span id="reactor-badge" class="reactor-badge zone-cold">COLD</span>
+            </div>
+            <div class="ctx-bar-wrap" aria-hidden="true">
+              <div class="ctx-bar-track">
+                <span id="ctx-seg-cold" class="ctx-seg seg-cold seg-active"></span>
+                <span id="ctx-seg-warm" class="ctx-seg seg-warm"></span>
+                <span id="ctx-seg-delegate" class="ctx-seg seg-delegate"></span>
+                <span id="ctx-seg-firewall" class="ctx-seg seg-firewall"></span>
+              </div>
+              <span id="ctx-bar-marker" class="ctx-bar-marker zone-cold"></span>
             </div>
           </div>
         </div>

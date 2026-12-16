@@ -1115,8 +1115,9 @@ test('server: /api/snapshot, /api/projects, /api/timeseries agreement and MAX_BU
     assert.equal(snap.meta.tier, 'all');
     assert.equal(snap.meta.cachedWeight, 0.1);
     assert.equal(snap.meta.cohort, 'has_reads');
-    assert.equal(snap.meta.firewallZone, 'FIREWALL');
-    assert.equal(snap.meta.liveContextTokens, 140000);
+    assert.equal(snap.meta.firewallZone, 'COLD');
+    assert.equal(snap.meta.liveContextTokens, 3000);
+    assert.equal(snap.meta.maxActiveContextTokens, 140000);
     assert.equal(snap.meta.totalTrees, 3);
     assert.equal(snap.meta.totalConversations, 5);
     assert.ok(snap.overall.treeCount >= 2);
@@ -2156,8 +2157,8 @@ test('codex P2 regressions: sweepOnce inactive reactivation, ungoverned 1e exclu
   assert.equal(snapshotFetches, 3, 'reconnect es.onopen reconciles missed updates');
 });
 
-test('upgrades 2 & 3: 0-100% savings donut ring, uniform single-active LIVE CTX halo, asymptotic 340K needle, additive meta, and plain-English frosted tooltips', async () => {
-  // 1. Additive snapshot.meta fields (preserving existing liveContextTokens & firewallZone).
+test('upgrades 2 & 3: pure 360deg savings donut (r=84 butt), most-recent LIVE CTX linear bar, asymptotic 340K marker, and frosted tooltips', async () => {
+  // 1. Most-recently-active root chat drives meta.liveContextTokens & meta.firewallZone while preserving 2h peak maxActiveContextTokens.
   const fx = makeTempServerFixture();
   try {
     const info = await fx.srv.start();
@@ -2165,8 +2166,8 @@ test('upgrades 2 & 3: 0-100% savings donut ring, uniform single-active LIVE CTX 
     const snapRes = await httpReq(info.port, '/api/snapshot?mode=1&tier=verified&cohort=has_reads&window=all', { headers: auth });
     assert.equal(snapRes.status, 200);
     const meta = snapRes.json.meta;
-    assert.equal(meta.liveContextTokens, 140000);
-    assert.equal(meta.firewallZone, 'FIREWALL');
+    assert.equal(meta.liveContextTokens, 3000);
+    assert.equal(meta.firewallZone, 'COLD');
     assert.equal(meta.maxActiveContextTokens, 140000);
     assert.equal(meta.mostRecentContextTokens, 3000);
     assert.equal(meta.mostRecentFirewallZone, 'COLD');
@@ -2176,38 +2177,48 @@ test('upgrades 2 & 3: 0-100% savings donut ring, uniform single-active LIVE CTX 
     fs.rmSync(fx.tmp, { recursive: true, force: true });
   }
 
-  const synthDetails = S.computeLiveContextDetails([
+  const synthTrees = [
     {
       rootId: 'r1',
       members: ['r1'],
       project: { projId: 'alpha', projName: 'Project Alpha' },
-      turns: [{ isRoot: true, tsMs: TS0 + 1000, turnIdx: 4, ctx: 165000 }],
+      turns: [{ isRoot: true, tsMs: TS0 + 1000, turnIdx: 4, ctx: 340000 }],
     },
     {
       rootId: 'r2',
       members: ['r2'],
       project: { projId: 'beta', projName: 'Project Beta' },
-      turns: [{ isRoot: true, tsMs: TS0 + 9000, turnIdx: 2, ctx: 72000 }],
+      turns: [{ isRoot: true, tsMs: TS0 + 9000, turnIdx: 2, ctx: 18400 }],
     },
-  ], new Set(['r1', 'r2']));
-  assert.equal(synthDetails.mostRecentContextTokens, 72000);
-  assert.equal(synthDetails.mostRecentFirewallZone, 'WARM');
-  assert.equal(synthDetails.maxActiveContextTokens, 165000);
+  ];
+  const synthActive = new Set(['r1', 'r2']);
+  const synthDetails = S.computeLiveContextDetails(synthTrees, synthActive);
+  assert.equal(S.computeLiveContextTokens(synthTrees, synthActive), 18400);
+  assert.equal(synthDetails.liveContextTokens, 18400);
+  assert.equal(synthDetails.firewallZone, 'COLD');
+  assert.equal(synthDetails.mostRecentContextTokens, 18400);
+  assert.equal(synthDetails.mostRecentFirewallZone, 'COLD');
+  assert.equal(synthDetails.maxActiveContextTokens, 340000);
   assert.equal(synthDetails.liveContextProjName, 'Project Beta');
 
-  // 2. Static index.html geometry & tooltip attribute coverage.
+  // 2. Static index.html geometry: pure 360deg r=84 butt-capped donut + separate horizontal .live-ctx-dock (zero outer horseshoe or floating callouts).
   const pubDir = path.join(__dirname, '..', 'dashboard', 'public');
   const html = fs.readFileSync(path.join(pubDir, 'index.html'), 'utf8');
-  assert.match(html, /id="savings-donut-track"[^>]*r="80"[^>]*stroke-width="10"/);
-  assert.match(html, /id="savings-donut-fill"[^>]*r="80"[^>]*stroke-width="10"/);
-  for (const arcId of ['arc-cold', 'arc-warm', 'arc-delegate', 'arc-firewall']) {
-    const re = new RegExp(`id="${arcId}"[^>]*stroke-width="5"`);
-    assert.match(html, re, `${arcId} must use uniform 5px stroke-width`);
+  assert.match(html, /id="reactor-svg"[^>]*viewBox="0 0 220 220"/);
+  assert.match(html, /id="savings-donut-track"[^>]*r="84"[^>]*stroke-width="14"/);
+  assert.match(html, /id="savings-donut-fill"[^>]*r="84"[^>]*stroke-width="14"[^>]*stroke-linecap="butt"/);
+  for (const removedId of ['reactor-track', 'arc-cold', 'arc-warm', 'arc-delegate', 'arc-firewall', 'reactor-needle-group']) {
+    assert.equal(html.includes(`id="${removedId}"`), false, `${removedId} outer horseshoe element must be removed`);
+  }
+  assert.equal(html.includes('ring-callout'), false, 'floating .ring-callout labels must be removed');
+  assert.match(html, /id="live-ctx-dock"[^>]*class="live-ctx-dock"/);
+  for (const segId of ['ctx-seg-cold', 'ctx-seg-warm', 'ctx-seg-delegate', 'ctx-seg-firewall', 'ctx-bar-marker']) {
+    assert.ok(html.includes(`id="${segId}"`), `horizontal LIVE CTX meter includes #${segId}`);
   }
   assert.match(html, /id="hud-tooltip"[^>]*role="tooltip"/);
   assert.ok(html.includes('id="hud-tooltip-title"') && html.includes('id="hud-tooltip-body"'));
 
-  // 3. VM test of app.js donut math, single-active outer arc, asymptotic 340K needle, and delegated tooltips (no .closest/.dataset).
+  // 3. VM test of app.js pure donut math (r=84), linear/asymptotic #ctx-bar-marker, single-active .ctx-seg, and delegated #hud-tooltip.
   const vm = require('node:vm');
   const appCode = fs.readFileSync(path.join(pubDir, 'app.js'), 'utf8');
   const byId = new Map();
@@ -2293,10 +2304,6 @@ test('upgrades 2 & 3: 0-100% savings donut ring, uniform single-active LIVE CTX 
     gateHealth: [],
   };
 
-  function MockES() { this.readyState = 1; }
-  MockES.prototype.addEventListener = function () {};
-  MockES.prototype.close = function () {};
-
   let openEs = null;
   function CapturingES() {
     this.readyState = 1;
@@ -2347,12 +2354,13 @@ test('upgrades 2 & 3: 0-100% savings donut ring, uniform single-active LIVE CTX 
   await new Promise((r) => setImmediate(r));
 
   const donutFill = getEl('savings-donut-fill');
-  const circ = 2 * Math.PI * 80;
-  const outerArcs = [
-    ['COLD', getEl('arc-cold')],
-    ['WARM', getEl('arc-warm')],
-    ['DELEGATE', getEl('arc-delegate')],
-    ['FIREWALL', getEl('arc-firewall')],
+  const markerEl = getEl('ctx-bar-marker');
+  const circ = 2 * Math.PI * 84;
+  const ctxSegs = [
+    ['COLD', getEl('ctx-seg-cold')],
+    ['WARM', getEl('ctx-seg-warm')],
+    ['DELEGATE', getEl('ctx-seg-delegate')],
+    ['FIREWALL', getEl('ctx-seg-firewall')],
   ];
 
   async function pushSnapshot(patchMeta, patchKpis) {
@@ -2368,56 +2376,84 @@ test('upgrades 2 & 3: 0-100% savings donut ring, uniform single-active LIVE CTX 
     await new Promise((r) => setImmediate(r));
   }
 
-  // (a) 0% savings -> clean empty donut track (0 dash, opacity 0) and single COLD .arc-active.
+  // (a) 0% savings & 0 live context -> empty donut track (0 dash, opacity 0), single COLD .seg-active, marker at 0.00%.
+  assert.equal(getEl('reactor-ticks').children.length, 4, '4 cardinal tick marks at 0%, 25%, 50%, 75%');
   assert.equal(donutFill.getAttribute('opacity'), '0');
   assert.ok(donutFill.getAttribute('stroke-dasharray').startsWith('0.00 '));
   assert.deepEqual(
-    outerArcs.filter(([, el]) => el.classList.contains('arc-active')).map(([k]) => k),
+    ctxSegs.filter(([, el]) => el.classList.contains('seg-active')).map(([k]) => k),
     ['COLD'],
   );
-  assert.equal(getEl('arc-warm').getAttribute('opacity'), '0.22');
-  assert.equal(getEl('arc-warm').getAttribute('filter'), 'none');
+  assert.equal(markerEl.style.left, '0.00%');
+  assert.equal(getEl('reactor-badge').textContent, 'COLD');
 
-  // (b) 5.8% savings + DELEGATE zone -> ~5.8% of circumference glows, only DELEGATE outer arc active.
+  // (b) 5.8% savings + 92K DELEGATE zone + 135K boundary check -> exact 5.8% of 2*pi*84, marker in (44.4, 75], only DELEGATE .seg-active.
   await pushSnapshot(
     { firewallZone: 'DELEGATE', liveContextTokens: 92000, mostRecentContextTokens: 92000, mostRecentFirewallZone: 'DELEGATE', maxActiveContextTokens: 92000 },
-    { savingsPct: 5.8, totalSavedTokens: 5800 },
+    { savingsPct: 5.8, totalSavedTokens: 5800, totalActualTokens: 94200 },
   );
   assert.equal(donutFill.getAttribute('opacity'), '1');
   const dash58 = parseFloat(donutFill.getAttribute('stroke-dasharray').split(' ')[0]);
   assert.ok(Math.abs(dash58 - (0.058 * circ)) < 0.05, `expected ~${(0.058 * circ).toFixed(2)} at 5.8%, got ${dash58}`);
   assert.deepEqual(
-    outerArcs.filter(([, el]) => el.classList.contains('arc-active')).map(([k]) => k),
+    ctxSegs.filter(([, el]) => el.classList.contains('seg-active')).map(([k]) => k),
     ['DELEGATE'],
   );
+  const marker92k = parseFloat(markerEl.style.left);
+  assert.ok(marker92k > 44.4 && marker92k < 75.0, `92K marker ${marker92k}% sits linearly inside DELEGATE (44.4%, 75%)`);
+  assert.equal(getEl('reactor-badge').textContent, 'DELEGATE');
 
-  // (c) 32.4% savings + 340K FIREWALL zone -> ~32.4% donut fill, single FIREWALL .arc-active, asymptotic needle < RING_END_DEG - 2 (398).
+  await pushSnapshot(
+    { firewallZone: 'FIREWALL', liveContextTokens: 135000, mostRecentContextTokens: 135000, mostRecentFirewallZone: 'FIREWALL', maxActiveContextTokens: 135000 },
+    { savingsPct: 5.8, totalSavedTokens: 5800, totalActualTokens: 94200 },
+  );
+  assert.equal(markerEl.style.left, '75.00%', '135K ceiling maps linearly to 75.00%');
+
+  // (c) 32.4% savings + 340K FIREWALL zone -> exact 32.4% of 2*pi*84, single FIREWALL .seg-active, asymptotic marker in (75%, 98%).
   await pushSnapshot(
     {
       firewallZone: 'FIREWALL',
       liveContextTokens: 340000,
-      mostRecentContextTokens: 18400,
-      mostRecentFirewallZone: 'COLD',
+      mostRecentContextTokens: 340000,
+      mostRecentFirewallZone: 'FIREWALL',
       maxActiveContextTokens: 340000,
       liveContextProjName: 'Project Alpha',
     },
-    { savingsPct: 32.4, totalSavedTokens: 48000, p50Tokens: 0, p90Tokens: 42500 },
+    { savingsPct: 32.4, totalSavedTokens: 61067339, totalActualTokens: 127412102, p50Tokens: 0, p90Tokens: 42500 },
   );
   const dash324 = parseFloat(donutFill.getAttribute('stroke-dasharray').split(' ')[0]);
   assert.ok(Math.abs(dash324 - (0.324 * circ)) < 0.05, `expected ~${(0.324 * circ).toFixed(2)} at 32.4%, got ${dash324}`);
+  assert.equal(getEl('reactor-sub').textContent, '61.1M of 188M');
   assert.deepEqual(
-    outerArcs.filter(([, el]) => el.classList.contains('arc-active')).map(([k]) => k),
+    ctxSegs.filter(([, el]) => el.classList.contains('seg-active')).map(([k]) => k),
     ['FIREWALL'],
   );
-  assert.equal(getEl('arc-firewall').getAttribute('opacity'), '0.95');
-  assert.equal(getEl('arc-firewall').getAttribute('filter'), 'url(#ring-glow)');
-  assert.equal(getEl('arc-cold').getAttribute('opacity'), '0.22');
-  assert.equal(getEl('arc-delegate').getAttribute('opacity'), '0.22');
+  const marker340k = parseFloat(markerEl.style.left);
+  assert.ok(marker340k > 75.0 && marker340k < 98.0, `340K marker ${marker340k}% must sit asymptotically inside (75%, 98%)`);
+  assert.equal(getEl('reactor-badge').textContent, 'FIREWALL');
 
-  const needleDeg340k = parseFloat(getEl('reactor-needle-line').getAttribute('data-angle-deg'));
-  assert.ok(needleDeg340k > 362 + 2 && needleDeg340k < 400 - 2, `340K needle angle ${needleDeg340k} must sit cleanly inside (364, 398)`);
+  // Newer 18.4K green chat following older 340K peak returns meter & badge to COLD (0..33.33%) while preserving 340K 2h peak in tooltips.
+  await pushSnapshot(
+    {
+      firewallZone: 'COLD',
+      liveContextTokens: 18400,
+      mostRecentContextTokens: 18400,
+      mostRecentFirewallZone: 'COLD',
+      maxActiveContextTokens: 340000,
+      liveContextProjName: 'Project Beta',
+    },
+    { savingsPct: 15.9, totalSavedTokens: 61067339, totalActualTokens: 322000000, p50Tokens: 0, p90Tokens: 42500 },
+  );
+  assert.deepEqual(
+    ctxSegs.filter(([, el]) => el.classList.contains('seg-active')).map(([k]) => k),
+    ['COLD'],
+  );
+  const marker18k = parseFloat(markerEl.style.left);
+  assert.ok(marker18k > 0 && marker18k < 33.33, `18.4K marker ${marker18k}% sits linearly inside COLD (0%, 33.33%)`);
+  assert.equal(getEl('reactor-badge').textContent, 'COLD');
+  assert.equal(getEl('reactor-sub').textContent, '61.1M of 383M');
 
-  // (d) Delegated #hud-tooltip population via child node parentNode walk (no .closest / .dataset) on P50, P90, and FIREWALL >= 135K.
+  // (d) Delegated #hud-tooltip hover explanations on P50, P90, FIREWALL >= 135K, Savings Donut, and LIVE CTX dock.
   const hudTip = getEl('hud-tooltip');
   const hudTitle = getEl('hud-tooltip-title');
   const hudBody = getEl('hud-tooltip-body');
@@ -2449,6 +2485,17 @@ test('upgrades 2 & 3: 0-100% savings donut ring, uniform single-active LIVE CTX 
     hudBody.textContent.includes('Run /compact in the large chat to summarize history below 60K, or start a fresh chat tab for your next task.'),
     'FIREWALL tooltip explains how to return to green COLD < 60K',
   );
+
+  onMouseOver({ target: getEl('savings-donut-fill'), clientX: 520, clientY: 210 });
+  assert.match(hudTitle.textContent, /Savings Donut/);
+  assert.match(hudBody.textContent, /15\.9% saved/);
+  assert.match(hudBody.textContent, /61,067,339 saved vs 383,067,339 counterfactual baseline; 322,000,000 actual/);
+
+  onMouseOver({ target: getEl('live-ctx-dock'), clientX: 520, clientY: 310 });
+  assert.match(hudTitle.textContent, /LIVE CTX/);
+  assert.match(hudBody.textContent, /18\.4K/);
+  assert.match(hudBody.textContent, /\b340K\b/);
+  assert.ok(hudBody.textContent.includes('Run /compact in the large chat'));
 
   onKeyDown({ key: 'Escape' });
   assert.equal(hudTip.classList.contains('hidden'), true);

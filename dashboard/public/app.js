@@ -3,15 +3,10 @@ if (location.search) history.replaceState(null, '', location.pathname);
   'use strict';
 
   var FIREWALL_CEILING = 135000;
-  var RING_CX = 130;
-  var RING_CY = 130;
-  var DONUT_R = 80;
+  var RING_CX = 110;
+  var RING_CY = 110;
+  var DONUT_R = 84;
   var DONUT_CIRC = 2 * Math.PI * DONUT_R;
-  var RING_R = 103;
-  var RING_NEEDLE_INNER_R = 92;
-  var RING_START_DEG = 140;
-  var RING_FIREWALL_DEG = 362;
-  var RING_END_DEG = 400;
 
   var COMPACT_RECOVERY_NOTE =
     'Run /compact in the large chat to summarize history below 60K, or start a fresh chat tab for your next task.';
@@ -162,24 +157,23 @@ if (location.search) history.replaceState(null, '', location.pathname);
     kpiP90Value: document.getElementById('kpi-p90-value'),
     kpiCeilingStrip: document.getElementById('kpi-ceiling-strip'),
     kpiCeilingValue: document.getElementById('kpi-ceiling-value'),
+    reactorDonutWrap: document.getElementById('reactor-donut-wrap'),
+    reactorSvg: document.getElementById('reactor-svg'),
     savingsDonutTrack: document.getElementById('savings-donut-track'),
     savingsDonutFill: document.getElementById('savings-donut-fill'),
-    reactorTrack: document.getElementById('reactor-track'),
-    arcCold: document.getElementById('arc-cold'),
-    arcWarm: document.getElementById('arc-warm'),
-    arcDelegate: document.getElementById('arc-delegate'),
-    arcFirewall: document.getElementById('arc-firewall'),
     reactorTicks: document.getElementById('reactor-ticks'),
-    needleGroup: document.getElementById('reactor-needle-group'),
-    needleLine: document.getElementById('reactor-needle-line'),
-    needleHalo: document.getElementById('reactor-needle-halo'),
-    needleDot: document.getElementById('reactor-needle-dot'),
     reactorDonutTip: document.getElementById('reactor-donut-tip'),
-    reactorCtxTip: document.getElementById('reactor-ctx-tip'),
     reactorTitle: document.getElementById('reactor-title'),
     reactorPct: document.getElementById('reactor-pct'),
+    reactorSub: document.getElementById('reactor-sub'),
+    liveCtxDock: document.getElementById('live-ctx-dock'),
     reactorBadge: document.getElementById('reactor-badge'),
     reactorCtxVal: document.getElementById('reactor-ctx-val'),
+    ctxSegCold: document.getElementById('ctx-seg-cold'),
+    ctxSegWarm: document.getElementById('ctx-seg-warm'),
+    ctxSegDelegate: document.getElementById('ctx-seg-delegate'),
+    ctxSegFirewall: document.getElementById('ctx-seg-firewall'),
+    ctxBarMarker: document.getElementById('ctx-bar-marker'),
     projRows: document.getElementById('proj-rows'),
     projTotalLabel: document.getElementById('proj-total-label'),
     projTotalSaved: document.getElementById('proj-total-saved'),
@@ -422,46 +416,34 @@ if (location.search) history.replaceState(null, '', location.pathname);
     els.hudTooltip.setAttribute('aria-hidden', 'true');
   }
 
-  // --- Reactor SVG Geometry ---
+  // --- Pure 360deg Savings Donut & Horizontal LIVE CTX Meter ---
 
   function polarToXY(cx, cy, r, deg) {
     var rad = (deg * Math.PI) / 180;
     return { x: cx + r * Math.cos(rad), y: cy + r * Math.sin(rad) };
   }
 
-  function describeArc(cx, cy, r, startDeg, endDeg) {
-    var start = polarToXY(cx, cy, r, startDeg);
-    var end = polarToXY(cx, cy, r, endDeg);
-    var largeArc = endDeg - startDeg > 180 ? 1 : 0;
-    return 'M ' + start.x.toFixed(2) + ' ' + start.y.toFixed(2) +
-      ' A ' + r + ' ' + r + ' 0 ' + largeArc + ' 1 ' + end.x.toFixed(2) + ' ' + end.y.toFixed(2);
-  }
-
   function initReactorGeometry() {
-    els.reactorTrack.setAttribute('d', describeArc(RING_CX, RING_CY, RING_R, RING_START_DEG, RING_END_DEG));
-    els.arcCold.setAttribute('d', describeArc(RING_CX, RING_CY, RING_R, 140, 236));
-    els.arcWarm.setAttribute('d', describeArc(RING_CX, RING_CY, RING_R, 240, 268));
-    els.arcDelegate.setAttribute('d', describeArc(RING_CX, RING_CY, RING_R, 272, 358));
-    els.arcFirewall.setAttribute('d', describeArc(RING_CX, RING_CY, RING_R, 362, 400));
-
-    var tickAngles = [140, 189, 238.7, 271.5, 316, 362, 400];
-    var svgNs = els.reactorTicks.namespaceURI;
-    while (els.reactorTicks.firstChild) els.reactorTicks.removeChild(els.reactorTicks.firstChild);
-    for (var i = 0; i < tickAngles.length; i++) {
-      var p1 = polarToXY(RING_CX, RING_CY, 109, tickAngles[i]);
-      var p2 = polarToXY(RING_CX, RING_CY, 115, tickAngles[i]);
-      var line = document.createElementNS(svgNs, 'line');
-      line.setAttribute('x1', p1.x.toFixed(2));
-      line.setAttribute('y1', p1.y.toFixed(2));
-      line.setAttribute('x2', p2.x.toFixed(2));
-      line.setAttribute('y2', p2.y.toFixed(2));
-      line.setAttribute('stroke', 'rgba(139,169,184,0.48)');
-      line.setAttribute('stroke-width', '1.2');
-      els.reactorTicks.appendChild(line);
+    if (els.reactorTicks) {
+      var cardinalAngles = [-90, 0, 90, 180];
+      var svgNs = els.reactorTicks.namespaceURI;
+      while (els.reactorTicks.firstChild) els.reactorTicks.removeChild(els.reactorTicks.firstChild);
+      for (var i = 0; i < cardinalAngles.length; i++) {
+        var p1 = polarToXY(RING_CX, RING_CY, 95, cardinalAngles[i]);
+        var p2 = polarToXY(RING_CX, RING_CY, 102, cardinalAngles[i]);
+        var line = document.createElementNS(svgNs, 'line');
+        line.setAttribute('x1', p1.x.toFixed(2));
+        line.setAttribute('y1', p1.y.toFixed(2));
+        line.setAttribute('x2', p2.x.toFixed(2));
+        line.setAttribute('y2', p2.y.toFixed(2));
+        line.setAttribute('stroke', 'rgba(139,169,184,0.44)');
+        line.setAttribute('stroke-width', '1.2');
+        els.reactorTicks.appendChild(line);
+      }
     }
     updateSavingsDonut(0);
     renderFirewallZone('COLD');
-    updateReactorNeedle(0, 'COLD');
+    updateLiveCtxMeter(0, 'COLD');
   }
 
   function updateSavingsDonut(savingsPct) {
@@ -499,47 +481,33 @@ if (location.search) history.replaceState(null, '', location.pathname);
     els.savingsDonutFill.setAttribute('data-savings-pct', (-clampedNeg).toFixed(1));
   }
 
-  function computeNeedleDeg(liveTokens) {
+  function computeCtxMarkerPct(liveTokens) {
     var ctx = Math.max(0, Number.isFinite(liveTokens) ? liveTokens : 0);
     if (ctx <= FIREWALL_CEILING) {
-      return RING_START_DEG + (ctx / FIREWALL_CEILING) * (RING_FIREWALL_DEG - RING_START_DEG);
+      return (ctx / FIREWALL_CEILING) * 75;
     }
     var overRatio = 1 - Math.exp(-(ctx - FIREWALL_CEILING) / 180000);
-    var minOverDeg = RING_FIREWALL_DEG + 3;
-    var maxOverDeg = RING_END_DEG - 4;
-    return minOverDeg + overRatio * (maxOverDeg - minOverDeg);
+    return 76 + overRatio * (97 - 76);
   }
 
-  function updateReactorNeedle(liveTokens, zone) {
-    var deg = computeNeedleDeg(liveTokens);
-
-    var inner = polarToXY(RING_CX, RING_CY, RING_NEEDLE_INNER_R, deg);
-    var tip = polarToXY(RING_CX, RING_CY, RING_R, deg);
-    els.needleLine.setAttribute('x1', inner.x.toFixed(2));
-    els.needleLine.setAttribute('y1', inner.y.toFixed(2));
-    els.needleLine.setAttribute('x2', tip.x.toFixed(2));
-    els.needleLine.setAttribute('y2', tip.y.toFixed(2));
-    els.needleLine.setAttribute('data-angle-deg', deg.toFixed(2));
-    els.needleHalo.setAttribute('cx', tip.x.toFixed(2));
-    els.needleHalo.setAttribute('cy', tip.y.toFixed(2));
-    els.needleDot.setAttribute('cx', tip.x.toFixed(2));
-    els.needleDot.setAttribute('cy', tip.y.toFixed(2));
-
-    var cs = getComputedStyle(document.documentElement);
-    var strokeColor = cs.getPropertyValue('--accent-cyan').trim() || '#2be3c6';
-    var haloColor = 'rgba(43, 227, 198, 0.34)';
-    if (zone === 'FIREWALL') {
-      strokeColor = cs.getPropertyValue('--accent-crimson').trim() || '#e84b5f';
-      haloColor = 'rgba(232, 75, 95, 0.38)';
-    } else if (zone === 'DELEGATE') {
-      strokeColor = cs.getPropertyValue('--accent-amber').trim() || '#f0b44c';
-      haloColor = 'rgba(240, 180, 76, 0.36)';
-    } else if (zone === 'WARM') {
-      strokeColor = '#96dfc9';
-      haloColor = 'rgba(150, 223, 201, 0.32)';
+  function updateLiveCtxMeter(liveTokens, zone) {
+    var pct = computeCtxMarkerPct(liveTokens);
+    var z = String(zone || 'COLD').toUpperCase();
+    if (!els.ctxBarMarker) return;
+    if (els.ctxBarMarker.style) {
+      els.ctxBarMarker.style.left = pct.toFixed(2) + '%';
     }
-    els.needleDot.setAttribute('stroke', strokeColor);
-    els.needleHalo.setAttribute('fill', haloColor);
+    els.ctxBarMarker.setAttribute('data-ctx-pct', pct.toFixed(2));
+    els.ctxBarMarker.classList.remove('zone-cold', 'zone-warm', 'zone-delegate', 'zone-firewall');
+    if (z === 'FIREWALL') {
+      els.ctxBarMarker.classList.add('zone-firewall');
+    } else if (z === 'DELEGATE') {
+      els.ctxBarMarker.classList.add('zone-delegate');
+    } else if (z === 'WARM') {
+      els.ctxBarMarker.classList.add('zone-warm');
+    } else {
+      els.ctxBarMarker.classList.add('zone-cold');
+    }
   }
 
   // --- Theme / Streamer / GPU Controls ---
@@ -558,7 +526,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
       window.TGStage.setTheme(state.theme);
     }
     if (state.snapshot) {
-      updateReactorNeedle(state.snapshot.meta.liveContextTokens, state.snapshot.meta.firewallZone);
+      updateLiveCtxMeter(state.snapshot.meta.liveContextTokens, state.snapshot.meta.firewallZone);
     }
     drawTimeseries();
   }
@@ -656,34 +624,33 @@ if (location.search) history.replaceState(null, '', location.pathname);
     els.zoneDelegate.classList.toggle('active', z === 'DELEGATE');
     els.zoneFirewall.classList.toggle('active', z === 'FIREWALL');
 
-    var arcMap = [
-      { el: els.arcCold, key: 'COLD' },
-      { el: els.arcWarm, key: 'WARM' },
-      { el: els.arcDelegate, key: 'DELEGATE' },
-      { el: els.arcFirewall, key: 'FIREWALL' },
+    var segMap = [
+      { el: els.ctxSegCold, key: 'COLD' },
+      { el: els.ctxSegWarm, key: 'WARM' },
+      { el: els.ctxSegDelegate, key: 'DELEGATE' },
+      { el: els.ctxSegFirewall, key: 'FIREWALL' },
     ];
-    for (var i = 0; i < arcMap.length; i++) {
-      var item = arcMap[i];
+    for (var i = 0; i < segMap.length; i++) {
+      var item = segMap[i];
       if (!item.el) continue;
       var isAct = item.key === z;
-      item.el.classList.toggle('arc-active', isAct);
-      item.el.setAttribute('opacity', isAct ? '0.95' : '0.22');
-      item.el.setAttribute('filter', isAct ? 'url(#ring-glow)' : 'none');
+      item.el.classList.toggle('seg-active', isAct);
+      item.el.setAttribute('data-active', isAct ? 'true' : 'false');
     }
 
     els.reactorBadge.classList.remove('zone-cold', 'zone-warm', 'zone-delegate', 'zone-firewall');
     if (z === 'FIREWALL') {
       els.reactorBadge.classList.add('zone-firewall');
-      els.reactorBadge.textContent = 'FIREWALL ZONE';
+      els.reactorBadge.textContent = 'FIREWALL';
     } else if (z === 'DELEGATE') {
       els.reactorBadge.classList.add('zone-delegate');
-      els.reactorBadge.textContent = 'DELEGATE ZONE';
+      els.reactorBadge.textContent = 'DELEGATE';
     } else if (z === 'WARM') {
       els.reactorBadge.classList.add('zone-warm');
-      els.reactorBadge.textContent = 'WARM ZONE';
+      els.reactorBadge.textContent = 'WARM';
     } else {
       els.reactorBadge.classList.add('zone-cold');
-      els.reactorBadge.textContent = 'COLD ZONE';
+      els.reactorBadge.textContent = 'COLD';
     }
 
     if (window.TGStage && typeof window.TGStage.setZone === 'function') {
@@ -723,21 +690,31 @@ if (location.search) history.replaceState(null, '', location.pathname);
       'Coverage: ' + activeConvs + ' active chats (2h), ' + governedTrees + ' governed of ' + treeCount + ' matching trees.'
     );
 
-    // Reactor Ring: Inner 0-100% Savings Donut + Separated Outer LIVE CTX Halo
+    // Pure 360deg Savings Donut + Separate Docked Horizontal LIVE CTX Meter
     var lines = modeInfo.ringTitle.split('\n');
     while (els.reactorTitle.firstChild) els.reactorTitle.removeChild(els.reactorTitle.firstChild);
     els.reactorTitle.appendChild(document.createTextNode(lines[0]));
     els.reactorTitle.appendChild(document.createElement('br'));
     els.reactorTitle.appendChild(document.createTextNode(lines[1] || ''));
 
+    var heroSavedNum = Number.isFinite(heroVal) ? heroVal : 0;
+    var actualNum = Number.isFinite(kpis.totalActualTokens) ? kpis.totalActualTokens : 0;
+    var baselineNum = Math.max(0, actualNum + heroSavedNum);
+
     els.reactorPct.textContent = fmtPct(kpis.savingsPct);
+    if (els.reactorSub) {
+      els.reactorSub.textContent = fmtCompact(heroSavedNum, false) + ' of ' + fmtCompact(baselineNum, false);
+    }
     updateSavingsDonut(kpis.savingsPct);
 
-    var donutTitle = 'Inner Ring: ' + lines.join(' ') + ' (' + fmtPct(kpis.savingsPct) + ')';
+    var donutTitle = 'Savings Donut: ' + lines.join(' ') + ' (' + fmtPct(kpis.savingsPct) + ')';
     var donutBody =
-      '360-degree savings donut fills 0% to 100% by exact rate: Net Saved / (Actual + Net Saved).\n' +
-      'Net saved: ' + fmtInt(heroVal) + ' tokens | Governed coverage: ' + governedTrees + ' of ' + treeCount + ' trees.\n' +
-      'Visually separated from the outer LIVE CTX context-size halo.';
+      'Savings Donut: ' + fmtPct(kpis.savingsPct) + ' saved (' +
+      fmtInt(heroSavedNum) + ' saved vs ' + fmtInt(baselineNum) + ' counterfactual baseline; ' +
+      fmtInt(actualNum) + ' actual).\n' +
+      'Governed coverage: ' + governedTrees + ' of ' + treeCount + ' matching trees.';
+    setTipAttrs(els.reactorDonutWrap, donutTitle, donutBody);
+    setTipAttrs(els.reactorSvg, donutTitle, donutBody);
     setTipAttrs(els.savingsDonutTrack, donutTitle, donutBody);
     setTipAttrs(els.savingsDonutFill, donutTitle, donutBody);
     setTipAttrs(els.reactorDonutTip, donutTitle, donutBody);
@@ -747,25 +724,26 @@ if (location.search) history.replaceState(null, '', location.pathname);
     var recentCtx = Number.isFinite(meta.mostRecentContextTokens) ? meta.mostRecentContextTokens : liveCtx;
     var recentZone = String(meta.mostRecentFirewallZone || liveZone).toUpperCase();
     var peakActiveCtx = Number.isFinite(meta.maxActiveContextTokens) ? meta.maxActiveContextTokens : liveCtx;
+    var peakZone = peakActiveCtx >= 135000
+      ? 'FIREWALL'
+      : (peakActiveCtx >= 80000 ? 'DELEGATE' : (peakActiveCtx >= 60000 ? 'WARM' : 'COLD'));
     var recentProj = resolveLiveProjDisplay(meta.liveContextProjName);
     var projSuffix = recentProj ? ' (' + recentProj + ')' : '';
 
     els.reactorCtxVal.textContent = fmtCompact(liveCtx, false) + ' / 135K';
     renderFirewallZone(liveZone);
-    updateReactorNeedle(liveCtx, liveZone);
+    updateLiveCtxMeter(liveCtx, liveZone);
 
     var liveSummaryLines =
       'Most-recent active chat: ' + fmtCompact(recentCtx, false) + ' tokens [' + recentZone + ']' + projSuffix + '.\n' +
-      '2h peak active chat: ' + fmtCompact(peakActiveCtx, false) + ' / 135K ceiling [' + liveZone + '].\n' +
+      '2h peak active chat: ' + fmtCompact(peakActiveCtx, false) + ' / 135K ceiling [' + peakZone + '].\n' +
       'To return to green COLD < 60K: ' + COMPACT_RECOVERY_NOTE;
 
-    var outerGaugeTitle = 'Outer Halo: LIVE CTX Firewall Gauge (' + liveZone + ')';
-    var outerGaugeBody =
+    var liveDockTitle = 'LIVE CTX Linear Meter (' + liveZone + ')';
+    var liveDockBody =
       'Every AI turn re-sends prior chat history (context replay).\n' + liveSummaryLines;
 
-    setTipAttrs(els.reactorTrack, outerGaugeTitle, outerGaugeBody);
-    setTipAttrs(els.needleGroup, outerGaugeTitle, outerGaugeBody);
-    setTipAttrs(els.reactorCtxTip, outerGaugeTitle, outerGaugeBody);
+    setTipAttrs(els.liveCtxDock, liveDockTitle, liveDockBody);
     setTipAttrs(
       els.zoneFirewall,
       'FIREWALL Zone (>= 135K Context)',
