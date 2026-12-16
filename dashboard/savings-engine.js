@@ -436,16 +436,25 @@ function duplicateDeltaTokens(conv, read, bpt, telemetryByStep) {
   const d = read.denial;
   const tel = telemetryByStep ? telemetryByStep.get(read.stepIndex) || telemetryByStep.get(read.plannerStep) : null;
   const isBin = tel ? tel.bin === 1 : (IMAGE_EXTS.has(read.ext) || MEDIA_EXTS.has(read.ext));
+  const readByteOff = (r) => num(r.byteOffReq !== undefined ? r.byteOffReq : r.byteOff, 0);
   // Locate the prior confirmed read.
   let prev = null;
   if (typeof d.citedStep === 'number') {
-    prev = conv.reads.find((r) => (r.outcome === 'read' || r.outcome === 'read_raw') && r.recIdx < read.recIdx &&
-      (r.stepIndex === d.citedStep || r.plannerStep === d.citedStep));
+    prev = conv.reads.find((r) => (r.outcome === 'read' || r.outcome === 'read_raw') &&
+      r.recIdx < read.recIdx &&
+      r.epoch === read.epoch &&
+      (r.stepIndex === d.citedStep || r.plannerStep === d.citedStep) &&
+      (!read.fileKey || (
+        r.fileKey === read.fileKey &&
+        r.X_req === read.X_req &&
+        r.Y_req === read.Y_req &&
+        readByteOff(r) === readByteOff(read)
+      )));
   }
   if (!prev) {
     const same = conv.reads.filter((r) => (r.outcome === 'read' || r.outcome === 'read_raw') && r.recIdx < read.recIdx &&
       r.epoch === read.epoch && r.fileKey === read.fileKey);
-    prev = same.find((r) => r.X_req === read.X_req && r.Y_req === read.Y_req && r.byteOffReq === read.byteOffReq) ||
+    prev = same.find((r) => r.X_req === read.X_req && r.Y_req === read.Y_req && readByteOff(r) === readByteOff(read)) ||
       same[same.length - 1] || null;
   }
   if (!isBin) {

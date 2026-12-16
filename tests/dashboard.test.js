@@ -2501,3 +2501,121 @@ test('upgrades 2 & 3: pure 360deg savings donut (r=84 butt), most-recent LIVE CT
   assert.equal(hudTip.classList.contains('hidden'), true);
   assert.equal(hudTip.getAttribute('aria-hidden'), 'true');
 });
+
+test('codex round-2 P2 regressions: activeConvSet expiry notify, parallel plannerStep deny_dup match, and delayed telemetryDir catch-up', async () => {
+  // (a) Advancing now past activeWindowMs and running sweepOnce() removes the expired conversation,
+  //     increments getVersion(), and fires onChange.
+  const tmpA = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-r2a-'));
+  const brainA = path.join(tmpA, 'brain');
+  fs.mkdirSync(brainA, { recursive: true });
+  const CONV_EXP = '99999999-0000-4000-8000-000000000044';
+  let clock = TS0;
+  const expFile = writeTranscript(brainA, CONV_EXP, [planner(1, 10, { input: 72000 })]);
+  const tStart = new Date(clock);
+  fs.utimesSync(expFile, tStart, tStart);
+  const expChanges = [];
+  const idxA = createIndexer({
+    brainRoots: [{ path: brainA, env: 'ide' }],
+    telemetryDir: '',
+    watchTelemetry: false,
+    now: () => clock,
+    onChange: (ids) => expChanges.push(ids),
+  });
+  try {
+    await idxA.start();
+    assert.equal(idxA.getActiveConvIds().includes(CONV_EXP), true, 'conversation starts inside activeWindowMs');
+    const vBefore = idxA.getVersion();
+    expChanges.length = 0;
+
+    clock += ACTIVE_WINDOW_MS + 1000;
+    const swept = idxA.sweepOnce();
+    assert.equal(idxA.getActiveConvIds().includes(CONV_EXP), false, 'expired conversation removed from activeConvSet');
+    assert.ok(idxA.getVersion() > vBefore, 'active-window expiry increments indexer version');
+    assert.deepEqual(swept, [CONV_EXP]);
+    assert.deepEqual(expChanges, [[CONV_EXP]], 'sweepOnce fires onChange when activeConvSet membership changes');
+
+    const snap = S.buildSnapshotPayload(idxA, S.parseQueryParams(new URLSearchParams()), clock);
+    assert.equal(snap.meta.activeConversations, 0);
+    assert.equal(snap.meta.liveContextTokens, 0);
+  } finally {
+    idxA.stop();
+    fs.rmSync(tmpA, { recursive: true, force: true });
+  }
+
+  // (b) Single PLANNER_RESPONSE turn reading 20 KB a.txt and 1 KB b.txt followed by deny_dup on b.txt
+  //     citing that plannerStep credits ~b.txt's bytes (~214 tokens), NOT a.txt's 20 KB (~4,984 tokens).
+  const aBody = listing(1, 200, 200, () => 'a'.repeat(95));
+  const bBody = listing(1, 20, 20, () => 'b'.repeat(46));
+  const dupB = dupMsg('b.txt', '11223344', 1);
+  const parallelRecs = [
+    planner(1, 10, {
+      input: 12000,
+      calls: [readCall('/w/a.txt', 1, 200), readCall('/w/b.txt', 1, 20)],
+    }),
+    generic(2, 11, aBody),
+    generic(3, 11, bBody),
+    planner(4, 20, { input: 2000, cacheRead: 16000, calls: [readCall('/w/b.txt', 1, 20)] }),
+    denied(5, 21, dupB),
+    planner(6, 30, { input: 1500, cacheRead: 16500 }),
+  ];
+  const analyzedParallel = E.analyzeConversation(parallelRecs, { convId: 'parallel-dup' });
+  const ev1a = analyzedParallel.events.filter((e) => e.tier === '1a');
+  const bPrefixedBytes = Buffer.byteLength(bBody.slice(bBody.indexOf('\n') + 1), 'utf8');
+  const expectedBTokens = Math.round((bPrefixedBytes - Buffer.byteLength(dupB.trim(), 'utf8')) / 4);
+  assert.equal(ev1a.length, 1);
+  assert.equal(ev1a[0].uncached, expectedBTokens);
+  assert.ok(ev1a[0].uncached >= 200 && ev1a[0].uncached <= 230, `expected ~215 tokens for 1 KB b.txt, got ${ev1a[0].uncached}`);
+
+  // Cross-epoch citedStep guard: citing pre-compaction plannerStep 1 after compaction does not credit stale epoch 0 read.
+  const crossEpochRecs = [
+    ...parallelRecs.slice(0, 3),
+    { type: 'CHECKPOINT', source: 'SYSTEM', content: '# Resuming from a compaction', created_at: iso(25) },
+    planner(7, 30, { input: 4000, calls: [readCall('/w/b.txt', 1, 20)] }),
+    denied(8, 31, dupB),
+    planner(9, 40, { input: 4200 }),
+  ];
+  assert.equal(E.analyzeConversation(crossEpochRecs, { convId: 'cross-epoch-dup' }).events.filter((e) => e.tier === '1a').length, 0);
+
+  // (c) Starting createIndexer({ watchTelemetry: true }) when telemetryDir does not yet exist, then creating
+  //     telemetryDir with an events-YYYY-MM.jsonl event and calling sweepOnce(), attaches the watcher AND
+  //     immediately ingests that first event (isGoverned === true, telemetryEvents === 1, onChange fired).
+  const tmpC = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-r2c-'));
+  const brainC = path.join(tmpC, 'brain');
+  const delayedTel = path.join(tmpC, 'delayed-telemetry');
+  fs.mkdirSync(brainC, { recursive: true });
+  const CONV_TEL = '99999999-0000-4000-8000-000000000045';
+  const telTranscript = writeTranscript(brainC, CONV_TEL, [planner(1, 10, { input: 14000 })]);
+  const tTel = new Date(TS0 + 10000);
+  fs.utimesSync(telTranscript, tTel, tTel);
+  const telChanges = [];
+  const idxC = createIndexer({
+    brainRoots: [{ path: brainC, env: 'ide' }],
+    telemetryDir: delayedTel,
+    watchTelemetry: true,
+    now: () => TS0 + 30000,
+    onChange: (ids) => telChanges.push(ids),
+  });
+  try {
+    await idxC.start();
+    assert.equal(idxC.hasWatcher(), false, 'watcher not attached before telemetryDir exists');
+    assert.equal(idxC.getTrees().find((t) => t.rootId === CONV_TEL).isGoverned, false);
+    const vBeforeTel = idxC.getVersion();
+    telChanges.length = 0;
+
+    fs.mkdirSync(delayedTel, { recursive: true });
+    fs.writeFileSync(
+      path.join(delayedTel, 'events-2026-12.jsonl'),
+      JSON.stringify({ v: 1, ts: TS0 + 25000, ev: 'confirm_read', convId: CONV_TEL, projId: 'delayed', projName: 'Delayed Tel' }) + '\n',
+    );
+    const sweptTel = idxC.sweepOnce();
+    assert.equal(idxC.hasWatcher(), true, 'sweepOnce attaches watcher once telemetryDir exists');
+    assert.equal(idxC.listConversations().find((c) => c.convId === CONV_TEL).telemetryEvents, 1);
+    assert.equal(idxC.getTrees().find((t) => t.rootId === CONV_TEL).isGoverned, true);
+    assert.ok(idxC.getVersion() > vBeforeTel);
+    assert.deepEqual(sweptTel, [CONV_TEL]);
+    assert.deepEqual(telChanges, [[CONV_TEL]], 'onChange fired cleanly once when delayed telemetry caught up');
+  } finally {
+    idxC.stop();
+    fs.rmSync(tmpC, { recursive: true, force: true });
+  }
+});

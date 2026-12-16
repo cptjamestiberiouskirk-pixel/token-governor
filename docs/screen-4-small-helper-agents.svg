@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="458" viewBox="0 0 880 458" role="img" aria-labelledby="s4Title s4Desc">
   <title id="s4Title">4 / 4 Smaller Helper Sessions &amp; Updating Both Hosts</title>
-  <desc id="s4Desc">Keeps small tasks in the main session and starts lean-worker (6 tools in Antigravity, 8 tools in Claude Code) or lean-auditor (3 tools in Antigravity, 5 tools in Claude Code) without extra MCP tool lists. Measured 4-turn Antigravity comparison cuts main-session tokens by 57.7% and combined tokens by 33.0%. install.ps1 runs 95 automated tests across Antigravity, Claude Code, and the local live dashboard, checks strict CRLF on *.ps1 scripts, updates Antigravity in place while open, and preserves Claude Code user/project/local scope via run-hook.sh.</desc>
+  <desc id="s4Desc">Keeps small tasks in the main session and starts lean-worker (6 tools in Antigravity, 8 tools in Claude Code) or lean-auditor (3 tools in Antigravity, 5 tools in Claude Code) without extra MCP tool lists. Measured 4-turn Antigravity comparison cuts main-session tokens by 57.7% and combined tokens by 33.0%. install.ps1 runs 96 automated tests across Antigravity, Claude Code, and the local live dashboard, checks strict CRLF on *.ps1 scripts, updates Antigravity in place while open, and preserves Claude Code user/project/local scope via run-hook.sh.</desc>
   <defs>
     <linearGradient id="s4Bg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#080d19"/>
@@ -46,7 +46,7 @@
   <rect x="18" y="14" width="46" height="20" rx="10" fill="#0c2a44" stroke="#0284c7" stroke-width="1"/>
   <text x="41" y="27.5" text-anchor="middle" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="9.5" font-weight="700">4 / 4</text>
   <text x="74" y="28.5" fill="#f8fafc" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="13.8" font-weight="800">Smaller Helper Sessions &amp; Updating Both Hosts</text>
-  <text x="862" y="28" text-anchor="end" fill="#94a3b8" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0">Omits extra MCP tool lists, cuts 4-turn tokens, and runs 95 automated tests</text>
+  <text x="862" y="28" text-anchor="end" fill="#94a3b8" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0">Omits extra MCP tool lists, cuts 4-turn tokens, and runs 96 automated tests</text>
   <line x1="18" y1="42" x2="862" y2="42" stroke="#1e293b" stroke-width="1"/>
 
   <!-- Card 1: Main Session vs Helper Routing -->
@@ -143,12 +143,12 @@
     <text x="457" y="252.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700"><tspan fill="#f1f5f9">Installing &amp; Updating Both Hosts (</tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.7" fill="#7dd3fc">install.ps1</tspan><tspan fill="#f1f5f9">)</tspan></text>
     <rect x="777" y="241" width="74" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
     <circle cx="785" cy="248.8" r="2.5" fill="#34d399"/>
-    <text x="791" y="251.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.2" font-weight="600">95 tests</text>
+    <text x="791" y="251.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.2" font-weight="600">96 tests</text>
     <line x1="457" y1="261" x2="851" y2="261" stroke="#1e293b" stroke-width="1"/>
   </g>
   <rect x="457" y="266" width="394" height="146" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
   <text x="467" y="283" fill="#60a5fa" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6" font-weight="700">$ pwsh -NoProfile -File ./install.ps1 -Install -InstallClaude</text>
-  <text x="467" y="298" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4"><tspan fill="#34d399" font-weight="700">[OK]</tspan><tspan fill="#f8fafc" font-weight="700"> 95 automated tests (Antigravity + Claude Code + dashboard)</tspan></text>
+  <text x="467" y="298" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4"><tspan fill="#34d399" font-weight="700">[OK]</tspan><tspan fill="#f8fafc" font-weight="700"> 96 automated tests (Antigravity + Claude Code + dashboard)</tspan></text>
   <text x="467" y="313" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4"><tspan fill="#34d399" font-weight="700">[OK]</tspan><tspan fill="#f8fafc" font-weight="700"> Pure ASCII repo files, CRLF *.ps1 &amp; strict agy/claude checks</tspan></text>
   <g class="s4-sync-hl">
     <rect x="465" y="320" width="376" height="24" rx="3" fill="#063729" stroke="#047857" stroke-width="0.7"/>

@@ -322,8 +322,23 @@ function createIndexer(options = {}) {
     return n;
   }
 
+  function sameSet(a, b) {
+    if (a.size !== b.size) return false;
+    for (const v of a) if (!b.has(v)) return false;
+    return true;
+  }
+
+  function diffSetIds(prevSet, nextSet) {
+    const out = [];
+    for (const id of prevSet) if (!nextSet.has(id)) out.push(id);
+    for (const id of nextSet) if (!prevSet.has(id)) out.push(id);
+    return out;
+  }
+
   function sweepOnce() {
-    const changed = [];
+    const prevActive = new Set(activeConvSet);
+    const prevVersion = version;
+    const changedSet = new Set();
     const seen = new Set();
     const tNow = now();
     for (const root of roots) {
@@ -336,7 +351,7 @@ function createIndexer(options = {}) {
         seen.add(d.name);
         if (!convs.has(d.name)) {
           const e = discover(root, d.name);
-          if (e && ingestConv(e) > 0) changed.push(e.convId);
+          if (e && ingestConv(e) > 0) changedSet.add(e.convId);
         } else if (!activeConvSet.has(d.name)) {
           const e = convs.get(d.name);
           if (e && e.root === root.path) {
@@ -351,7 +366,7 @@ function createIndexer(options = {}) {
                 e.mtimeMs = Math.max(e.mtimeMs, stMtime);
                 if (stSize !== prevCursor || n > 0) e.reactivatedAtMs = tNow;
                 if (withinWin || stSize !== prevCursor || n > 0) activeConvSet.add(e.convId);
-                if (n > 0) changed.push(e.convId);
+                if (n > 0) changedSet.add(e.convId);
               }
             }
           }
@@ -364,11 +379,21 @@ function createIndexer(options = {}) {
         activeConvSet.delete(id);
         analyzedCache.delete(id);
         version++;
-        changed.push(id);
+        changedSet.add(id);
       }
     }
+    if (!watcher && !stopped) {
+      for (const id of startWatcher({ silent: true })) changedSet.add(id);
+    }
+    if (telemetryDir) {
+      for (const id of ingestTelemetryOnce({ silent: true })) changedSet.add(id);
+    }
     refreshActiveChildren();
-    if (!watcher && !stopped) startWatcher();
+    if (!sameSet(prevActive, activeConvSet)) {
+      for (const id of diffSetIds(prevActive, activeConvSet)) changedSet.add(id);
+      if (version === prevVersion) version++;
+    }
+    const changed = [...changedSet];
     if (changed.length) notify(changed);
     return changed;
   }
@@ -406,9 +431,11 @@ function createIndexer(options = {}) {
   }
 
   function pollOnce() {
-    const changed = [];
+    const prevActive = new Set(activeConvSet);
+    const prevVersion = version;
+    const changedSet = new Set();
     const tNow = now();
-    for (const id of activeConvSet) {
+    for (const id of [...activeConvSet]) {
       const e = convs.get(id);
       if (!e) continue;
       const st = lstatSafe(e.file);
@@ -416,19 +443,28 @@ function createIndexer(options = {}) {
       if (Number(st.size) === e.state.cursor && Number(st.mtimeMs) === e.mtimeMs) continue;
       if (ingestConv(e) > 0) {
         e.reactivatedAtMs = tNow;
-        changed.push(id);
+        changedSet.add(id);
+        for (const c of quickChildRefs(e)) if (convs.has(c)) activeConvSet.add(c);
       }
     }
+    if (!sameSet(prevActive, activeConvSet)) {
+      for (const id of diffSetIds(prevActive, activeConvSet)) changedSet.add(id);
+      if (version === prevVersion) version++;
+    }
+    const changed = [...changedSet];
     if (changed.length) notify(changed);
     return changed;
   }
 
-  function ingestTelemetryOnce() {
+  function ingestTelemetryOnce(opts = {}) {
+    const silent = Boolean(opts && opts.silent);
     if (!telemetryDir) return [];
     const ds = lstatSafe(telemetryDir);
     if (!ds || ds.isSymbolicLink() || !ds.isDirectory()) return [];
     let names = [];
     try { names = fs.readdirSync(telemetryDir).filter((n) => TELEMETRY_FILE_RE.test(n)).sort(); } catch { return []; }
+    const prevActive = new Set(activeConvSet);
+    const prevVersion = version;
     const touched = new Set();
     for (const name of names) {
       const file = path.join(telemetryDir, name);
@@ -459,17 +495,31 @@ function createIndexer(options = {}) {
         for (const root of roots) { if (discover(root, id)) break; }
       }
       const e = convs.get(id);
-      if (e) ingestConv(e);
-      if (isWithinActiveWindow(tNow, e, id)) activeConvSet.add(id);
+      if (e) {
+        ingestConv(e);
+        if (isWithinActiveWindow(tNow, e, id)) {
+          activeConvSet.add(id);
+          for (const c of quickChildRefs(e)) if (convs.has(c)) activeConvSet.add(c);
+        }
+      } else if (isWithinActiveWindow(tNow, null, id)) {
+        activeConvSet.add(id);
+      }
     }
-    if (touched.size) { version++; notify([...touched]); }
-    return [...touched];
+    if (touched.size) version++;
+    const changedSet = new Set(touched);
+    if (!sameSet(prevActive, activeConvSet)) {
+      for (const id of diffSetIds(prevActive, activeConvSet)) changedSet.add(id);
+      if (version === prevVersion) version++;
+    }
+    const changed = [...changedSet];
+    if (!silent && changed.length) notify(changed);
+    return changed;
   }
 
-  function startWatcher() {
-    if (!watchTelemetry || !telemetryDir || watcher) return;
+  function startWatcher(opts = {}) {
+    if (!watchTelemetry || !telemetryDir || watcher) return [];
     const ds = lstatSafe(telemetryDir);
-    if (!ds || ds.isSymbolicLink() || !ds.isDirectory()) return;
+    if (!ds || ds.isSymbolicLink() || !ds.isDirectory()) return [];
     try {
       watcher = fs.watch(telemetryDir, { persistent: false }, () => {
         if (debounceTimer) clearTimeout(debounceTimer);
@@ -483,8 +533,10 @@ function createIndexer(options = {}) {
         try { watcher.close(); } catch { /* ignore */ }
         watcher = null;
       });
+      return ingestTelemetryOnce({ silent: Boolean(opts && opts.silent) });
     } catch {
       watcher = null;
+      return [];
     }
   }
 
@@ -512,11 +564,11 @@ function createIndexer(options = {}) {
   async function start() {
     if (!stopped) return;
     stopped = false;
-    ingestTelemetryOnce();
+    ingestTelemetryOnce({ silent: true });
     await backfill();
     if (stopped) return;
+    startWatcher({ silent: true });
     refreshActiveChildren();
-    startWatcher();
     pollTimer = setInterval(() => { if (!stopped) pollOnce(); }, pollMs);
     sweepTimer = setInterval(() => { if (!stopped) sweepOnce(); }, sweepMs);
     if (pollTimer.unref) pollTimer.unref();
