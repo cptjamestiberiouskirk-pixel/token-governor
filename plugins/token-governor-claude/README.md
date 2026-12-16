@@ -1,45 +1,52 @@
 # Token Governor for Claude Code and Claude Desktop
 
-Token Governor (`v0.2.0`) cuts cumulative input tokens in **Claude Code** (`claude` CLI and IDE extensions) and the **Claude Desktop "Code" tab** on Windows, macOS, and Linux. It uses only built-in Node.js 22+ `node:*` modules (zero `npm` dependencies, zero background servers, zero network calls), preserves your selected model (`model: inherit`), never weakens Claude Code permission rules (never emits `"permissionDecision": "allow"`), and coexists cleanly with `trailmark`.
+Token Governor (`v0.2.0`) reduces AI input token use in **Anthropic Claude Code** (`claude` command-line tool / CLI and code editor / IDE extensions) and the **Claude Desktop "Code" tab** on Windows, macOS, and Linux. It uses only built-in Node.js 22+ modules (`node:fs`, `node:path`, `node:crypto`, and `node:perf_hooks`; zero external `npm` packages, zero background programs, and zero network calls), keeps your selected AI model (`model: inherit`), never weakens Claude Code permission prompts (it never returns `"permissionDecision": "allow"`), and runs alongside `trailmark`. A companion bundle for Google Antigravity (`agy`) lives in `plugins/token-governor/`.
 
-> **Note on Claude Desktop tabs:** Plugins, local `Read` hooks, and custom subagents run in the **Claude Code CLI**, IDE integrations, and the **Claude Desktop "Code" tab** (local coding agent runtime). The cloud-only Claude Desktop **"Chat"** tab does not execute local Claude Code plugins or hooks.
+> **Claude Desktop tabs:** Local plugins, `Read` hooks, and custom subagents run in the **Claude Code command-line tool (CLI)**, code editor (IDE) extensions, and the **Claude Desktop "Code" tab**. The cloud-only Claude Desktop **"Chat"** tab does not run local Claude Code plugins or hooks.
 
-## Components Included
+## Files Included in This Bundle
 
 - `.claude-plugin/plugin.json`: Claude Code plugin manifest (`token-governor` `v0.2.0`).
 - `hooks/hooks.json`, `scripts/run-hook.sh`, and `scripts/token-governor-claude.js`:
-  - **Pre-resolution hook launcher (`scripts/run-hook.sh`):** All 6 hooks run via `"shell": "bash"` (`exec /bin/sh "${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh" <flag>`, requiring Git Bash on Windows). Before launching Node.js, `run-hook.sh` exports `NoDefaultCurrentDirectoryInExePath=1`, locks `PATH='/usr/bin:/bin'` during utility lookups (`uname`, `cygpath`, `readlink`), walks absolute original `PATH` entries (ignoring empty entries, `.`, relative entries, Windows UNC paths, `$PWD`, `$CLAUDE_PROJECT_DIR`, and any symlinks resolving inside them), falls back to trusted system Node locations if needed, restores original `PATH` before `exec`, and fails open (`{}`) if no safe external `node` binary is found.
-  - **`SessionStart` (`--session-start`):** Injects a compact (`< 2.2 KB`) routing guide covering the Cold-Coordinator inline gate (`< 60K` context, `<= 5` turns, `< 45K` tokens via parallel `Read` calls with `limit <= 600` lines), Single-Owner Delegation to `token-governor:lean-worker` and `token-governor:lean-auditor` (`<= 2` concurrent heavy workers returning `<= 650`-token `file:line` digests without full-file Coordinator re-reads), and `> 8 KB` shell log redirection.
+  - **Safe Node.js launcher (`scripts/run-hook.sh`):** All 6 hooks run through `"shell": "bash"` (`exec /bin/sh "${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh" --pre-read` and similar hook flags, which uses Git Bash on Windows). Before starting Node.js, `run-hook.sh` sets `NoDefaultCurrentDirectoryInExePath=1`, restricts its own shell helper lookups (`uname`, `cygpath`, `readlink`) to `/usr/bin:/bin`, searches your original `PATH` for an absolute `node` or `node.exe` folder outside both the current folder (`$PWD`) and project folder (`$CLAUDE_PROJECT_DIR`) while ignoring empty entries, `.`, relative entries, Windows network share paths (`\\server\share`), and symbolic links pointing inside the project, checks standard system Node.js folders if needed, restores your original `PATH`, and exits cleanly with `{}` if no trusted external `node` program is found.
+  - **`SessionStart` (`--session-start`):** Adds a short (`< 2.2 KB`) routing guide telling the main session when to handle small tasks directly (`< 60,000` main-session tokens, `<= 5` turns, and `< 45,000` tokens of file or command output using parallel `Read` calls with `limit <= 600` lines), when to delegate larger multi-file work to `token-governor:lean-worker` or `token-governor:lean-auditor` (`<= 2` heavy helpers at once returning `<= 650`-token `file:line` summaries without re-reading every file in the main session), and how to redirect command output over `8 KB` to a temporary log file.
   - **`PreToolUse` on `Read` (`--pre-read`):**
-    - **Zero permission loosening:** Never outputs `"permissionDecision": "allow"`. Exiting `0` with `{}` passes straight through Claude Code's native `allow`/`ask`/`deny` permission rules.
-    - **Role-aware text range guard:** Uses `payload.agent_id` to distinguish Coordinator (`32,000` bytes / `600` lines max `limit`) from Subagents (`36,000` bytes / `800` lines max `limit`). Binary and media files (images, PDFs, archives, fonts, audio/video, executables, WASM, and files with a `0x00` byte in the first `8 KB`) skip line-limit checks, while `.svg` remains range-gated as XML text.
-    - **Two-phase SHA-256 duplicate-read ledger (`<= 5 MB`):** Stores per-session state atomically outside git workspaces in `<transcriptDir>/.token-governor-state/` (preferring `agent_transcript_path` inside subagents) using a cross-process `.lock` file (with 2.5s stale-lock eviction) and `wx` temp-file rename, capped at `512` entries. Normalizes `offset: 0`, `offset: 1`, and omitted `offset` to line `1` (`offset < 0` rejected), blocking duplicate reads of unchanged `(realpath, offset, limit, sha256)` ranges while placing a 15-second `pending` reservation.
-  - **`PostToolUse` on `Read` (`--post-read`):** Verifies the current on-disk file generation before promoting `pending` reservations to `confirmed` (discarding mismatched or unreadable pending entries and rolling back if `tool_response` reports an error). For the Coordinator, always outputs `{}`. Inside Subagents (`payload.agent_id`), where `UserPromptSubmit` never fires, scans `agent_transcript_path`, derived `<session>/subagents/agent-<agent_id>.jsonl`, or matching `isSidechain: true, agentId` rows on shared `transcript_path`, and uses strict Write-Before-Inject persistence to emit a one-time `135,000`-token stage-split `additionalContext` notice (`{}` on all other calls).
-  - **`PostToolUseFailure` on `Read` (`--post-read-failure`):** Rolls back `pending` reservations immediately when a read fails or is declined so retries are never blocked. Always outputs `{}`.
-  - **`PreCompact` (`--pre-compact`):** Clears `entries` and `buckets`, increments `compactionCount`, and marks `pendingPreCompact` under lock so post-compaction reads start fresh without being wiped a second time when the subsequent `compact_boundary` flushes.
-  - **`UserPromptSubmit` (`--user-prompt`):** Runs for the Coordinator (`{}` for subagents). Scans the tail (`256 KB`, escalating to `1 MB` when needed or when `256 KB` slices between `compact_boundary` and `isCompactSummary`) of `transcript_path` JSONL, adopts or resets once on new `uuid`-keyed `compact_boundary` / `isCompactSummary` markers, merges multi-block assistant turns by `message.id` via field-wise `Math.max` (`!isSidechain`), resets buckets below `65,000` tokens, and uses strict Write-Before-Inject persistence to emit one-time delegation notices at `80,000` and `135,000` Coordinator tokens.
-- `agents/lean-worker.md`: Implementation and test verification subagent (`model: inherit`, core file/search/shell tools, `disallowedTools: mcp__*, ToolSearch`).
-- `agents/lean-auditor.md`: Read-only code, diff, and documentation audit subagent (`model: inherit`, `Read, Grep, Glob, Bash, PowerShell`, `disallowedTools: mcp__*, ToolSearch`).
+    - **Keeps permission prompts intact:** Never outputs `"permissionDecision": "allow"`. Allowed reads return `{}` with exit code `0`, so Claude Code's built-in `allow`, `ask`, and `deny` permission rules always apply.
+    - **Reads large text files in line ranges:** Checks whether `agent_id` is present on the hook input to tell the main session (`32,000` bytes / `600` lines max `limit`) apart from helper subagents (`36,000` bytes / `800` lines max `limit`). Images (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.bmp`, `.ico`), PDFs (`.pdf`), archives (`.zip`, `.gz`, `.tar`, `.7z`), fonts (`.woff`, `.woff2`, `.ttf`, `.otf`, `.eot`), audio and video (`.mp3`, `.mp4`, `.wav`, `.ogg`, `.flac`, `.webm`, `.mov`), compiled binaries and WebAssembly (`.exe`, `.dll`, `.so`, `.dylib`, `.wasm`), and any file with a zero byte (`0x00`) in its first `8 KB` open without a line limit, while `.svg` files still require `offset` and `limit` when over the byte limit because `.svg` is XML text.
+    - **Skips repeat reads of unchanged files (`<= 5 MB`):** Calculates a SHA-256 hash (a fixed-length code calculated from every byte in a file that changes if even one character changes) and combines it with the real file path, `offset`, `limit`, and PDF `pages` (treating `offset: 0`, `offset: 1`, and omitted `offset` all as line `1`, and rejecting negative `offset` values). Saves an `"entries"` map (capped at `512` entries and kept under `96 KB`) outside your repository in `<transcriptDir>/.token-governor-state/.token-governor-<sessionKey>.json` (inside the folder holding Claude Code's session `.jsonl` log file, keyed by session or subagent ID) using a `.lock` file (clearing abandoned locks older than 2.5 seconds) and a temporary-file rename. Blocks unchanged repeat reads and places a 15-second `pending` hold while a read is running.
+  - **`PostToolUse` on `Read` (`--post-read`):** Checks the file bytes on disk again before upgrading a `pending` hold to `confirmed`; if the file changed during the read, became unreadable, or returned an error in `tool_response`, the `pending` hold is removed instead of saved. In the main session, always outputs `{}`. Inside helper subagents (`agent_id` present), where `UserPromptSubmit` does not run, reads the subagent's `.jsonl` transcript (a plain-text log file with one JSON record per line), writes the `sub_135k` reminder flag to disk first, and outputs one `135,000`-token wrap-up reminder (`{}` on all other calls).
+  - **`PostToolUseFailure` on `Read` (`--post-read-failure`):** Removes the `pending` hold right away when a read fails or is declined so retrying is never blocked. Always outputs `{}`.
+  - **`PreCompact` (`--pre-compact`):** Clears the saved `"entries"` map and reminder flags when Claude Code summarizes a long session, and records that compaction just ran so reads made right after compaction are not cleared a second time when the summary marker appears in the transcript.
+  - **`UserPromptSubmit` (`--user-prompt`):** Runs for the main session (`{}` for subagents). Reads the end (`256 KB`, expanding to `1 MB` if needed) of `transcript_path`, resets once when a new compaction summary marker appears, adds `input_tokens + cache_creation_input_tokens + cache_read_input_tokens + output_tokens` across multi-part assistant usage records sharing a `message.id` while ignoring subagent transcript rows, clears reminder flags if token use drops below `65,000`, and saves `coord_80k` or `coord_135k` to disk before showing one-time delegation reminders at `80,000` and `135,000` tokens.
+- `agents/lean-worker.md`: Helper subagent for editing code and running tests (`model: inherit`, built-in tools `Read, Edit, Write, MultiEdit, Grep, Glob, Bash, PowerShell`, excluding `mcp__*` and `ToolSearch`).
+- `agents/lean-auditor.md`: Read-only helper subagent for code, diff, and documentation checks (`model: inherit`, built-in tools `Read, Grep, Glob, Bash, PowerShell`, excluding `mcp__*` and `ToolSearch`).
 
-## Installation
+## Installing or Updating
 
-From a local clone of `token-governor`:
+Inside an open `claude` session:
 
-```sh
-claude plugin validate .
-claude plugin validate ./plugins/token-governor-claude
-claude plugin marketplace add .
-claude plugin install token-governor@token-governor
+```text
+/plugin marketplace add cptjamestiberiouskirk-pixel/token-governor
+/plugin install token-governor@token-governor
 ```
 
-Or from GitHub directly:
+From a terminal directly from GitHub:
 
 ```sh
 claude plugin marketplace add cptjamestiberiouskirk-pixel/token-governor
 claude plugin install token-governor@token-governor
 ```
 
-On Windows with PowerShell 7 (`pwsh`):
+From a local clone of `token-governor` with `--strict` validation:
+
+```sh
+claude plugin validate . --strict
+claude plugin validate ./plugins/token-governor-claude --strict
+claude plugin marketplace add .
+claude plugin install token-governor@token-governor
+```
+
+On Windows with PowerShell 7 (`pwsh`), `install.ps1 -InstallClaude` runs all repository checks and installs or updates the plugin while preserving your existing Claude Code installation scope (`user`, `project`, or `local`):
 
 ```powershell
 pwsh -NoProfile -File ./install.ps1 -InstallClaude

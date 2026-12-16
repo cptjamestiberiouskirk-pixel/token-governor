@@ -2,7 +2,7 @@
   "name": "token-governor",
   "displayName": "Token Governor",
   "version": "0.2.0",
-  "description": "Cuts Antigravity cumulative input tokens by 60-80% via role-aware file-read guards, two-phase SHA-256 duplicate-read prevention, debounced context governance, and lean subagents.",
+  "description": "Reduces input token use in Google Antigravity by reading large text files in line ranges, skipping repeat reads of unchanged files by SHA-256 hash, showing one-time chat size reminders, and using helper subagents without extra MCP tool lists.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Jim Burke"

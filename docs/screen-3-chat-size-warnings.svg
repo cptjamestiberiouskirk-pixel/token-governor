@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="414" viewBox="0 0 880 414" role="img" aria-labelledby="s3Title s3Desc">
-  <title id="s3Title">3 / 4 One-Time Warnings as the Chat Fills Up</title>
-  <desc id="s3Desc">Checks token usage before each step and shows a reminder once at 80,000 and 135,000. New text after the latest model reply adds at most 25,000 estimated tokens. If the log has unreadably broken lines, the hook exits quietly.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="448" viewBox="0 0 880 448" role="img" aria-labelledby="s3Title s3Desc">
+  <title id="s3Title">3 / 4 One-Time Reminders as the Session Fills Up</title>
+  <desc id="s3Desc">Checks session token usage via PreInvocation in Antigravity and via UserPromptSubmit, helper PostToolUse, and PreCompact in Claude Code. Under 60,000 tokens shows no message. Crossing 80,000 tokens shows one main-session reminder. Crossing 135,000 tokens shows one main-session delegation reminder or one helper wrap-up reminder. Writes the flag to disk before showing any reminder so it never repeats, and resets after chat compaction or below 65,000 tokens.</desc>
   <defs>
     <linearGradient id="s3Bg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#080d19"/>
@@ -15,7 +15,6 @@
       <stop offset="0%" stop-color="#10b981" stop-opacity="0.08"/>
       <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
     </radialGradient>
-    
   </defs>
   <style>
     @keyframes s3Prog {
@@ -24,10 +23,9 @@
       100% { transform: scaleX(1); opacity: 0.15; }
     }
     .s3-prog {
-      transform-origin: 18px 408px;
+      transform-origin: 18px 441px;
       animation: s3Prog 12s linear infinite;
     }
-    
     @keyframes s3Sweep {
       0%, 100% { transform: translateX(0px); }
       35% { transform: translateX(305px); }
@@ -48,129 +46,121 @@
       }
       .s3-prog-wrap { display: none !important; }
     }
-  
   </style>
 
   <!-- Outer Canvas -->
-  <rect x="0.5" y="0.5" width="879" height="413" rx="12" fill="url(#s3Bg)" stroke="#1e293b"/>
-  <rect x="1" y="1" width="878" height="412" rx="11.5" fill="url(#s3GlowA)"/>
-  <rect x="1" y="1" width="878" height="412" rx="11.5" fill="url(#s3GlowB)"/>
+  <rect x="0.5" y="0.5" width="879" height="447" rx="12" fill="url(#s3Bg)" stroke="#1e293b"/>
+  <rect x="1" y="1" width="878" height="446" rx="11.5" fill="url(#s3GlowA)"/>
+  <rect x="1" y="1" width="878" height="446" rx="11.5" fill="url(#s3GlowB)"/>
 
   <!-- Top Header -->
   <rect x="18" y="14" width="46" height="20" rx="10" fill="#0c2a44" stroke="#0284c7" stroke-width="1"/>
   <text x="41" y="27.5" text-anchor="middle" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="9.5" font-weight="700">3 / 4</text>
-  <text x="74" y="28.5" fill="#f8fafc" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="13.8" font-weight="800">One-Time Warnings as the Chat Fills Up</text>
-  <text x="862" y="28" text-anchor="end" fill="#94a3b8" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.1">Checks token usage before each step and shows a reminder once at 80,000 and 135,000</text>
+  <text x="74" y="28.5" fill="#f8fafc" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="13.8" font-weight="800">One-Time Reminders as the Session Fills Up</text>
+  <text x="862" y="28" text-anchor="end" fill="#94a3b8" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0">Shows one reminder at 80,000 and 135,000 tokens; resets on compaction or &lt; 65,000</text>
   <line x1="18" y1="42" x2="862" y2="42" stroke="#1e293b" stroke-width="1"/>
 
-  
-  
-  <rect x="18" y="52" width="844" height="138" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
+  <!-- Top Meter Card -->
+  <rect x="18" y="52" width="844" height="146" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
   <g class="card-hdr">
-    <text class="card-hdr-title" x="30" y="72.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700" xml:space="preserve"><tspan fill="#f1f5f9">Chat Size Meter (Before Each Model Step, </tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.8" fill="#7dd3fc">--pre-invocation</tspan><tspan fill="#f1f5f9">)</tspan></text>
-    <g class="card-chip">
-    <rect x="785" y="61" width="65" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
-    <circle cx="793" cy="68.8" r="2.5" fill="#34d399"/>
-    <text x="799" y="71.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">shown once</text>
-  </g>
-    <g class="card-chip">
-    <rect x="710" y="61" width="70" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
-    <circle cx="718" cy="68.8" r="2.5" fill="#34d399"/>
-    <text x="724" y="71.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">under 750ms</text>
-  </g>
-    <g class="card-chip">
-    <rect x="622" y="61" width="83" height="15.5" rx="7.7" fill="#0c2a44" stroke="#0284c7" stroke-width="0.9"/>
-    <circle cx="630" cy="68.8" r="2.5" fill="#38bdf8"/>
-    <text x="636" y="71.6" fill="#e0f2fe" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">last 256KB-1MB</text>
-  </g>
+    <text x="30" y="72.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700"><tspan fill="#f1f5f9">Session Token Meter (AGY </tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.6" fill="#7dd3fc">PreInvocation</tspan><tspan fill="#f1f5f9"> | Claude </tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.6" fill="#7dd3fc">UserPromptSubmit</tspan><tspan fill="#f1f5f9"> + Helper </tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.6" fill="#7dd3fc">PostToolUse</tspan><tspan fill="#f1f5f9">)</tspan></text>
+    <rect x="783" y="61" width="67" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
+    <circle cx="791" cy="68.8" r="2.5" fill="#34d399"/>
+    <text x="797" y="71.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.2" font-weight="600">shown once</text>
+    <rect x="706" y="61" width="72" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
+    <circle cx="714" cy="68.8" r="2.5" fill="#34d399"/>
+    <text x="720" y="71.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.2" font-weight="600">under 750ms</text>
     <line x1="30" y1="81" x2="850" y2="81" stroke="#1e293b" stroke-width="1"/>
   </g>
 
   <!-- Zone labels above bar -->
-  <text x="178" y="96" text-anchor="middle" fill="#34d399" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0" font-weight="700">UNDER 60,000: WORK IN MAIN CHAT</text>
-  <text x="370" y="96" text-anchor="middle" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.8" font-weight="700">60K-80K</text>
-  <text x="550" y="96" text-anchor="middle" fill="#fbbf24" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0" font-weight="700">80,000: HAND BIGGER JOBS TO HELPERS</text>
-  <text x="754" y="96" text-anchor="middle" fill="#f87171" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0" font-weight="700">135,000: WRAP UP</text>
+  <text x="178" y="98" text-anchor="middle" fill="#34d399" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" font-weight="700">UNDER 60,000: NO MESSAGE</text>
+  <text x="370" y="98" text-anchor="middle" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7" font-weight="700">60K-80K</text>
+  <text x="550" y="98" text-anchor="middle" fill="#fbbf24" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" font-weight="700">80,000: MAIN-SESSION REMINDER</text>
+  <text x="754" y="98" text-anchor="middle" fill="#f87171" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" font-weight="700">135,000: WRAP UP</text>
 
   <!-- Segmented Track -->
-  <rect x="34" y="104" width="288" height="18" rx="4" fill="#063729" stroke="#10b981" stroke-width="1"/>
-  <rect x="322" y="104" width="96" height="18" fill="#0c2a44" stroke="#0284c7" stroke-width="1"/>
-  <rect x="418" y="104" width="264" height="18" fill="#3b2507" stroke="#d97706" stroke-width="1"/>
-  <rect x="682" y="104" width="144" height="18" rx="4" fill="#451219" stroke="#ef4444" stroke-width="1"/>
+  <rect x="34" y="106" width="288" height="18" rx="4" fill="#063729" stroke="#10b981" stroke-width="1"/>
+  <rect x="322" y="106" width="96" height="18" fill="#0c2a44" stroke="#0284c7" stroke-width="1"/>
+  <rect x="418" y="106" width="264" height="18" fill="#3b2507" stroke="#d97706" stroke-width="1"/>
+  <rect x="682" y="106" width="144" height="18" rx="4" fill="#451219" stroke="#ef4444" stroke-width="1"/>
 
   <!-- Milestone Tick Markers -->
-  <line x1="322" y1="101" x2="322" y2="126" stroke="#38bdf8" stroke-width="1.6"/>
-  <line x1="346" y1="122" x2="346" y2="130" stroke="#6ee7b7" stroke-width="1.4" stroke-dasharray="2 2"/>
-  <line x1="418" y1="100" x2="418" y2="127" stroke="#fbbf24" stroke-width="2"/>
-  <line x1="682" y1="100" x2="682" y2="127" stroke="#f87171" stroke-width="2.2"/>
+  <line x1="322" y1="103" x2="322" y2="128" stroke="#38bdf8" stroke-width="1.6"/>
+  <line x1="346" y1="124" x2="346" y2="132" stroke="#6ee7b7" stroke-width="1.4" stroke-dasharray="2 2"/>
+  <line x1="418" y1="102" x2="418" y2="129" stroke="#fbbf24" stroke-width="2"/>
+  <line x1="682" y1="102" x2="682" y2="129" stroke="#f87171" stroke-width="2.2"/>
 
   <!-- Moving Token Marker -->
   <g class="s3-cursor">
-    <rect x="124" y="101" width="6" height="24" rx="3" fill="#f8fafc" stroke="#0f172a" stroke-width="1.2"/>
+    <rect x="124" y="103" width="6" height="24" rx="3" fill="#f8fafc" stroke="#0f172a" stroke-width="1.2"/>
   </g>
 
   <!-- Tick Captions Below Bar -->
-  <text x="34" y="137" fill="#94a3b8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">0</text>
-  <text x="316" y="137" text-anchor="end" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">60K</text>
-  <text x="349" y="137" fill="#6ee7b7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6">&lt;65K clears</text>
-  <text x="422" y="137" text-anchor="start" fill="#fde68a" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.8" font-weight="700">80K main reminder</text>
-  <text x="682" y="137" text-anchor="middle" fill="#fecaca" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.8" font-weight="700">135K main &amp; helper limit</text>
-  <text x="826" y="137" text-anchor="end" fill="#94a3b8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6">API limit</text>
+  <text x="34" y="140" fill="#94a3b8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6">0</text>
+  <text x="316" y="140" text-anchor="end" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6">60K</text>
+  <text x="349" y="140" fill="#6ee7b7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5">&lt;65K clears</text>
+  <text x="422" y="140" fill="#fde68a" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7" font-weight="700">80K main reminder</text>
+  <text x="682" y="140" text-anchor="middle" fill="#fecaca" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7" font-weight="700">135K main &amp; helper limit</text>
+  <text x="826" y="140" text-anchor="end" fill="#94a3b8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5">API limit</text>
 
   <!-- Plain summary callout -->
-  <text x="34" y="178" fill="#cbd5e1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.1"><tspan fill="#fbbf24" font-weight="700">Main chat 80K:</tspan> send multi-file work to helpers  |  <tspan fill="#f87171" font-weight="700">Main chat 135K:</tspan> stop big direct reads  |  <tspan fill="#38bdf8" font-weight="700">Helper 135K:</tspan> finish check &amp; send &lt;=650-tok summary</text>
-  
+  <text x="34" y="164" fill="#cbd5e1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.0"><tspan fill="#fbbf24" font-weight="700">Main 80K:</tspan> keep reads &lt;= 600L &amp; hand multi-file jobs to helpers  |  <tspan fill="#f87171" font-weight="700">Main 135K:</tspan> delegate multi-file work (max 2 helpers)</text>
+  <text x="34" y="182" fill="#cbd5e1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.0"><tspan fill="#38bdf8" font-weight="700">Helper 135K:</tspan> finish current check &amp; send &lt;= 650-token <tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' fill="#7dd3fc">file:line</tspan> summary (checked on <tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' fill="#7dd3fc">PreInvocation</tspan> in AGY, <tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' fill="#7dd3fc">PostToolUse</tspan> in Claude)</text>
 
-  <!-- Bottom Left: Saving Flag Before Showing Reminder -->
-  <rect x="18" y="200" width="416" height="182" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
+  <!-- Bottom Left: Saves Flag Before Showing Reminder -->
+  <rect x="18" y="208" width="416" height="204" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
   <g class="card-hdr">
-    <text class="card-hdr-title" x="29" y="220.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700" xml:space="preserve"><tspan fill="#f1f5f9">Saves the Flag Before Showing the Warning</tspan></text>
-    <g class="card-chip">
-    <rect x="340" y="209" width="83" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
-    <circle cx="348" cy="216.8" r="2.5" fill="#34d399"/>
-    <text x="354" y="219.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">no stuck loops</text>
+    <text x="29" y="228.5" fill="#f1f5f9" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700">Saves Flag to Disk Before Showing Reminder</text>
+    <rect x="338" y="217" width="85" height="15.5" rx="7.7" fill="#072b22" stroke="#10b981" stroke-width="0.9"/>
+    <circle cx="346" cy="224.8" r="2.5" fill="#34d399"/>
+    <text x="352" y="227.6" fill="#d1fae5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.2" font-weight="600">never repeats</text>
+    <line x1="29" y1="237" x2="423" y2="237" stroke="#1e293b" stroke-width="1"/>
   </g>
-    <line x1="29" y1="229" x2="423" y2="229" stroke="#1e293b" stroke-width="1"/>
+  <rect x="29" y="242" width="394" height="158" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
+  <text x="39" y="256" fill="#7c8aa5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5"># 1. Totals tokens from the latest model reply in each host:</text>
+  <text x="39" y="269" fill="#38bdf8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4">AGY   : input_tokens + cache_read_tokens + output_tokens + extra</text>
+  <text x="39" y="282" fill="#7dd3fc" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4">Claude: input + cache_creation_input + cache_read_input + output</text>
+  <text x="39" y="297" fill="#7c8aa5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5"># 2. Locks state file (.lock) and writes temp .tmp file FIRST:</text>
+  <text x="39" y="310" fill="#34d399" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4">coord_80k / coord_135k | helper: worker_135k (AGY), sub_135k (Claude)</text>
+  <text x="39" y="326" fill="#7c8aa5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5"># 3. Renames .tmp over state file BEFORE returning reminder:</text>
+  <g class="s3-wbi-hl">
+    <rect x="37" y="333" width="374" height="24" rx="3" fill="#063729" stroke="#047857" stroke-width="0.7"/>
+    <text x="41" y="343" fill="#a7f3d0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5" font-weight="700">Saved on disk -&gt; prints one-time reminder to the session.</text>
+    <text x="41" y="354" fill="#a7f3d0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5" font-weight="700">If disk write fails -&gt; returns empty {} so it cannot loop.</text>
   </g>
-  <rect x="29" y="233" width="394" height="139" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
-  <text x="39.0" y="249.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#7c8aa5">// 1. Add up tokens from the newest model reply + any new text</tspan></text>
-  <text x="39.0" y="261.8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#38bdf8">tokens = input_tokens + cache_read_tokens + output_tokens + extra</tspan></text>
-  <text x="39.0" y="280.9" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#7c8aa5">// 2. Save the flag to disk FIRST before returning the reminder</tspan></text>
-  <text x="39.0" y="293.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#f8fafc" font-weight="700">const lockRes = mutateStateAtomic(stateInfo, state =&gt; {</tspan></text>
-  <text x="39.0" y="305.1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#34d399">  state.buckets.coord_80k = true; // saved via .lock and .tmp</tspan></text>
-  <text x="39.0" y="317.2" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#f8fafc" font-weight="700">  return { shouldSave: true, output: reminderText };</tspan></text>
-  <text x="39.0" y="329.3" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#f8fafc" font-weight="700">});</tspan></text>
-  <g class="s3-wbi-hl"><rect x="37.0" y="333.2" width="317.9" height="11.1" rx="3" fill="#063729" stroke="#047857" stroke-width="0.7"/><text x="39.0" y="341.4" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#a7f3d0" font-weight="700">if (!lockRes.saved || !lockRes.output) return {}; // never repeats</tspan></text></g>
-  <text x="39.0" y="360.5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#7c8aa5">// Next steps at 84K, 96K, 118K see coord_80k=true and stay quiet</tspan></text>
+  <text x="39" y="374" fill="#7c8aa5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6"># 4. Next turns at 84K, 96K, 118K see coord_80k=true</text>
+  <text x="39" y="388" fill="#94a3b8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6">   and stay quiet without adding duplicate reminder text.</text>
 
-  <!-- Bottom Right: Resetting After Chat Summary -->
-  <rect x="446" y="200" width="416" height="182" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
+  <!-- Bottom Right: Resetting After Chat Compaction -->
+  <rect x="446" y="208" width="416" height="204" rx="10" fill="#0d1424" stroke="#24324a" stroke-width="1"/>
   <g class="card-hdr">
-    <text class="card-hdr-title" x="457" y="220.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700" xml:space="preserve"><tspan fill="#f1f5f9">Resets After Chat Summary or </tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.8" fill="#7dd3fc">&lt; 65K</tspan></text>
-    <g class="card-chip">
-    <rect x="759" y="209" width="92" height="15.5" rx="7.7" fill="#0c2a44" stroke="#0284c7" stroke-width="0.9"/>
-    <circle cx="767" cy="216.8" r="2.5" fill="#38bdf8"/>
-    <text x="773" y="219.6" fill="#e0f2fe" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3" font-weight="600">once per summary</text>
+    <text x="457" y="228.5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="9.0" font-weight="700"><tspan fill="#f1f5f9">Resets After Compaction or </tspan><tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.8" fill="#7dd3fc">&lt; 65,000</tspan><tspan fill="#f1f5f9"> Tokens</tspan></text>
+    <rect x="756" y="217" width="95" height="15.5" rx="7.7" fill="#0c2a44" stroke="#0284c7" stroke-width="0.9"/>
+    <circle cx="764" cy="224.8" r="2.5" fill="#38bdf8"/>
+    <text x="770" y="227.6" fill="#e0f2fe" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.1" font-weight="600">AGY + Claude</text>
+    <line x1="457" y1="237" x2="851" y2="237" stroke="#1e293b" stroke-width="1"/>
   </g>
-    <line x1="457" y1="229" x2="851" y2="229" stroke="#1e293b" stroke-width="1"/>
+  <rect x="457" y="242" width="394" height="158" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
+  <text x="467" y="259" fill="#7c8aa5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6"># Antigravity: resets on SYSTEM compaction; ignores browser</text>
+  <text x="467" y="273" fill="#fbbf24" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5">{&quot;type&quot;:&quot;CHECKPOINT&quot;,&quot;content&quot;:&quot;# Browser Session...&quot;} -&gt; kept</text>
+  <text x="467" y="287" fill="#38bdf8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5">{&quot;type&quot;:&quot;CHECKPOINT&quot;,&quot;source&quot;:&quot;SYSTEM&quot;,&quot;content&quot;:&quot;# Resuming...&quot;}</text>
+
+  <text x="467" y="306" fill="#7c8aa5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6"># Claude Code: resets on PreCompact &amp; compact SessionStart</text>
+  <text x="467" y="320" fill="#38bdf8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5">PreCompact / compaction marker -&gt; clears saved state cleanly</text>
+  <g class="s3-rst-hl">
+    <rect x="465" y="327" width="374" height="24" rx="3" fill="#0c2a44" stroke="#0284c7" stroke-width="0.7"/>
+    <text x="469" y="337" fill="#bae6fd" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.4" font-weight="700">-&gt; Clears flags (buckets={}) &amp; reads=[] (AGY) / entries={} (Claude)</text>
+    <text x="469" y="348" fill="#bae6fd" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5" font-weight="700">-&gt; Old pre-compaction token totals are never carried forward</text>
   </g>
-  <rect x="457" y="233" width="394" height="139" rx="7" fill="#060a12" stroke="#1e293b" stroke-width="1"/>
-  <text x="467.0" y="249.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#7c8aa5"># Unrelated browser checkpoints do NOT clear the saved state:</tspan></text>
-  <text x="467.0" y="261.8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#fbbf24">{&quot;type&quot;:&quot;CHECKPOINT&quot;,&quot;content&quot;:&quot;# Browser Session Checkpoint&quot;}</tspan></text>
-  <text x="467.0" y="273.9" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#7c8aa5">  -&gt; ignored; warning flags and read fingerprints stay in place</tspan></text>
-  <text x="467.0" y="293.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#7c8aa5"># When Antigravity summarizes an old chat to free up space:</tspan></text>
-  <text x="467.0" y="305.1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#38bdf8">{&quot;type&quot;:&quot;CHECKPOINT&quot;,&quot;source&quot;:&quot;SYSTEM&quot;,&quot;step_index&quot;:48,</tspan></text>
-  <text x="467.0" y="317.2" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#38bdf8"> &quot;content&quot;:&quot;# Resuming from a compaction\n...&quot;}</tspan></text>
-  <g class="s3-rst-hl"><rect x="465.0" y="321.1" width="275.1" height="11.1" rx="3" fill="#0c2a44" stroke="#0284c7" stroke-width="0.7"/><text x="467.0" y="329.3" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#bae6fd" font-weight="700">  -&gt; lastCompactionStepIdx = 48; buckets = {}; reads = []</tspan></text></g>
-  <text x="467.0" y="341.4" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#7c8aa5">  -&gt; old pre-summary token totals are not carried forward</tspan></text>
-  <text x="467.0" y="360.5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9" xml:space="preserve"><tspan fill="#7c8aa5"># Also clears buckets if chat size drops back below 65,000 tokens</tspan></text>
-  
+  <text x="467" y="369" fill="#7c8aa5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6"># Both hosts: also clears 80K and 135K reminder flags</text>
+  <text x="467" y="383" fill="#6ee7b7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6">  whenever active session tokens drop back below 65,000.</text>
 
   <!-- Footer -->
-  <text class="foot-left" x="18" y="400" fill="#7c8aa5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="7.6">New text after the latest model reply adds at most 25,000 estimated tokens. If the log has unreadably broken lines, the hook exits quietly.</text>
-  <text class="foot-right" x="862" y="400" text-anchor="end" fill="#64748b" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="7.5">scripts/token-governor.js (--pre-invocation)</text>
+  <text x="18" y="432" fill="#7c8aa5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="7.7">In Antigravity, each new message after the last model reply adds up to 25,000 estimated tokens. Broken log lines are skipped.</text>
+  <text x="862" y="432" text-anchor="end" fill="#64748b" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="7.5">--pre-invocation, --user-prompt, --post-read &amp; --pre-compact</text>
   <g class="s3-prog-wrap">
-    <rect x="18" y="407" width="844" height="2" rx="1" fill="#131e33"/>
-    <rect class="s3-prog" x="18" y="407" width="844" height="2" rx="1" fill="#fbbf24"/>
+    <rect x="18" y="440" width="844" height="2" rx="1" fill="#131e33"/>
+    <rect class="s3-prog" x="18" y="440" width="844" height="2" rx="1" fill="#fbbf24"/>
   </g>
 </svg>

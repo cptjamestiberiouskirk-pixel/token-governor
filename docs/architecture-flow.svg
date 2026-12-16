@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="548" viewBox="0 0 880 548" role="img" aria-labelledby="afTitle afDesc">
-  <title id="afTitle">How Token Governor Works on Each Step and File Read</title>
-  <desc id="afDesc">Animated step-by-step diagram showing how Token Governor reads the session chat log before each model call to check token count, chooses between working in the main chat or starting smaller helper agents, checks file path, line range and SHA-256 fingerprint before each read, confirms or removes the 15-second hold after the read finishes, and returns a short file-and-line summary from helper agents.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="596" viewBox="0 0 880 596" role="img" aria-labelledby="afTitle afDesc">
+  <title id="afTitle">How Token Governor Works Across Antigravity and Claude Code</title>
+  <desc id="afDesc">Step-by-step diagram showing how Token Governor v0.2.0 works in Google Antigravity and Anthropic Claude Code. Step 1 checks token usage and compaction before turns. Step 2 keeps small tasks in the main session or starts lean-worker or lean-auditor. Step 3 checks line limits, SHA-256 hashes, 15-second pending holds, and permission prompts before file reads. Step 4 opens the requested lines in Antigravity or Claude Code. Step 5 confirms clean reads (re-checking file bytes on disk in Claude Code or when Antigravity has no callId) or clears pending holds on errors. Step 6 returns a short file:line report from helpers so the main session does not re-read those files.</desc>
   <defs>
     <linearGradient id="afBg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#080F1D"/>
@@ -36,26 +36,26 @@
     @keyframes afPkt1 {
       0%, 10% { opacity: 0; transform: translateX(0px); }
       14% { opacity: 1; }
-      28% { opacity: 1; transform: translateX(34px); }
-      32%, 100% { opacity: 0; transform: translateX(34px); }
+      28% { opacity: 1; transform: translateX(24px); }
+      32%, 100% { opacity: 0; transform: translateX(24px); }
     }
     @keyframes afPkt2 {
       0%, 32% { opacity: 0; transform: translateX(0px); }
       36% { opacity: 1; }
-      50% { opacity: 1; transform: translateX(34px); }
-      54%, 100% { opacity: 0; transform: translateX(34px); }
+      50% { opacity: 1; transform: translateX(24px); }
+      54%, 100% { opacity: 0; transform: translateX(24px); }
     }
     @keyframes afPkt3 {
       0%, 52% { opacity: 0; transform: translateY(0px); }
       56% { opacity: 1; }
-      70% { opacity: 1; transform: translateY(34px); }
-      74%, 100% { opacity: 0; transform: translateY(34px); }
+      70% { opacity: 1; transform: translateY(36px); }
+      74%, 100% { opacity: 0; transform: translateY(36px); }
     }
     @keyframes afPkt4 {
       0%, 72% { opacity: 0; transform: translateX(0px); }
       76% { opacity: 1; }
-      90% { opacity: 1; transform: translateX(-44px); }
-      94%, 100% { opacity: 0; transform: translateX(-44px); }
+      90% { opacity: 1; transform: translateX(-28px); }
+      94%, 100% { opacity: 0; transform: translateX(-28px); }
     }
 
     .af-live { animation: afLiveDot 2.4s ease-in-out infinite; }
@@ -80,8 +80,8 @@
   </style>
 
   <!-- Outer Frame -->
-  <rect x="2" y="2" width="876" height="544" rx="14" fill="url(#afBg)" stroke="#24385B" stroke-width="2"/>
-  <rect x="4" y="44" width="872" height="498" rx="12" fill="url(#afGrid)"/>
+  <rect x="2" y="2" width="876" height="592" rx="14" fill="url(#afBg)" stroke="#24385B" stroke-width="2"/>
+  <rect x="4" y="44" width="872" height="546" rx="12" fill="url(#afGrid)"/>
 
   <!-- Top Header Bar -->
   <rect x="3" y="3" width="874" height="40" rx="13" fill="#070D19"/>
@@ -89,176 +89,185 @@
   <circle class="af-live" cx="22" cy="23" r="4.2" fill="#34D399"/>
   <circle cx="37" cy="23" r="4.2" fill="#38BDF8"/>
   <circle cx="52" cy="23" r="4.2" fill="#F59E0B"/>
-  <text x="70" y="27" fill="#E2E8F0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="10.8" font-weight="700" letter-spacing="0.7">HOW TOKEN GOVERNOR WORKS // AUTOMATIC CHECKS ON EVERY STEP &amp; FILE READ</text>
-  <rect x="684" y="12" width="178" height="22" rx="11" fill="#0F223D" stroke="#0284C7" stroke-width="1"/>
-  <text x="773" y="26.5" text-anchor="middle" fill="#7DD3FC" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="9.2" font-weight="700">ANTIGRAVITY | NODE &gt;=22</text>
+  <text x="68" y="27" fill="#E2E8F0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="10.0" font-weight="700" letter-spacing="0.4">HOW TOKEN GOVERNOR WORKS: STEP-BY-STEP CHECKS</text>
+  <rect x="526" y="12" width="336" height="22" rx="11" fill="#0F223D" stroke="#0284C7" stroke-width="1"/>
+  <text x="694" y="26.5" text-anchor="middle" fill="#7DD3FC" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.8" font-weight="700">ANTIGRAVITY + CLAUDE CODE | NODE.JS &gt;= 22 | v0.2.0</text>
 
-  <!-- ==================== ROW 1: CHAT LOG -> CHECK CHAT SIZE -> MAIN CHAT OR HELPER ==================== -->
-  <!-- Node 1: Chat Log on Disk (x=24, y=58, w=236, h=96) -->
-  <g transform="translate(24, 58)">
-    <rect width="236" height="96" rx="9" fill="url(#afCard)" stroke="#475569" stroke-width="1.4"/>
-    <rect width="236" height="4" rx="2" fill="#94A3B8"/>
-    <text x="10" y="21" fill="#94A3B8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.5" font-weight="700">CHAT LOG ON DISK</text>
-    <text x="226" y="21" text-anchor="end" fill="#7DD3FC" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0">read-only</text>
-    <text x="10" y="40" fill="#F8FAFC" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="10.4" font-weight="700">transcript_full.jsonl</text>
-    <text x="10" y="57" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.7">Start of log: main chat vs helper</text>
-    <text x="10" y="71" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.7">End of log: current token count</text>
-    <text x="10" y="85" fill="#94A3B8" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.2">Detects when chat was summarized</text>
+  <!-- ==================== ROW 1: SESSION LOG -> STEP 1 -> STEP 2 ==================== -->
+  <!-- Node 1: Session Log & Input (x=20, y=58, w=250, h=120) -->
+  <g transform="translate(20, 58)">
+    <rect width="250" height="120" rx="9" fill="url(#afCard)" stroke="#475569" stroke-width="1.4"/>
+    <rect width="250" height="4" rx="2" fill="#94A3B8"/>
+    <text x="10" y="21" fill="#94A3B8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.2" font-weight="700">SESSION LOG &amp; HOOK INPUT</text>
+    <text x="240" y="21" text-anchor="end" fill="#7DD3FC" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.8">read-only</text>
+    <text x="10" y="40" fill="#F8FAFC" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="10.6" font-weight="700">Chat Log on Disk</text>
+    <text x="10" y="58" fill="#CBD5E1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0">AGY: transcript_full.jsonl</text>
+    <text x="10" y="73" fill="#CBD5E1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0">Claude: session JSONL + agent_id</text>
+    <text x="10" y="89" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.4">Tells main session apart from helper</text>
+    <text x="10" y="105" fill="#94A3B8" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.2">Reads token count &amp; chat compaction</text>
   </g>
 
-  <!-- Arrow Chat Log -> Before Each Step -->
-  <line x1="260" y1="106" x2="298" y2="106" stroke="#1E3A5F" stroke-width="2"/>
-  <polygon points="295,101.5 303,106 295,110.5" fill="#38BDF8"/>
-  <circle class="af-pkt-1" cx="263" cy="106" r="3.5" fill="#38BDF8"/>
+  <!-- Arrow Node 1 -> Step 1 -->
+  <line x1="270" y1="118" x2="298" y2="118" stroke="#1E3A5F" stroke-width="2"/>
+  <polygon points="295,113.5 303,118 295,122.5" fill="#38BDF8"/>
+  <circle class="af-pkt-1" cx="272" cy="118" r="3.5" fill="#38BDF8"/>
 
-  <!-- Node 2: Before Each Chat Step (x=304, y=58, w=268, h=96) -->
+  <!-- Node 2: Step 1 Before Turn / Session Start (x=304, y=58, w=272, h=120) -->
   <g transform="translate(304, 58)">
-    <rect width="268" height="96" rx="9" fill="url(#afCard)" stroke="#D97706" stroke-width="1.5"/>
-    <rect width="268" height="4" rx="2" fill="#F59E0B"/>
-    <text x="10" y="21" fill="#FDE68A" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.5" font-weight="700">1. BEFORE EACH CHAT STEP</text>
-    <text x="258" y="21" text-anchor="end" fill="#FBBF24" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0">PreInvocation</text>
-    <text x="10" y="40" fill="#F8FAFC" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11.0" font-weight="700">Check Chat Token Size</text>
-    <text x="10" y="57" fill="#CBD5E1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.2">Main chat: 80K &amp; 135K reminders</text>
-    <text x="10" y="71" fill="#CBD5E1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.2">Helper chat: 135K wrap-up reminder</text>
-    <text x="10" y="85" fill="#6EE7B7" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.3">Saves flag first so message shows once</text>
+    <rect width="272" height="120" rx="9" fill="url(#afCard)" stroke="#D97706" stroke-width="1.5"/>
+    <rect width="272" height="4" rx="2" fill="#F59E0B"/>
+    <text x="10" y="21" fill="#FDE68A" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.2" font-weight="700">1. BEFORE TURN / SESSION START</text>
+    <text x="262" y="21" text-anchor="end" fill="#FBBF24" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">run-hook.sh</text>
+    <text x="10" y="40" fill="#F8FAFC" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="10.6" font-weight="700">Check Tokens &amp; Compaction</text>
+    <text x="10" y="58" fill="#CBD5E1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9">AGY: PreInvocation before each turn</text>
+    <text x="10" y="73" fill="#CBD5E1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9">Claude: SessionStart, UserPromptSubmit</text>
+    <text x="10" y="88" fill="#CBD5E1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9">Claude: PreCompact resets saved state</text>
+    <text x="10" y="105" fill="#6EE7B7" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.2">Saves flag first so 80K/135K shows once</text>
   </g>
 
-  <!-- Arrow Before Each Step -> Main Chat or Helper -->
-  <line x1="572" y1="106" x2="610" y2="106" stroke="#1E3A5F" stroke-width="2"/>
-  <polygon points="607,101.5 615,106 607,110.5" fill="#34D399"/>
-  <circle class="af-pkt-2" cx="575" cy="106" r="3.5" fill="#34D399"/>
+  <!-- Arrow Step 1 -> Step 2 -->
+  <line x1="576" y1="118" x2="604" y2="118" stroke="#1E3A5F" stroke-width="2"/>
+  <polygon points="601,113.5 609,118 601,122.5" fill="#34D399"/>
+  <circle class="af-pkt-2" cx="578" cy="118" r="3.5" fill="#34D399"/>
 
-  <!-- Node 3: Choosing How to Work (x=616, y=58, w=240, h=96) -->
-  <g transform="translate(616, 58)">
-    <rect width="240" height="96" rx="9" fill="url(#afCard)" stroke="#10B981" stroke-width="1.5"/>
-    <rect width="240" height="4" rx="2" fill="#34D399"/>
-    <text x="10" y="21" fill="#A7F3D0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.5" font-weight="700">2. CHOOSING HOW TO WORK</text>
-    <text x="230" y="21" text-anchor="end" fill="#34D399" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0">rules/AGENTS.md</text>
-    <text x="10" y="40" fill="#F8FAFC" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11.0" font-weight="700">Main Chat or Helper Agent?</text>
-    <text x="10" y="57" fill="#6EE7B7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1">Small job (&lt;60K, &lt;=5 steps): main chat</text>
-    <text x="10" y="71" fill="#7DD3FC" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1">Big job (60K+ or multi-step): helper</text>
-    <text x="10" y="85" fill="#94A3B8" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.2">Keeps your chosen AI model</text>
-  </g>
-
-  <!-- ==================== ROW 2: BEFORE OPENING A FILE <-> SCRATCH RECORD <-> HELPER AGENTS ==================== -->
-  <path d="M 676 154 L 676 174 L 154 174 L 154 196" fill="none" stroke="#1E3A5F" stroke-width="1.9"/>
-  <polygon points="149.5,193 154,201 158.5,193" fill="#38BDF8"/>
-  <line x1="756" y1="154" x2="756" y2="196" stroke="#1E3A5F" stroke-width="1.9"/>
-  <polygon points="751.5,193 756,201 760.5,193" fill="#60A5FA"/>
-
-  <!-- Node 4: Before Opening a File (x=24, y=202, w=276, h=134) -->
-  <g transform="translate(24, 202)">
-    <rect class="af-pre-box" width="276" height="134" rx="10" fill="url(#afCard)" stroke="#0284C7" stroke-width="1.6"/>
-    <rect width="276" height="4.5" rx="2.2" fill="#38BDF8"/>
-    <text x="10" y="21" fill="#7DD3FC" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.5" font-weight="700">3. BEFORE OPENING A FILE</text>
-    <text x="266" y="21" text-anchor="end" fill="#38BDF8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0">PreToolUse</text>
-    <text x="10" y="41" fill="#F8FAFC" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11.2" font-weight="700">Check Path, Lines &amp; Repeats</text>
-    <text x="10" y="59" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.6">1. Project file: <tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' fill="#6EE7B7">allow</tspan>; outside file: <tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' fill="#FDE68A">ask</tspan></text>
-    <text x="10" y="74" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.6">2. Big text: max 600L main, 800L helper</text>
-    <text x="10" y="89" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.6">3. Images open whole; <tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' fill="#7DD3FC">.svg</tspan> uses line ranges</text>
-    <text x="10" y="104" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.6">4. File &lt;=5 MB: check SHA-256 fingerprint</text>
-    <text x="10" y="121" fill="#FCA5A5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0">Blocks full-file or unchanged repeat reads</text>
-  </g>
-
-  <!-- Connector PreToolUse -> Saved Scratch Record -->
-  <line x1="300" y1="256" x2="342" y2="256" stroke="#92400E" stroke-width="2"/>
-  <polygon points="339,251.5 347,256 339,260.5" fill="#FBBF24"/>
-  <text x="322" y="249" text-anchor="middle" fill="#FDE68A" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5">15s hold</text>
-
-  <!-- Connector PreInvocation -> Saved Scratch Record -->
-  <line x1="448" y1="154" x2="448" y2="196" stroke="#92400E" stroke-width="2"/>
-  <polygon points="443.5,193 448,201 452.5,193" fill="#FBBF24"/>
-
-  <!-- Node 5: Saved Scratch Record (x=348, y=202, w=232, h=134) -->
-  <g transform="translate(348, 202)">
-    <rect class="af-store-box" width="232" height="134" rx="10" fill="url(#afCard)" stroke="#D97706" stroke-width="1.6"/>
-    <rect width="232" height="4.5" rx="2.2" fill="#FBBF24"/>
-    <text x="10" y="21" fill="#FDE68A" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.5" font-weight="700">SAVED SCRATCH RECORD</text>
-    <text x="222" y="21" text-anchor="end" fill="#FBBF24" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0">.lock + .tmp</text>
-    <text x="10" y="40" fill="#F8FAFC" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="9.4" font-weight="700">.token-governor-&lt;id&gt;.json</text>
-    <text x="10" y="58" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.6">Saved in <tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' fill="#FDE68A">&lt;artifactDir&gt;/scratch/</tspan></text>
-    <text x="10" y="73" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.5">Remembers which warnings already ran</text>
-    <text x="10" y="88" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.5">Stores up to 512 SHA-256 read records</text>
-    <text x="10" y="103" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.5">Kept under 64 KB with lockfile safety</text>
-    <text x="10" y="120" fill="#6EE7B7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9">Cleared when chat is summarized</text>
-  </g>
-
-  <!-- Node 6: Smaller Helper Agents (x=616, y=202, w=240, h=134) -->
-  <g transform="translate(616, 202)">
-    <rect width="240" height="134" rx="10" fill="url(#afCard)" stroke="#3B82F6" stroke-width="1.5"/>
-    <rect width="240" height="4.5" rx="2.2" fill="#60A5FA"/>
-    <text x="10" y="21" fill="#93C5FD" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.5" font-weight="700">SMALLER HELPER AGENTS</text>
-    <text x="230" y="21" text-anchor="end" fill="#60A5FA" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0">core tools</text>
-    <text x="10" y="41" fill="#F8FAFC" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11.0" font-weight="700">lean-worker &amp; lean-auditor</text>
-    <text x="10" y="59" fill="#CBD5E1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1">lean-worker : 6 tools (~14.7K step 1)</text>
-    <text x="10" y="74" fill="#CBD5E1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1">lean-auditor: 3 tools (~13.5K step 1)</text>
-    <text x="10" y="90" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.5">Leave out extra plug-in tool lists</text>
-    <text x="10" y="105" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.5">Follow the same file-read checks</text>
-    <text x="10" y="121" fill="#7DD3FC" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0">(Default helper starts at ~25.8K+)</text>
-  </g>
-
-  <!-- Connector Helper Agents -> Before Opening a File -->
-  <path class="af-dash" d="M 616 292 L 596 292 L 596 352 L 236 352 L 236 338" fill="none" stroke="#60A5FA" stroke-width="1.6"/>
-  <polygon points="232,342 236,335 240,342" fill="#60A5FA"/>
-
-  <!-- ==================== ROW 3: FILE OPENS -> AFTER READ -> HELPER SUMMARY ==================== -->
-  <line x1="154" y1="336" x2="154" y2="380" stroke="#065F46" stroke-width="2.2"/>
-  <polygon points="149.5,377 154,385 158.5,377" fill="#34D399"/>
-  <text x="184" y="363" fill="#6EE7B7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0" font-weight="700">allow / ask</text>
-  <circle class="af-pkt-3" cx="154" cy="340" r="3.6" fill="#34D399"/>
-
-  <!-- Node 7: File Opens in Antigravity (x=24, y=386, w=250, h=118) -->
-  <g transform="translate(24, 386)">
-    <rect width="250" height="118" rx="9" fill="url(#afCard)" stroke="#10B981" stroke-width="1.5"/>
+  <!-- Node 3: Step 2 Task Routing (x=610, y=58, w=250, h=120) -->
+  <g transform="translate(610, 58)">
+    <rect width="250" height="120" rx="9" fill="url(#afCard)" stroke="#10B981" stroke-width="1.5"/>
     <rect width="250" height="4" rx="2" fill="#34D399"/>
-    <text x="10" y="21" fill="#6EE7B7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.5" font-weight="700">4. FILE OPENS IN ANTIGRAVITY</text>
-    <text x="10" y="41" fill="#F8FAFC" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11.0" font-weight="700">read_file / view_file Runs</text>
-    <text x="10" y="59" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.6">Loads only the requested StartLine..EndLine</text>
-    <text x="10" y="74" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.6">lines into the chat, or shows Antigravity's</text>
-    <text x="10" y="89" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.6">normal approval prompt when set to "ask".</text>
-    <text x="10" y="106" fill="#94A3B8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9">Terminal commands (run_command) untouched</text>
+    <text x="10" y="21" fill="#A7F3D0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.2" font-weight="700">2. TASK ROUTING</text>
+    <text x="240" y="21" text-anchor="end" fill="#34D399" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5">AGENTS.md / SessionStart</text>
+    <text x="10" y="40" fill="#F8FAFC" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="10.6" font-weight="700">Main Session or Helper?</text>
+    <text x="10" y="58" fill="#6EE7B7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9">Small (&lt;60,000 tok, &lt;=5 turns): main</text>
+    <text x="10" y="73" fill="#7DD3FC" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9">Larger multi-file jobs: start helper</text>
+    <text x="10" y="88" fill="#CBD5E1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9">lean-worker or lean-auditor (max 2)</text>
+    <text x="10" y="105" fill="#94A3B8" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.2">Keeps your chosen AI model (inherit)</text>
   </g>
 
-  <!-- Connector File Opens -> After Read -->
-  <line x1="274" y1="445" x2="314" y2="445" stroke="#065F46" stroke-width="2"/>
-  <polygon points="311,440.5 319,445 311,449.5" fill="#34D399"/>
+  <!-- ==================== ROW 2: STEP 3 PRETOOLUSE <-> SAVED STATE <-> HELPER SESSIONS ==================== -->
+  <path d="M 672 178 L 672 196 L 156 196 L 156 212" fill="none" stroke="#1E3A5F" stroke-width="1.9"/>
+  <polygon points="151.5,209 156,217 160.5,209" fill="#38BDF8"/>
+  <line x1="752" y1="178" x2="752" y2="212" stroke="#1E3A5F" stroke-width="1.9"/>
+  <polygon points="747.5,209 752,217 756.5,209" fill="#60A5FA"/>
 
-  <!-- Node 8: After Read Finishes (x=320, y=386, w=260, h=118) -->
-  <g transform="translate(320, 386)">
-    <rect width="260" height="118" rx="9" fill="url(#afCard)" stroke="#8B5CF6" stroke-width="1.5"/>
-    <rect width="260" height="4" rx="2" fill="#A78BFA"/>
-    <text x="10" y="21" fill="#DDD6FE" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.5" font-weight="700">5. AFTER THE READ FINISHES</text>
-    <text x="250" y="21" text-anchor="end" fill="#C4B5FD" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0">PostToolUse</text>
-    <text x="10" y="41" fill="#F8FAFC" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11.0" font-weight="700">Confirm Fingerprint or Undo</text>
-    <text x="10" y="59" fill="#6EE7B7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1">Read worked -&gt; marks entry confirmed</text>
-    <text x="10" y="74" fill="#6EE7B7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1">File edited -&gt; clears old fingerprints</text>
-    <text x="10" y="89" fill="#FDE68A" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.1">Read failed -&gt; removes 15-second hold</text>
-    <text x="10" y="106" fill="#94A3B8" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.3">Never alters the file text returned</text>
+  <!-- Node 4: Step 3 Before File Read (x=20, y=218, w=276, h=148) -->
+  <g transform="translate(20, 218)">
+    <rect class="af-pre-box" width="276" height="148" rx="10" fill="url(#afCard)" stroke="#0284C7" stroke-width="1.6"/>
+    <rect width="276" height="4.5" rx="2.2" fill="#38BDF8"/>
+    <text x="10" y="21" fill="#7DD3FC" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.2" font-weight="700">3. BEFORE FILE READ</text>
+    <text x="266" y="21" text-anchor="end" fill="#38BDF8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9">PreToolUse</text>
+    <text x="10" y="40" fill="#F8FAFC" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="10.8" font-weight="700">Check Limits, Hash &amp; Prompts</text>
+    <text x="10" y="58" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.4">1. Checks <tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' fill="#7DD3FC">read_file</tspan> (AGY) / <tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' fill="#7DD3FC">Read</tspan> (Claude)</text>
+    <text x="10" y="74" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.4">2. Main: 32 KB / 600L; Helper: 36 KB / 800L</text>
+    <text x="10" y="90" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.4">3. Checks SHA-256 hash (&lt;= 5 MB) + 15s hold</text>
+    <text x="10" y="106" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.4">4. AGY <tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' fill="#6EE7B7">allow</tspan>/<tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' fill="#FDE68A">ask</tspan>; Claude <tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' fill="#6EE7B7">{}</tspan> pass-through</text>
+    <text x="10" y="124" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.3">5. Images exempt; <tspan font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' fill="#7DD3FC">.svg</tspan> XML uses line ranges</text>
+    <text x="10" y="139" fill="#FCA5A5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.8">Skips full-file or unchanged repeat reads</text>
   </g>
 
-  <!-- Connector After Read -> Saved Scratch Record -->
-  <line x1="464" y1="386" x2="464" y2="342" stroke="#6D28D9" stroke-width="2"/>
-  <polygon points="459.5,345 464,337 468.5,345" fill="#A78BFA"/>
-  <text x="498" y="368" fill="#DDD6FE" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.6">save / undo</text>
+  <!-- Connector Step 3 -> Saved Session State -->
+  <line x1="296" y1="286" x2="330" y2="286" stroke="#92400E" stroke-width="2"/>
+  <polygon points="327,281.5 335,286 327,290.5" fill="#FBBF24"/>
+  <text x="313" y="278" text-anchor="middle" fill="#FDE68A" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.3">15s</text>
 
-  <!-- Node 9: Helper Summary Returned (x=616, y=386, w=240, h=118) -->
-  <g transform="translate(616, 386)">
-    <rect width="240" height="118" rx="9" fill="url(#afCard)" stroke="#059669" stroke-width="1.5"/>
-    <rect width="240" height="4" rx="2" fill="#34D399"/>
-    <text x="10" y="21" fill="#A7F3D0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.5" font-weight="700">6. HELPER SUMMARY RETURNED</text>
-    <text x="230" y="21" text-anchor="end" fill="#34D399" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0">send_message</text>
-    <text x="10" y="41" fill="#F8FAFC" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="10.8" font-weight="700">Short file:line Report (&lt;= 650 tok)</text>
-    <text x="10" y="59" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.5">Lists exact file paths and line numbers</text>
-    <text x="10" y="74" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.5">so main chat does not read them again.</text>
-    <text x="10" y="91" fill="#6EE7B7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0">-57.7% main chat total (858K -&gt; 363K)</text>
-    <text x="10" y="106" fill="#7DD3FC" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.0">-39.5% main chat peak (121K -&gt; 73K)</text>
+  <!-- Connector Step 1 -> Saved Session State -->
+  <line x1="454" y1="178" x2="454" y2="212" stroke="#92400E" stroke-width="2"/>
+  <polygon points="449.5,209 454,217 458.5,209" fill="#FBBF24"/>
+
+  <!-- Node 5: Saved Session State (x=336, y=218, w=240, h=148) -->
+  <g transform="translate(336, 218)">
+    <rect class="af-store-box" width="240" height="148" rx="10" fill="url(#afCard)" stroke="#D97706" stroke-width="1.6"/>
+    <rect width="240" height="4.5" rx="2.2" fill="#FBBF24"/>
+    <text x="10" y="21" fill="#FDE68A" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.2" font-weight="700">SAVED SESSION STATE</text>
+    <text x="230" y="21" text-anchor="end" fill="#FBBF24" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.8">.lock + .tmp</text>
+    <text x="10" y="40" fill="#F8FAFC" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="9.4" font-weight="700">.token-governor-&lt;id&gt;.json</text>
+    <text x="10" y="58" fill="#CBD5E1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">AGY: &lt;artifactDir&gt;/scratch/</text>
+    <text x="10" y="73" fill="#CBD5E1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">Claude: &lt;transcriptDir&gt;/</text>
+    <text x="10" y="86" fill="#FDE68A" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">  .token-governor-state/</text>
+    <text x="10" y="103" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.3">Stores up to 512 SHA-256 read records</text>
+    <text x="10" y="119" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.0">AGY &quot;reads&quot; &lt;64 KB | Claude &quot;entries&quot; &lt;96 KB</text>
+    <text x="10" y="136" fill="#6EE7B7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.8">Reset when chat is compacted</text>
   </g>
 
-  <!-- Connector Helper Agents -> Helper Summary -->
-  <line x1="736" y1="336" x2="736" y2="380" stroke="#1E40AF" stroke-width="2"/>
-  <polygon points="731.5,377 736,385 740.5,377" fill="#60A5FA"/>
-  <circle class="af-pkt-4" cx="616" cy="445" r="3.5" fill="#34D399"/>
+  <!-- Node 6: Smaller Helper Sessions (x=610, y=218, w=250, h=148) -->
+  <g transform="translate(610, 218)">
+    <rect width="250" height="148" rx="10" fill="url(#afCard)" stroke="#3B82F6" stroke-width="1.5"/>
+    <rect width="250" height="4.5" rx="2.2" fill="#60A5FA"/>
+    <text x="10" y="21" fill="#93C5FD" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.2" font-weight="700">SMALLER HELPER SESSIONS</text>
+    <text x="240" y="21" text-anchor="end" fill="#60A5FA" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.8">core tools</text>
+    <text x="10" y="40" fill="#F8FAFC" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="10.8" font-weight="700">lean-worker &amp; lean-auditor</text>
+    <text x="10" y="58" fill="#CBD5E1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.8">lean-worker : 6 AGY / 8 Claude tools</text>
+    <text x="10" y="73" fill="#CBD5E1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.8">lean-auditor: 3 AGY / 5 Claude tools</text>
+    <text x="10" y="90" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.4">Without extra MCP tool lists</text>
+    <text x="10" y="106" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.4">Follow the same file-read checks</text>
+    <text x="10" y="122" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.3">135K wrap-up check on helper turns</text>
+    <text x="10" y="138" fill="#7DD3FC" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">AGY step 1: ~13.5K-14.7K vs ~25.8K+</text>
+  </g>
+
+  <!-- Connector Helper Sessions -> Step 3 -->
+  <path class="af-dash" d="M 610 316 L 592 316 L 592 384 L 236 384 L 236 368" fill="none" stroke="#60A5FA" stroke-width="1.6"/>
+  <polygon points="232,372 236,365 240,372" fill="#60A5FA"/>
+
+  <!-- ==================== ROW 3: STEP 4 FILE OPENS -> STEP 5 AFTER READ -> STEP 6 HELPER SUMMARY ==================== -->
+  <line x1="156" y1="366" x2="156" y2="412" stroke="#065F46" stroke-width="2.2"/>
+  <polygon points="151.5,409 156,417 160.5,409" fill="#34D399"/>
+  <text x="166" y="396" fill="#6EE7B7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.8" font-weight="700">allow / ask / {}</text>
+  <circle class="af-pkt-3" cx="156" cy="370" r="3.6" fill="#34D399"/>
+
+  <!-- Node 7: Step 4 File Opens in Host (x=20, y=418, w=254, h=134) -->
+  <g transform="translate(20, 418)">
+    <rect width="254" height="134" rx="9" fill="url(#afCard)" stroke="#10B981" stroke-width="1.5"/>
+    <rect width="254" height="4" rx="2" fill="#34D399"/>
+    <text x="10" y="21" fill="#6EE7B7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.2" font-weight="700">4. FILE OPENS IN HOST</text>
+    <text x="10" y="40" fill="#F8FAFC" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="10.6" font-weight="700">Antigravity or Claude Code</text>
+    <text x="10" y="58" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.4">Loads only the requested StartLine..EndLine</text>
+    <text x="10" y="74" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.4">or offset/limit lines into the chat.</text>
+    <text x="10" y="90" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.4">Outside files and shortcut links keep</text>
+    <text x="10" y="106" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.4">each host's normal permission prompt.</text>
+    <text x="10" y="123" fill="#94A3B8" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">Terminal tools are never hooked</text>
+  </g>
+
+  <!-- Connector Step 4 -> Step 5 -->
+  <line x1="274" y1="485" x2="306" y2="485" stroke="#065F46" stroke-width="2"/>
+  <polygon points="303,480.5 311,485 303,489.5" fill="#34D399"/>
+
+  <!-- Node 8: Step 5 After File Read (x=312, y=418, w=264, h=134) -->
+  <g transform="translate(312, 418)">
+    <rect width="264" height="134" rx="9" fill="url(#afCard)" stroke="#8B5CF6" stroke-width="1.5"/>
+    <rect width="264" height="4" rx="2" fill="#A78BFA"/>
+    <text x="10" y="21" fill="#DDD6FE" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.2" font-weight="700">5. AFTER FILE READ</text>
+    <text x="254" y="21" text-anchor="end" fill="#C4B5FD" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5">PostToolUse*</text>
+    <text x="10" y="40" fill="#F8FAFC" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="10.4" font-weight="700">PostToolUse / PostToolUseFailure</text>
+    <text x="10" y="58" fill="#6EE7B7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">AGY callId / Claude byte check -&gt; confirm</text>
+    <text x="10" y="74" fill="#6EE7B7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9">Confirming clears older file hashes</text>
+    <text x="10" y="90" fill="#FDE68A" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.9">Error or decline -&gt; clears 15s hold</text>
+    <text x="10" y="106" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.3">Retries work right away after cancel</text>
+    <text x="10" y="123" fill="#94A3B8" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.1">Never alters the file text returned</text>
+  </g>
+
+  <!-- Connector Step 5 -> Saved Session State -->
+  <line x1="454" y1="418" x2="454" y2="372" stroke="#6D28D9" stroke-width="2"/>
+  <polygon points="449.5,375 454,367 458.5,375" fill="#A78BFA"/>
+  <text x="494" y="400" fill="#DDD6FE" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.5">confirm / clear</text>
+
+  <!-- Node 9: Step 6 Helper Summary (x=610, y=418, w=250, h=134) -->
+  <g transform="translate(610, 418)">
+    <rect width="250" height="134" rx="9" fill="url(#afCard)" stroke="#059669" stroke-width="1.5"/>
+    <rect width="250" height="4" rx="2" fill="#34D399"/>
+    <text x="10" y="21" fill="#A7F3D0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.2" font-weight="700">6. HELPER SUMMARY</text>
+    <text x="240" y="21" text-anchor="end" fill="#34D399" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.7">&lt;= 650 tokens</text>
+    <text x="10" y="40" fill="#F8FAFC" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="10.6" font-weight="700">Short file:line Report</text>
+    <text x="10" y="58" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.4">Helper returns exact file:line locations</text>
+    <text x="10" y="74" fill="#CBD5E1" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.4">so main session does not re-read them.</text>
+    <text x="10" y="92" fill="#6EE7B7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.8">-57.7% main-session tokens (858K-&gt;363K)</text>
+    <text x="10" y="107" fill="#6EE7B7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.8">-33.0% combined main + helper tokens</text>
+    <text x="10" y="122" fill="#7DD3FC" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="7.8">-39.5% single-turn peak (121K-&gt;73K)</text>
+  </g>
+
+  <!-- Connector Helper Sessions -> Step 6 -->
+  <line x1="735" y1="366" x2="735" y2="412" stroke="#1E40AF" stroke-width="2"/>
+  <polygon points="730.5,409 735,417 739.5,409" fill="#60A5FA"/>
+  <circle class="af-pkt-4" cx="610" cy="485" r="3.5" fill="#34D399"/>
 
   <!-- Bottom Caption Strip -->
-  <text x="440" y="532" text-anchor="middle" fill="#7C8AA5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.5">Uses only built-in Node.js modules, runs no background servers, and makes no network requests. Unexpected input exits safely in under 120 ms.</text>
+  <text x="440" y="576" text-anchor="middle" fill="#7C8AA5" font-family='Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="8.4">Uses only built-in Node.js modules (&gt;= 22), launches Claude hooks via the /bin/sh launcher run-hook.sh, runs no background programs, and makes no network requests.</text>
 </svg>
