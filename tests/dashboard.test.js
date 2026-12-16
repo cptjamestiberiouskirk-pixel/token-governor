@@ -2619,3 +2619,301 @@ test('codex round-2 P2 regressions: activeConvSet expiry notify, parallel planne
     fs.rmSync(tmpC, { recursive: true, force: true });
   }
 });
+
+test('codex round-3 P2 regressions: rolling window refresh while SSE live and non-read milestone telemetry excluded from readCount / has_reads', async () => {
+  // (a) app.js VM harness: while sseState === 'live' and !document.hidden, periodic 10s interval refreshes rolling windows
+  //     ('15m', '1h', or custom startMs without endMs), while staying quiet on 'all' and pinned startMs+endMs ranges.
+  const vm = require('node:vm');
+  const appCode = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'app.js'), 'utf8');
+  const byId = new Map();
+  const winBtns = [];
+
+  function makeInteractiveEl(id = '', initialValue = 'all') {
+    const listeners = new Map();
+    const attrs = new Map();
+    const classes = new Set();
+    const el = {
+      id,
+      style: {},
+      textContent: '',
+      className: '',
+      value: initialValue,
+      width: 0,
+      height: 0,
+      children: [],
+      firstChild: null,
+      classList: {
+        add(...names) { for (const n of names) classes.add(n); },
+        remove(...names) { for (const n of names) classes.delete(n); },
+        toggle(name, force) {
+          const next = force === undefined ? !classes.has(name) : !!force;
+          if (next) classes.add(name);
+          else classes.delete(name);
+          return next;
+        },
+        contains(name) { return classes.has(name); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : ''; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, ev = {}) {
+        for (const fn of listeners.get(type) || []) fn({ currentTarget: el, target: el, ...ev });
+      },
+      appendChild(child) { el.children.push(child); el.firstChild = el.children[0] || null; },
+      removeChild(child) {
+        const idx = el.children.indexOf(child);
+        if (idx >= 0) el.children.splice(idx, 1);
+        el.firstChild = el.children[0] || null;
+      },
+      replaceChildren() { el.children.length = 0; el.firstChild = null; },
+      getBoundingClientRect() { return { width: 320, height: 200, left: 0, top: 0 }; },
+      getContext() { return null; },
+    };
+    return el;
+  }
+
+  for (const w of ['all', '15m', '1h']) {
+    const btn = makeInteractiveEl('win-' + w, '');
+    btn.setAttribute('data-window', w);
+    winBtns.push(btn);
+  }
+  byId.set('filter-start', makeInteractiveEl('filter-start', ''));
+  byId.set('filter-end', makeInteractiveEl('filter-end', ''));
+
+  function getEl(id) {
+    if (!byId.has(id)) byId.set(id, makeInteractiveEl(id));
+    return byId.get(id);
+  }
+
+  let activeEs = null;
+  function RollingES(url) {
+    this.url = url;
+    this.readyState = 0;
+    this.listeners = {};
+    activeEs = this;
+  }
+  RollingES.prototype.addEventListener = function (name, fn) { this.listeners[name] = fn; };
+  RollingES.prototype.close = function () { this.readyState = 2; };
+
+  const timeouts = new Map();
+  let nextTimeoutId = 1;
+  let intervalFn = null;
+  let intervalMs = 0;
+  const snapshotUrls = [];
+
+  const mockSnap = {
+    generatedAtMs: TS0,
+    meta: { mode: 1, tier: 'verified', firewallZone: 'COLD', liveContextTokens: 0, totalTrees: 0, governedTrees: 0 },
+    overall: { treeCount: 0, netSavedTokens: 0, actualTokens: 0, savingsPct: 0, p50Tokens: 0, p90Tokens: 0, calibratedTokens: 0 },
+    kpis: { totalSavedTokens: 0, totalActualTokens: 0, savingsPct: 0, p50Tokens: 0, p90Tokens: 0, peakSavedTokens: 0, ceilingMarginTokens: 135000 },
+    projects: [],
+    mechanisms: [],
+    mechanismsDetailed: [],
+    gateHealth: [],
+  };
+
+  const sandbox = {
+    window: {
+      localStorage: { getItem() { return null; }, setItem() {} },
+      matchMedia() { return { matches: false }; },
+      EventSource: RollingES,
+      devicePixelRatio: 1,
+      addEventListener() {},
+    },
+    location: { search: '', pathname: '/' },
+    history: { replaceState() {} },
+    document: {
+      hidden: false,
+      documentElement: makeInteractiveEl('html'),
+      body: makeInteractiveEl('body'),
+      getElementById: getEl,
+      querySelectorAll(sel) { return sel === '[data-window]' ? winBtns : []; },
+      createElement(tag) { return makeInteractiveEl(tag); },
+      createElementNS(_ns, tag) { return makeInteractiveEl(tag); },
+      createTextNode(s) { return { textContent: s }; },
+      addEventListener() {},
+    },
+    getComputedStyle() { return { getPropertyValue() { return ''; } }; },
+    EventSource: RollingES,
+    URLSearchParams,
+    setTimeout(fn, ms) { const id = nextTimeoutId++; timeouts.set(id, fn); return id; },
+    clearTimeout(id) { timeouts.delete(id); },
+    setInterval(fn, ms) { intervalFn = fn; intervalMs = ms; return 77; },
+    clearInterval() {},
+    fetch: async (url) => {
+      const u = String(url);
+      if (u.startsWith('/api/snapshot')) {
+        snapshotUrls.push(u);
+        return { status: 200, ok: true, json: async () => mockSnap };
+      }
+      if (u.startsWith('/api/timeseries')) {
+        return { status: 200, ok: true, json: async () => ({ autoCoarsened: false, buckets: [] }) };
+      }
+      return { status: 200, ok: true, json: async () => ({ projects: [] }) };
+    },
+  };
+
+  vm.runInNewContext(appCode, sandbox);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(typeof intervalFn, 'function', 'periodic fallback interval registered');
+  assert.equal(intervalMs, 10000, 'periodic interval runs on 10s cadence');
+  assert.equal(snapshotUrls.length, 1, 'initial bootstrap refresh');
+
+  // Transition SSE to 'live' and flush onopen's debounced refresh.
+  activeEs.readyState = 1;
+  activeEs.onopen();
+  for (const [id, fn] of [...timeouts.entries()]) {
+    timeouts.delete(id);
+    fn();
+  }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 2, 'es.onopen reconciled initial snapshot');
+  assert.equal(getEl('sse-label').textContent, 'LIVE');
+
+  // With default window='all' and SSE live, firing periodic interval does NOT poll.
+  intervalFn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 2, 'window=all does not poll while SSE is live');
+
+  // Selecting rolling '15m' window refreshes immediately AND refreshes on periodic interval ticks while SSE is live.
+  const [btnAll, btn15m, btn1h] = winBtns;
+  btn15m.dispatch('click');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 3);
+  assert.match(snapshotUrls[2], /[?&]window=15m(&|$)/);
+
+  intervalFn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 4, 'periodic interval refreshes rolling 15m window even while SSE is live');
+  assert.match(snapshotUrls[3], /[?&]window=15m(&|$)/);
+
+  // Rolling '1h' window also refreshes on periodic interval ticks, and pauses when document.hidden === true.
+  btn1h.dispatch('click');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 5);
+  intervalFn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 6, 'periodic interval refreshes rolling 1h window while SSE is live');
+  assert.match(snapshotUrls[5], /[?&]window=1h(&|$)/);
+
+  sandbox.document.hidden = true;
+  intervalFn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 6, 'hidden tab skips periodic rolling-window refresh');
+  sandbox.document.hidden = false;
+
+  // Custom range with BOTH start and end pinned does not poll while SSE is live; open-ended startMs-only DOES refresh.
+  getEl('filter-start').value = '2026-12-16T00:00:00Z';
+  getEl('filter-end').value = '2026-12-16T01:00:00Z';
+  getEl('filter-end').dispatch('change');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 7);
+  intervalFn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 7, 'pinned custom start+end range does not poll while SSE is live');
+
+  getEl('filter-end').value = '';
+  getEl('filter-end').dispatch('change');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 8);
+  intervalFn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 9, 'open-ended custom startMs (endMs rolling with now) refreshes while SSE is live');
+
+  // Switching back to 'all' stops live periodic polling again.
+  btnAll.dispatch('click');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 10);
+  intervalFn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(snapshotUrls.length, 10, 'switching back to window=all stops periodic live polling');
+
+  // (b) 0-read conversation tree with firewall_80k / worker_135k telemetry + 0-read lean-worker 1d subagent
+  //     has readCount === 0, is excluded from cohort=has_reads, and is included in cohort=governed and cohort=all.
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-r3b-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const CONV_FW_ROOT = '99999999-0000-4000-8000-000000000051';
+  const CONV_FW_SUB = '99999999-0000-4000-8000-000000000052';
+
+  writeTranscript(brain, CONV_FW_ROOT, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'plan only' },
+    planner(1, 10, {
+      input: 85000,
+      output: 80,
+      calls: [{ name: 'invoke_subagent', args: { Model: 'm', Prompt: 'summarize', Role: 'worker', TypeName: 'lean-worker' } }],
+    }),
+    generic(2, 11, `Created the following subagent:\n{"conversationId": "${CONV_FW_SUB}"}`),
+    planner(3, 30, { input: 2000, cacheRead: 85000, output: 60 }),
+  ]);
+  writeTranscript(brain, CONV_FW_SUB, [
+    planner(1, 15, { input: 14000, output: 40 }),
+  ]);
+
+  fs.writeFileSync(path.join(tel, 'events-2026-12.jsonl'), [
+    JSON.stringify({ v: 1, ts: TS0 + 12000, ev: 'firewall_80k', convId: CONV_FW_ROOT, projId: 'fwproj', projName: 'Firewall Only' }),
+    JSON.stringify({ v: 1, ts: TS0 + 16000, ev: 'worker_135k', convId: CONV_FW_SUB, projId: 'fwproj', projName: 'Firewall Only' }),
+  ].join('\n') + '\n');
+
+  let srv = null;
+  try {
+    srv = S.createDashboardServer({
+      port: 0,
+      now: () => TS0 + 60000,
+      indexerOptions: {
+        brainRoots: [{ path: brain, env: 'ide' }],
+        telemetryDir: tel,
+        watchTelemetry: false,
+        baselines: { ide: { research: 40000, self: 40000 } },
+      },
+    });
+    const info = await srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+
+    const convById = new Map(srv.indexer.listConversations().map((c) => [c.convId, c]));
+    assert.equal(convById.get(CONV_FW_ROOT).telemetryEvents, 1);
+    assert.equal(convById.get(CONV_FW_ROOT).readTelemetryEvents, 0, 'firewall_80k is not counted as read telemetry');
+    assert.equal(convById.get(CONV_FW_SUB).telemetryEvents, 1);
+    assert.equal(convById.get(CONV_FW_SUB).readTelemetryEvents, 0, 'worker_135k is not counted as read telemetry');
+
+    const tree = srv.indexer.getTrees().find((t) => t.rootId === CONV_FW_ROOT);
+    assert.ok(tree, 'root tree indexed');
+    assert.equal(tree.isGoverned, true);
+    assert.equal(tree.transcriptReadCount, 0);
+    assert.ok(tree.events.some((e) => e.tier === '1d'), '0-read lean-worker child still produces 1d header-shedding event');
+    assert.equal(S.estimateTreeReadCount(tree, convById), 0, '0-read tree with firewall_80k + 1d reports readCount === 0');
+    assert.equal(S.treeHasReads(tree, convById), false, '0-read tree with firewall_80k + 1d is excluded from treeHasReads');
+
+    // Backward-compatibility check for synthetic mock conversation entries lacking readTelemetryEvents.
+    assert.equal(
+      S.estimateTreeReadCount({ members: ['mock-c'], transcriptReadCount: 0, events: [] }, new Map([['mock-c', { telemetryEvents: 2 }]])),
+      2,
+    );
+
+    const hasReadsSnap = (await httpReq(info.port, '/api/snapshot?cohort=has_reads', { headers: auth })).json;
+    assert.equal(hasReadsSnap.meta.totalTrees, 1);
+    assert.equal(hasReadsSnap.meta.governedTrees, 1);
+    assert.equal(hasReadsSnap.overall.treeCount, 0, 'excluded from cohort=has_reads');
+    assert.equal(hasReadsSnap.overall.readCount, 0);
+
+    const govSnap = (await httpReq(info.port, '/api/snapshot?cohort=governed', { headers: auth })).json;
+    assert.equal(govSnap.overall.treeCount, 1, 'included in cohort=governed');
+    assert.equal(govSnap.overall.readCount, 0, 'readCount remains 0 in cohort=governed');
+    assert.ok(govSnap.overall.netSavedTokens > 0, '1d savings preserved in cohort=governed');
+    assert.equal(govSnap.projects[0].readCount, 0);
+
+    const allSnap = (await httpReq(info.port, '/api/snapshot?cohort=all', { headers: auth })).json;
+    assert.equal(allSnap.overall.treeCount, 1, 'included in cohort=all');
+    assert.equal(allSnap.overall.readCount, 0, 'readCount remains 0 in cohort=all');
+    assert.equal(allSnap.projects[0].readCount, 0);
+  } finally {
+    if (srv) await srv.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

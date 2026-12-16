@@ -181,6 +181,11 @@ function percentile(sortedAsc, p) {
   return sortedAsc[lo] + (sortedAsc[hi] - sortedAsc[lo]) * (idx - lo);
 }
 
+function isReadTierEvent(e) {
+  const tier = e && e.tier;
+  return tier === '1a' || tier === '1b' || tier === '1c';
+}
+
 function estimateTreeReadCount(tree, convById) {
   if (Number.isFinite(tree && tree.readCount)) {
     return Math.max(0, Math.floor(tree.readCount));
@@ -190,13 +195,17 @@ function estimateTreeReadCount(tree, convById) {
     : 0;
   let telCount = 0;
   for (const id of Array.isArray(tree && tree.members) ? tree.members : []) {
-    const c = convById.get(id);
-    if (c && Number.isFinite(c.telemetryEvents)) telCount += c.telemetryEvents;
+    const c = convById && convById.get(id);
+    if (!c) continue;
+    const rawTel = Number.isFinite(c.readTelemetryEvents)
+      ? Math.max(0, Math.floor(c.readTelemetryEvents))
+      : (Number.isFinite(c.telemetryEvents) ? Math.max(0, Math.floor(c.telemetryEvents)) : 0);
+    telCount += rawTel;
   }
   let readEvCount = 0;
   let anyReadTier = false;
   for (const e of Array.isArray(tree && tree.events) ? tree.events : []) {
-    if (e.tier === '1a' || e.tier === '1b' || e.tier === '1c') {
+    if (isReadTierEvent(e)) {
       anyReadTier = true;
       if (e.tier === '1c' || e.uncached > 0) readEvCount += 1;
     }
@@ -206,10 +215,10 @@ function estimateTreeReadCount(tree, convById) {
 }
 
 function treeHasReads(tree, convById) {
-  if (Number.isFinite(tree && tree.readCount)) return tree.readCount >= 1;
+  if (Number.isFinite(tree && tree.readCount)) return Math.floor(tree.readCount) >= 1;
   const est = estimateTreeReadCount(tree, convById);
   if (est >= 1) return true;
-  return Array.isArray(tree && tree.events) && tree.events.length > 0;
+  return Array.isArray(tree && tree.events) && tree.events.some(isReadTierEvent);
 }
 
 function parseQueryParams(searchParams) {
@@ -1497,6 +1506,8 @@ module.exports = {
   computeLiveContextTokens,
   computeLiveContextDetails,
   snapBucketStep,
+  estimateTreeReadCount,
+  treeHasReads,
   parseQueryParams,
   buildSnapshotPayload,
   buildTimeseriesPayload,

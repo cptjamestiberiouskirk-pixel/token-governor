@@ -798,15 +798,28 @@ function createIndexer(options = {}) {
     return engine.bucketTimeseries(pts, { startMs, endMs, bucketMs: o.bucketMs, reduce: mode === 4 ? 'max' : 'sum' });
   }
 
+  function isReadTelemetryEvent(ev) {
+    const kind = ev && ev.ev;
+    return kind === 'confirm_read' || kind === 'deny_dup' || kind === 'deny_range';
+  }
+
   function listConversations() {
-    return [...convs.values()].map((e) => ({
-      convId: e.convId,
-      env: e.env,
-      records: e.records.length,
-      bytes: e.state.cursor,
-      active: activeConvSet.has(e.convId),
-      telemetryEvents: (telemetry.get(e.convId) || []).length,
-    }));
+    return [...convs.values()].map((e) => {
+      const telList = telemetry.get(e.convId) || [];
+      let readTelemetryEvents = 0;
+      for (const item of telList) {
+        if (isReadTelemetryEvent(item)) readTelemetryEvents += 1;
+      }
+      return {
+        convId: e.convId,
+        env: e.env,
+        records: e.records.length,
+        bytes: e.state.cursor,
+        active: activeConvSet.has(e.convId),
+        telemetryEvents: telList.length,
+        readTelemetryEvents,
+      };
+    });
   }
 
   function snapshot() {

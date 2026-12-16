@@ -614,6 +614,13 @@ if (location.search) history.replaceState(null, '', location.pathname);
     return sp.toString();
   }
 
+  function isRollingWindowActive() {
+    if (state.customRange && (state.startMs !== null || state.endMs !== null)) {
+      return state.endMs === null;
+    }
+    return state.window !== 'all';
+  }
+
   // --- Rendering Sections ---
 
   function renderFirewallZone(zone) {
@@ -1933,7 +1940,8 @@ if (location.search) history.replaceState(null, '', location.pathname);
   refreshAll();
 
   state.fallbackTimer = setInterval(function () {
-    if (!document.hidden && state.sseState !== 'live' && !state.authFailed) {
+    if (document.hidden || state.authFailed || state.refreshTimer) return;
+    if (state.sseState !== 'live' || isRollingWindowActive()) {
       refreshAll();
     }
   }, 10000);
