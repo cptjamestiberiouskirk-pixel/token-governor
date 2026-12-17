@@ -217,6 +217,7 @@ function parseClaudeRead(contentText, toolUseResult, req = {}) {
     const returnedLines = num(f.numLines, 0);
     const Y_ret = X_ret + returnedLines - 1;
     const total = Math.max(Y_ret, num(f.totalLines, Y_ret));
+    const totalKnown = num(f.totalLines, 0) > 0;
     let prefixedBodyBytes = 0;
     if (strippedContent.length > 0) {
       prefixedBodyBytes = Buffer.byteLength(strippedContent, 'utf8');
@@ -229,6 +230,7 @@ function parseClaudeRead(contentText, toolUseResult, req = {}) {
       statusStart: X_ret,
       statusEnd: Y_ret,
       total,
+      totalKnown,
       startByte: 0,
       endByte: null,
       rangeBytes: null,
@@ -245,6 +247,9 @@ function parseClaudeRead(contentText, toolUseResult, req = {}) {
     const Y_ret = Number(matches[matches.length - 1][1]);
     const returnedLines = Math.max(1, Y_ret - X_ret + 1);
     const total = Math.max(Y_ret, num(req && req.totalLines, 0));
+    // Without file metadata the last returned line is not the end of the
+    // file, so the total is only known when the caller supplies it.
+    const totalKnown = num(req && req.totalLines, 0) > 0;
     const prefixedBodyBytes = Buffer.byteLength(strippedContent, 'utf8');
     return {
       ok: true,
@@ -252,6 +257,7 @@ function parseClaudeRead(contentText, toolUseResult, req = {}) {
       statusStart: X_ret,
       statusEnd: Y_ret,
       total,
+      totalKnown,
       startByte: 0,
       endByte: null,
       rangeBytes: null,
@@ -1240,13 +1246,20 @@ function telescopeRangeSlicing(fileReads, turns, info, bpt) {
 
 // True when the union of complete (non-byte-truncated, startByte === 0)
 // returned [X_ret, Y_ret] spans covers 1..total.
+// A read whose total line count is unknown (totalKnown === false) never
+// supplies the total, so a partial result cannot claim full coverage.
+function knownTotalLines(p) {
+  if (!p || p.totalKnown === false) return 0;
+  return num(p.total, 0);
+}
+
 function fullyCovered(reads, totalHint) {
   let total = num(totalHint, 0);
   const spans = [];
   for (const r of reads) {
     const p = r.parsed;
     if (!p) continue;
-    total = Math.max(total, num(p.total, 0));
+    total = Math.max(total, knownTotalLines(p));
     if (p.isByteTruncatedPartial || num(p.startByte, 0) > 0) continue;
     if (p.returnedLines > 0 && Number.isFinite(p.X_ret) && Number.isFinite(p.Y_ret)) spans.push([p.X_ret, p.Y_ret]);
   }
@@ -1320,7 +1333,7 @@ function analyzeConversation(records, opts = {}) {
   for (const [k, fileReads] of groups) {
     const first = fileReads[0];
     const fullBytes = fullBytesByFile.has(k) ? fullBytesByFile.get(k) : undefined;
-    const total = fileReads.reduce((m, r) => Math.max(m, num(r.parsed.total)), totalByFile.get(k) || 0);
+    const total = fileReads.reduce((m, r) => Math.max(m, knownTotalLines(r.parsed)), totalByFile.get(k) || 0);
     if (fullBytes !== undefined ? !(fullBytes > roleMaxBytes) : !(total > roleMaxSpan)) continue;
     let fp = { value: null };
     let avgBpl = 0;

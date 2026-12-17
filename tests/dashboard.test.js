@@ -4628,3 +4628,48 @@ test('codex PR11 D3: dedicated subagent transcript whose records all carry isSid
     idx.stop();
   }
 });
+
+test('codex PR11 E: fallback Claude reads without file metadata keep the total line count unknown', () => {
+  const body = Array.from({ length: 100 }, (_, i) => `${String(i + 1).padStart(6, ' ')}\tline ${i + 1}`).join('\n') + '\n';
+
+  const rFallback = E.parseClaudeRead(body, null, {});
+  assert.equal(rFallback.ok, true);
+  assert.equal(rFallback.totalKnown, false, 'last returned line is not the end of the file');
+
+  const rHinted = E.parseClaudeRead(body, null, { totalLines: 1500 });
+  assert.equal(rHinted.totalKnown, true);
+  assert.equal(rHinted.total, 1500);
+
+  const rMeta = E.parseClaudeRead(body, { type: 'text', file: { filePath: 'x', numLines: 100, startLine: 1, totalLines: 1500 } }, {});
+  assert.equal(rMeta.totalKnown, true);
+  assert.equal(rMeta.total, 1500);
+
+  // A bounded 100-line fallback read with confirm_read telemetry for a large
+  // file: the line count is unknown, so no range-slicing savings can be
+  // computed from measured data and none are credited (no estimate is made).
+  const records = [
+    { type: 'user', timestamp: '2026-12-01T00:00:00.000Z', message: { role: 'user', content: 'go' } },
+    {
+      type: 'assistant', timestamp: '2026-12-01T00:00:01.000Z',
+      message: { id: 'm1', usage: { input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 10 },
+        content: [{ type: 'tool_use', id: 'toolu_e1', name: 'Read', input: { file_path: '/repo/big.js', offset: 1, limit: 100 } }] },
+    },
+    { type: 'user', timestamp: '2026-12-01T00:00:02.000Z', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_e1', content: body }] } },
+    {
+      type: 'assistant', timestamp: '2026-12-01T00:00:03.000Z',
+      message: { id: 'm2', usage: { input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 4000, output_tokens: 10 }, content: [{ type: 'text', text: 'done' }] },
+    },
+  ];
+  const telemetry = [{ v: 1, ev: 'confirm_read', convId: 'conv-e', callId: 'toolu_e1', stepIdx: null, fullBytes: 90000, bin: 0, ext: '.js', bounded: 1, startLine: 1, endLine: 100, byteOff: -1, sub: 0 }];
+  const a = E.analyzeConversation(records, { convId: 'conv-e', role: 'coord', telemetry });
+  const read = a.reads.find((r) => r.callId === 'toolu_e1');
+  assert.ok(read, 'fallback read extracted');
+  assert.equal(read.outcome, 'read');
+  assert.equal(read.parsed.totalKnown, false);
+  assert.equal(a.events.filter((e) => e.tier === '1b').length, 0, 'no 1b credit without a known line count');
+
+  // With the line count known, the same read earns 1b savings.
+  records[2].toolUseResult = { type: 'text', file: { filePath: '/repo/big.js', content: '', numLines: 100, startLine: 1, totalLines: 1500 } };
+  const b = E.analyzeConversation(records, { convId: 'conv-e', role: 'coord', telemetry });
+  assert.ok(b.events.some((e) => e.tier === '1b' && e.uncached > 0), 'known total yields 1b savings');
+});
