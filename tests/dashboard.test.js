@@ -4327,3 +4327,165 @@ test('Claude normalizeClaudeWorkspace resolves .. before worktree strip and reje
     t.diagnostic('symlink creation not permitted; real symlink subcase skipped');
   }
 });
+
+// Reproduces the Claude hook's deny_dup wording verbatim (see
+// plugins/token-governor-claude/scripts/token-governor-claude.js
+// buildReadDescriptor rangeLabel variants and the two denyPreRead messages
+// in handlePreRead). The hook does not export these builders.
+function claudeHookDupMsg(baseName, rangeLabel, sha8, inFlight) {
+  return `[token-governor] Identical content for ${baseName} (${rangeLabel}, ` +
+    `SHA-256 ${sha8}, unchanged on disk) is already in ${inFlight ? 'flight or ' : ''}active context. ` +
+    'Reuse it directly instead of re-reading.';
+}
+
+test('codex PR11 A: Claude deny_dup regex parses every hook rangeLabel variant, including parenthesized bounded labels', () => {
+  const labels = [
+    'lines 1-30 (offset: 1, limit: 30)',
+    'offset: 1, limit: ALL',
+    'pages 2-2',
+    'pages 1-5',
+    'offset: invalid_off, limit: invalid_lim',
+    'offset: 5, limit: invalid_lim',
+  ];
+  const names = ['app.js', 'report (final).pdf'];
+  for (const name of names) {
+    for (const label of labels) {
+      for (const inFlight of [false, true]) {
+        const msg = claudeHookDupMsg(name, label, 'a1b2c3d4', inFlight);
+        for (const wrapped of [msg, `<tool_use_error>PreToolUse:Read hook error: ${msg}</tool_use_error>`]) {
+          const d = E.normalizeDenial({ content: wrapped });
+          assert.ok(d, `parsed: ${wrapped}`);
+          assert.equal(d.kind, 'deny_dup', `deny_dup for ${label} / ${name}`);
+          assert.equal(d.sha8, 'a1b2c3d4', `sha8 for ${label} / ${name}`);
+          assert.equal(d.citedStep, 'earlier');
+        }
+      }
+    }
+  }
+  // The exact bounded-read message (offset 1, limit 30) as an is_error tool_result.
+  const bounded = claudeHookDupMsg('big.js', 'lines 1-30 (offset: 1, limit: 30)', 'deadbeef', false);
+  const recs = [
+    { type: 'user', timestamp: iso(1), message: { role: 'user', content: 'go' } },
+    {
+      type: 'assistant', timestamp: iso(2),
+      message: { id: 'pa0', usage: { input_tokens: 100, cache_read_input_tokens: 1000, output_tokens: 10 },
+        content: [{ type: 'tool_use', id: 'pa_r1', name: 'Read', input: { file_path: '/w/big.js', offset: 1, limit: 30 } }] },
+    },
+    {
+      type: 'user', timestamp: iso(3),
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'pa_r1', is_error: true, content: `<tool_use_error>PreToolUse:Read hook error: ${bounded}</tool_use_error>` }] },
+    },
+  ];
+  const ex = E.extractConversation(recs, { convId: 'cl-pr11-a' });
+  assert.equal(ex.reads.length, 1);
+  assert.equal(ex.reads[0].outcome, 'deny_dup');
+  assert.equal(ex.reads[0].denial.sha8, 'deadbeef');
+});
+
+test('codex PR11 B: Claude PDF page selections are matched when resolving the prior read for 1a', () => {
+  const pdf = '/w/manual.pdf';
+  const usage = (ctx, out) => ({ input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: ctx, output_tokens: out });
+  const pdfResult = (id) => ({ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text: 'PDF file read' }] });
+  const denyMsg = claudeHookDupMsg('manual.pdf', 'pages 2-2', 'cafef00d', false);
+  const recs = [
+    { type: 'user', timestamp: iso(1), message: { role: 'user', content: 'read the manual' } },
+    { type: 'assistant', timestamp: iso(2), message: { id: 'pb0', usage: usage(10000, 100),
+      content: [{ type: 'tool_use', id: 'pb_r1', name: 'Read', input: { file_path: pdf, pages: '1' } }] } },
+    { type: 'user', timestamp: iso(3), message: { role: 'user', content: [pdfResult('pb_r1')] } },
+    // page 1 added ~1,000 tokens: 11100 = 10000 + 100 + 1000
+    { type: 'assistant', timestamp: iso(4), message: { id: 'pb1', usage: usage(11100, 100),
+      content: [{ type: 'tool_use', id: 'pb_r2', name: 'Read', input: { file_path: pdf, pages: '2' } }] } },
+    { type: 'user', timestamp: iso(5), message: { role: 'user', content: [pdfResult('pb_r2')] } },
+    // page 2 added ~10,000 tokens: 21200 = 11100 + 100 + 10000
+    { type: 'assistant', timestamp: iso(6), message: { id: 'pb2', usage: usage(21200, 100),
+      content: [{ type: 'tool_use', id: 'pb_r3', name: 'Read', input: { file_path: pdf, pages: '2' } }] } },
+    { type: 'user', timestamp: iso(7), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'pb_r3', is_error: true,
+      content: `<tool_use_error>PreToolUse:Read hook error: ${denyMsg}</tool_use_error>` }] } },
+    { type: 'assistant', timestamp: iso(8), message: { id: 'pb3', usage: usage(21400, 50), content: [{ type: 'text', text: 'done' }] } },
+  ];
+  const ex = E.extractConversation(recs, { convId: 'cl-pr11-b' });
+  assert.equal(ex.reads.length, 3);
+  assert.deepEqual(ex.reads.map((r) => r.pages), ['1-1', '2-2', '2-2'], 'pages normalized like the hook');
+  const deny = ex.reads[2];
+  assert.equal(deny.outcome, 'deny_dup');
+  const bpt = 4;
+  const denyTok = Math.ceil(deny.denial.denyMsgBytes / bpt);
+  const { tokens, bin } = E.duplicateDeltaTokens(ex, deny, bpt, null);
+  assert.equal(bin, 1, 'PDF is a binary/media read');
+  assert.equal(tokens, 10000 - denyTok, '1a derives from the page-2 context jump (10,000), not page 1 (1,000)');
+
+  // Antigravity reads carry no pages and keep matching exactly as before.
+  const ag = E.extractConversation([
+    planner(1, 1, { calls: [readCall('/w/a.js', 1, 3)] }),
+    generic(2, 2, listing(1, 3, 3, (i) => 'x' + i)),
+  ], { convId: 'ag-pr11-b' });
+  assert.equal(ag.reads[0].pages, undefined, 'Antigravity read objects are unchanged (no pages field)');
+});
+
+test('codex PR11 C: backgroundBackfill defers cold telemetry-referenced Claude transcripts at start() and drains them with telemetry attached', async (t) => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tg-cl-telbg-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const claudeRoot = path.join(tmp, 'claude');
+  const projDir = path.join(claudeRoot, 'telbg-proj');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const oldMs = TS0 - 6 * 60 * 60 * 1000;
+  const oldDate = new Date(oldMs);
+  const total = 20;
+  const telLines = [];
+  const lines10 = Array.from({ length: 10 }, (_, i) => `${i + 1}\t${'q'.repeat(40)}`).join('\n');
+  for (let i = 0; i < total; i++) {
+    const id = `cold-tel-${String(i).padStart(2, '0')}`;
+    const fp = path.join(projDir, `${id}.jsonl`);
+    const ts = (s) => new Date(oldMs + i * 10000 + s * 1000).toISOString();
+    fs.writeFileSync(fp, [
+      { type: 'assistant', timestamp: ts(0), message: { id: `${id}-m0`, usage: { input_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 5000, output_tokens: 20 },
+        content: [{ type: 'tool_use', id: `${id}-r1`, name: 'Read', input: { file_path: '/w/f.js', offset: 1, limit: 10 } }] } },
+      { type: 'user', timestamp: ts(1), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `${id}-r1`, content: lines10 }] },
+        toolUseResult: { file: { startLine: 1, numLines: 10, totalLines: 10 } } },
+      { type: 'assistant', timestamp: ts(2), message: { id: `${id}-m1`, usage: { input_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 5200, output_tokens: 20 },
+        content: [{ type: 'text', text: 'ok' }] } },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+    fs.utimesSync(fp, oldDate, oldDate);
+    telLines.push(JSON.stringify({
+      v: 1, ts: oldMs + i * 10000 + 1000, ev: 'confirm_read', convId: id, callId: `${id}-r1`, stepIdx: null,
+      projId: `0123456789abcd${String(i).padStart(2, '0')}`, projName: `telbg-${i}`, fullBytes: 500, bin: 0, ext: '.js',
+      bounded: 1, startLine: 1, endLine: 10, byteOff: -1, sub: 0,
+    }));
+  }
+  fs.writeFileSync(path.join(tel, 'events-2026-12.jsonl'), telLines.join('\n') + '\n', 'utf8');
+
+  const idx = createIndexer({
+    brainRoots: [],
+    claudeProjectsRoots: [claudeRoot],
+    telemetryDir: tel,
+    watchTelemetry: false,
+    backgroundBackfill: true,
+    initialBackfillBytes: 1,
+    now: () => TS0,
+  });
+  await idx.start();
+  try {
+    const syncCount = idx.listConversations().length;
+    assert.ok(syncCount <= 2, `cold telemetry-referenced transcripts deferred at start() (loaded ${syncCount}/${total})`);
+    const deadline = Date.now() + 3000;
+    while (idx.listConversations().length < total && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(idx.listConversations().length, total, 'background drain ingests every deferred transcript');
+    idx.sweepOnce();
+    assert.equal(idx.listConversations().length, total, 'sweepOnce keeps drained entries');
+    const trees = idx.getTrees();
+    assert.equal(trees.length, total);
+    for (let i = 0; i < total; i++) {
+      const id = `cold-tel-${String(i).padStart(2, '0')}`;
+      const tree = trees.find((tr) => tr.rootId === id);
+      assert.ok(tree, `${id} indexed`);
+      assert.equal(tree.project.projName, `telbg-${i}`, `${id} carries its telemetry`);
+    }
+  } finally {
+    idx.stop();
+  }
+});

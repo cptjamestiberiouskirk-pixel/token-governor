@@ -37,7 +37,10 @@ const WRAPPER_RE = /^(?:Encountered error in (?:step|tool) execution|Hook denied
 const DENY_DUP_RE = /Identical content \(.+?, SHA-256 ([0-9a-f]{8}), unchanged on disk\)[^]*?step (\d+|earlier|in-flight)/;
 const DENY_RANGE_RE = /([^\r\n:\\/]+) is (\d+) bytes \((\d+) lines\)\. Pass both StartLine and EndLine \(max (\d+)-line span/;
 const CLAUDE_DENY_RANGE_RE = /(?:\[token-governor\]\s*)?([^\r\n:\\/]+) is (\d+) bytes \((\d+) lines\)\. Pass explicit offset and limit \(max (\d+)-line span/;
-const CLAUDE_DENY_DUP_RE = /(?:\[token-governor\]\s*)?Identical content for ([^\r\n(]+) \([^)]*SHA-256 ([0-9a-f]{8}), unchanged on disk\) is already in (?:flight or )?active context/i;
+// The Claude hook's range label may itself contain parentheses, e.g.
+// "lines 1-30 (offset: 1, limit: 30)", so match lazily up to the fixed
+// ", SHA-256 <sha8>, unchanged on disk) is already in" suffix.
+const CLAUDE_DENY_DUP_RE = /(?:\[token-governor\]\s*)?Identical content for ([^\r\n]+?) \(([^\r\n]*?), SHA-256 ([0-9a-f]{8}), unchanged on disk\) is already in (?:flight or )?active context/i;
 const CLAUDE_TOOL_USE_ERROR_OPEN_RE = /^<tool_use_error>\s*/i;
 const CLAUDE_TOOL_USE_ERROR_CLOSE_RE = /\s*<\/tool_use_error>$/i;
 const CLAUDE_HOOK_ERROR_PREFIX_RE = /^PreToolUse:Read hook error:\s*/i;
@@ -297,6 +300,21 @@ function stripErrorWrappers(text) {
   return s;
 }
 
+// Normalize a Claude Read `pages` argument the same way the Claude hook's
+// parsePagesOption does ("2" -> "2-2", "1 - 5" -> "1-5"); missing or empty
+// -> ''. Unparseable values are kept trimmed so they only match themselves.
+function normalizeReadPages(raw) {
+  if (raw === undefined || raw === null) return '';
+  const s = String(raw).trim();
+  if (s === '') return '';
+  const m = /^(\d{1,6})(?:\s*-\s*(\d{1,6}))?$/.exec(s);
+  if (!m) return 'invalid:' + s.slice(0, 64);
+  const p1 = Number(m[1]);
+  const p2 = m[2] !== undefined ? Number(m[2]) : p1;
+  if (!(p1 >= 1 && p2 >= p1)) return 'invalid:' + s.slice(0, 64);
+  return p1 + '-' + p2;
+}
+
 function normalizeDenial(rec) {
   if (!rec || typeof rec !== 'object') return null;
   const bodyAfterTimestamps = stripTimestampHeaders(typeof rec.content === 'string' ? rec.content : '');
@@ -310,7 +328,7 @@ function normalizeDenial(rec) {
   }
   m = CLAUDE_DENY_DUP_RE.exec(text);
   if (m) {
-    return { kind: 'deny_dup', sha8: m[2].toLowerCase(), citedStep: 'earlier', denyMsgBytes, text };
+    return { kind: 'deny_dup', sha8: m[3].toLowerCase(), citedStep: 'earlier', denyMsgBytes, text };
   }
   m = DENY_RANGE_RE.exec(text);
   if (m) {
@@ -639,6 +657,7 @@ function extractConversation(records, opts = {}) {
           X_req,
           Y_req,
           byteOffReq: 0,
+          pages: normalizeReadPages(a.pages),
           bounded,
           outcome: 'other',
           parsed: null,
@@ -1112,6 +1131,7 @@ function duplicateDeltaTokens(conv, read, bpt, telemetryLookup) {
   const d = read.denial;
   const readTel = resolveReadTelemetry(telemetryLookup, read);
   const readByteOff = (r) => num(r.byteOffReq !== undefined ? r.byteOffReq : r.byteOff, 0);
+  const readPages = (r) => (typeof r.pages === 'string' ? r.pages : '');
   // Locate the prior confirmed read.
   let prev = null;
   if (typeof d.citedStep === 'number') {
@@ -1123,12 +1143,15 @@ function duplicateDeltaTokens(conv, read, bpt, telemetryLookup) {
         r.fileKey === read.fileKey &&
         r.X_req === read.X_req &&
         r.Y_req === read.Y_req &&
-        readByteOff(r) === readByteOff(read)
+        readByteOff(r) === readByteOff(read) &&
+        readPages(r) === readPages(read)
       )));
   }
   if (!prev) {
+    // Only reads of the same page selection (Claude PDF `pages`; '' for
+    // everything else) can be the prior copy of the denied content.
     const same = conv.reads.filter((r) => (r.outcome === 'read' || r.outcome === 'read_raw') && r.recIdx < read.recIdx &&
-      r.epoch === read.epoch && r.fileKey === read.fileKey);
+      r.epoch === read.epoch && r.fileKey === read.fileKey && readPages(r) === readPages(read));
     prev = same.find((r) => r.X_req === read.X_req && r.Y_req === read.Y_req && readByteOff(r) === readByteOff(read)) ||
       same[same.length - 1] || null;
   }

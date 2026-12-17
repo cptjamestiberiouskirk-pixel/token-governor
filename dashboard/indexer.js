@@ -1104,6 +1104,10 @@ function createIndexer(options = {}) {
 
   function ingestTelemetryOnce(opts = {}) {
     const silent = Boolean(opts && opts.silent);
+    // deferColdClaude: only set by start() with backgroundBackfill, so cold
+    // telemetry-referenced Claude transcripts are left to backfill()'s
+    // hot/budget/background-queue split instead of being parsed here.
+    const deferColdClaude = Boolean(opts && opts.deferColdClaude);
     if (!telemetryDir) return [];
     const ds = lstatSafe(telemetryDir);
     if (!ds || ds.isSymbolicLink() || !ds.isDirectory()) return [];
@@ -1140,7 +1144,10 @@ function createIndexer(options = {}) {
       if (!convs.has(id)) {
         let found = false;
         for (const root of roots) { if (discover(root, id)) { found = true; break; } }
-        if (!found) findAndDiscoverClaudeById(id);
+        if (!found) {
+          if (deferColdClaude && !isWithinActiveWindow(tNow, null, id)) continue;
+          findAndDiscoverClaudeById(id);
+        }
       }
       const e = convs.get(id);
       if (e) {
@@ -1292,7 +1299,7 @@ function createIndexer(options = {}) {
   async function start() {
     if (!stopped) return;
     stopped = false;
-    ingestTelemetryOnce({ silent: true });
+    ingestTelemetryOnce({ silent: true, deferColdClaude: backgroundBackfill });
     await backfill();
     if (stopped) return;
     startWatcher({ silent: true });
