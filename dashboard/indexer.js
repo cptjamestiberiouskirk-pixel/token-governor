@@ -283,6 +283,7 @@ function createIndexer(options = {}) {
   const dirWorkspaceCache = new Map(); // normalized dir -> git root or ''
   let bgQueue = [];
   const bgQueuedIds = new Set();
+  const virtualChanged = new Set(); // virtual shared-agent convIds changed since last notify
   let bgTimer = null;
   let version = 0;
   let cache = { version: -1, trees: null, analyzed: null };
@@ -727,9 +728,102 @@ function createIndexer(options = {}) {
     return entry;
   }
 
+  function removeConvEntry(id) {
+    const e = convs.get(id);
+    if (!e) return;
+    unregisterFsChild(e);
+    convs.delete(id);
+    activeConvSet.delete(id);
+    analyzedCache.delete(id);
+    version++;
+    virtualChanged.add(id);
+  }
+
+  // Shared subagent layout: Claude can write subagent rows into the MAIN
+  // session transcript with isSidechain === true and an agentId (the hook's
+  // shared_subagent mode). Such rows never count as coordinator turns. Rows
+  // with a valid agentId are routed to a per-agent state on the host entry and
+  // surfaced as a virtual child conversation (convId from
+  // makeClaudeSubagentConvId, same as a dedicated file would get). Sidechain
+  // rows WITHOUT a valid agentId cannot be attributed to any agent, so they are
+  // dropped (kept out of the coordinator and not counted anywhere).
+  // Returns true when the row was consumed here (routed or dropped).
+  function routeSharedSidechain(entry, rec) {
+    if (!entry.sharedAgents || entry.parentConvId || rec.isSidechain !== true) return false;
+    const rawAgent = typeof rec.agentId === 'string' ? rec.agentId.trim() : '';
+    const vid = rawAgent ? engine.makeClaudeSubagentConvId(entry.convId, rawAgent) : '';
+    if (!vid || !isValidConvId(vid) || !vid.startsWith(entry.convId + '--agent-')) return true;
+    let st = entry.sharedAgents.get(vid);
+    if (!st) {
+      st = { records: [], cwdCounts: new Map(), claudePendingCalls: new Map(), dirty: true };
+      entry.sharedAgents.set(vid, st);
+    }
+    const compact = compactClaudeRecord(rec, st);
+    if (compact) {
+      compact.isSidechain = true;
+      compact.agentId = vid.slice(entry.convId.length + 8);
+      st.records.push(compact);
+      st.dirty = true;
+    }
+    return true;
+  }
+
+  // Materialize/refresh/remove the virtual child conversations of a host main
+  // transcript. A real (file-backed) entry with the same convId always wins.
+  function syncSharedAgents(host) {
+    if (!host || host.virtual || !host.sharedAgents) return;
+    const kids = fsChildrenByParent.get(host.convId);
+    if (kids) {
+      for (const cid of [...kids]) {
+        const c = convs.get(cid);
+        if (c && c.virtual && c.hostConvId === host.convId && !host.sharedAgents.has(cid)) removeConvEntry(cid);
+      }
+    }
+    for (const [vid, st] of host.sharedAgents) {
+      const existing = convs.get(vid);
+      if (existing && !existing.virtual) { st.dirty = false; continue; }
+      if (!existing) {
+        const v = {
+          convId: vid,
+          kind: 'claude',
+          virtual: true,
+          hostConvId: host.convId,
+          root: host.root,
+          claudeRoot: host.claudeRoot,
+          env: 'claude',
+          file: host.file,
+          parentConvId: host.convId,
+          cwdCounts: st.cwdCounts,
+          state: { cursor: 0, skipping: false },
+          records: st.records,
+          mtimeMs: host.mtimeMs,
+          size: 0,
+          version: 1,
+        };
+        convs.set(vid, v);
+        registerFsChild(host.convId, vid);
+        if (now() - v.mtimeMs <= activeWindowMs || activeConvSet.has(host.convId)) activeConvSet.add(vid);
+        st.dirty = false;
+        version++;
+        virtualChanged.add(vid);
+        continue;
+      }
+      existing.mtimeMs = host.mtimeMs;
+      existing.file = host.file;
+      if (existing.records !== st.records || existing.cwdCounts !== st.cwdCounts || st.dirty) {
+        existing.records = st.records;
+        existing.cwdCounts = st.cwdCounts;
+        existing.version++;
+        st.dirty = false;
+        version++;
+        virtualChanged.add(vid);
+      }
+    }
+  }
+
   function discoverClaude(desc) {
     if (!desc || !isValidConvId(desc.convId)) return null;
-    if (convs.has(desc.convId)) return convs.get(desc.convId);
+    if (convs.has(desc.convId) && !convs.get(desc.convId).virtual) return convs.get(desc.convId);
     const t = safeClaudeTranscript(desc.claudeRoot, desc.projDirName, desc.relParts);
     if (!t) return null;
     const entry = {
@@ -744,12 +838,20 @@ function createIndexer(options = {}) {
       parentConvId: desc.parentConvId || null,
       cwdCounts: new Map(),
       claudePendingCalls: new Map(),
+      // Main session transcripts only: shared subagent rows (isSidechain with
+      // an agentId) keyed by their virtual child convId. See routeSharedSidechain.
+      sharedAgents: desc.parentConvId ? null : new Map(),
       state: { cursor: 0, skipping: false },
       records: [],
       mtimeMs: Number(t.st.mtimeMs) || 0,
       size: 0,
       version: 0,
     };
+    // A dedicated subagents/agent-<id>.jsonl file is authoritative over shared
+    // sidechain rows for the same agent: drop the virtual conversation built
+    // from the parent's shared rows so the agent's turns are counted once.
+    const prior = convs.get(desc.convId);
+    if (prior && prior.virtual) removeConvEntry(desc.convId);
     convs.set(desc.convId, entry);
     if (entry.parentConvId) registerFsChild(entry.parentConvId, entry.convId);
     if (now() - entry.mtimeMs <= activeWindowMs) activeConvSet.add(desc.convId);
@@ -870,6 +972,12 @@ function createIndexer(options = {}) {
   }
 
   function ingestConv(entry) {
+    if (entry && entry.virtual) {
+      // Virtual shared-agent conversations have no file of their own; their
+      // records come from the host main transcript.
+      const host = convs.get(entry.hostConvId);
+      return host && !host.virtual ? ingestConv(host) : 0;
+    }
     const t = entry.kind === 'claude'
       ? safeClaudeTranscript(entry.claudeRoot, entry.projDirName, entry.relParts)
       : safeTranscript(entry.root, entry.convId);
@@ -883,6 +991,7 @@ function createIndexer(options = {}) {
       entry.state.skipping = false;
       if (entry.cwdCounts) entry.cwdCounts.clear();
       if (entry.claudePendingCalls) entry.claudePendingCalls.clear();
+      if (entry.sharedAgents) entry.sharedAgents.clear();
       truncated = true;
     }
     let n = 0;
@@ -892,6 +1001,7 @@ function createIndexer(options = {}) {
         if (!claudeLineMightBeRelevant(lineBuf)) return;
         const rec = parseJsonLine(lineBuf.toString('utf8'));
         if (!rec) return;
+        if (routeSharedSidechain(entry, rec)) { kept++; return; }
         const compact = compactClaudeRecord(rec, entry);
         if (compact) {
           entry.records.push(compact);
@@ -899,6 +1009,7 @@ function createIndexer(options = {}) {
         }
       });
       n = kept > 0 ? kept : (linesRead > 0 && entry.version === 0 ? 1 : 0);
+      if (entry.sharedAgents && (kept > 0 || truncated)) syncSharedAgents(entry);
     } else {
       n = readLines(t.file, entry.state, size, (line) => {
         const rec = parseJsonLine(line);
@@ -966,7 +1077,8 @@ function createIndexer(options = {}) {
     for (const desc of scanClaudeEntries()) {
       seen.add(desc.convId);
       const withinWin = (tNow - desc.mtimeMs <= activeWindowMs);
-      if (!convs.has(desc.convId)) {
+      const known = convs.get(desc.convId);
+      if (!known || known.virtual) {
         if (bgQueuedIds.has(desc.convId) && !withinWin) continue;
         bgQueuedIds.delete(desc.convId);
         const e = discoverClaude(desc);
@@ -988,15 +1100,26 @@ function createIndexer(options = {}) {
       }
     }
     for (const qid of bgQueuedIds) seen.add(qid);
+    // Virtual shared-agent conversations live as long as their host main
+    // transcript is still present (and no dedicated file replaced them).
+    for (const id of [...seen]) {
+      const h = convs.get(id);
+      if (!h || h.virtual || !h.sharedAgents) continue;
+      for (const vid of h.sharedAgents.keys()) {
+        const v = convs.get(vid);
+        if (v && v.virtual && v.hostConvId === id) seen.add(vid);
+      }
+    }
     for (const id of [...convs.keys()]) {
       if (!seen.has(id)) {
-        unregisterFsChild(convs.get(id));
-        convs.delete(id);
-        activeConvSet.delete(id);
-        analyzedCache.delete(id);
-        version++;
+        removeConvEntry(id);
         changedSet.add(id);
       }
+    }
+    // A dedicated subagent file that disappeared falls back to the shared rows
+    // still present in its host transcript.
+    for (const h of [...convs.values()]) {
+      if (!h.virtual && h.sharedAgents && h.sharedAgents.size > 0) syncSharedAgents(h);
     }
     if (!watcher && !stopped) {
       for (const id of startWatcher({ silent: true })) changedSet.add(id);
@@ -1081,16 +1204,24 @@ function createIndexer(options = {}) {
     const prevVersion = version;
     const changedSet = new Set();
     const tNow = now();
+    const polled = new Set();
     for (const id of [...activeConvSet]) {
-      const e = convs.get(id);
+      let e = convs.get(id);
       if (!e) continue;
+      if (e.virtual) {
+        // Poll the host transcript that carries this virtual conversation.
+        e = convs.get(e.hostConvId);
+        if (!e || e.virtual) continue;
+      }
+      if (polled.has(e.convId)) continue;
+      polled.add(e.convId);
       const st = lstatSafe(e.file);
       if (!st || st.isSymbolicLink()) continue;
       if (Number(st.size) === e.state.cursor && Number(st.mtimeMs) === e.mtimeMs) continue;
       if (ingestConv(e) > 0) {
         e.reactivatedAtMs = tNow;
-        changedSet.add(id);
-        activateChildrenOf(id);
+        changedSet.add(e.convId);
+        activateChildrenOf(e.convId);
       }
     }
     if (!sameSet(prevActive, activeConvSet)) {
@@ -1196,7 +1327,12 @@ function createIndexer(options = {}) {
   }
 
   function notify(ids) {
-    if (onChange) { try { onChange(ids); } catch { /* ignore */ } }
+    let out = ids;
+    if (virtualChanged.size > 0) {
+      out = [...new Set([...ids, ...virtualChanged])];
+      virtualChanged.clear();
+    }
+    if (onChange) { try { onChange(out); } catch { /* ignore */ } }
   }
 
   function scheduleBackgroundDrain() {
@@ -1211,7 +1347,8 @@ function createIndexer(options = {}) {
       while (bgQueue.length > 0 && (batchFiles === 0 || (batchFiles < BG_BATCH_FILES && batchBytes < BG_BATCH_BYTES))) {
         const desc = bgQueue.shift();
         bgQueuedIds.delete(desc.convId);
-        if (convs.has(desc.convId)) continue;
+        const known = convs.get(desc.convId);
+        if (known && !known.virtual) continue;
         const e = discoverClaude(desc);
         if (e) {
           const n = ingestConv(e);
@@ -1323,6 +1460,7 @@ function createIndexer(options = {}) {
     if (watcher) { try { watcher.close(); } catch { /* ignore */ } watcher = null; }
     convs.clear();
     activeConvSet.clear();
+    virtualChanged.clear();
     fsChildrenByParent.clear();
     telemetry.clear();
     telemetryCursors.clear();

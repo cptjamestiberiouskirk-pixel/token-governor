@@ -4489,3 +4489,142 @@ test('codex PR11 C: backgroundBackfill defers cold telemetry-referenced Claude t
     idx.stop();
   }
 });
+
+// ---- Codex PR11 D: shared Claude subagent rows (isSidechain + agentId) ----
+
+function sharedSidechainFixture(tmpPrefix) {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), tmpPrefix)));
+  const claudeRoot = path.join(tmp, 'claude');
+  const projDir = path.join(claudeRoot, 'shared-proj');
+  fs.mkdirSync(projDir, { recursive: true });
+  const sess = 'sess-shared-01';
+  const asst = (id, sec, input, extra = {}) => ({
+    type: 'assistant',
+    timestamp: iso(sec),
+    ...extra,
+    message: { id, usage: { input_tokens: input, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 10 }, content: [{ type: 'text', text: 'ok' }] },
+  });
+  fs.writeFileSync(path.join(projDir, `${sess}.jsonl`), [
+    asst('coord-1', 1, 1000),
+    asst('side-1', 2, 160000, { isSidechain: true, agentId: 'a1b2c3' }),
+    asst('side-noid', 3, 170000, { isSidechain: true }),
+  ].map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+  return { tmp, claudeRoot, projDir, sess, asst, vid: `${sess}--agent-a1b2c3` };
+}
+
+function agentTurnCtx(tree, convId) {
+  return tree.turns.filter((u) => u.convId === convId).map((u) => u.ctx);
+}
+
+test('codex PR11 D1: shared sidechain rows in a main Claude transcript become a child agent conversation, not coordinator turns', async (t) => {
+  const fx = sharedSidechainFixture('tg-cl-shared1-');
+  t.after(() => fs.rmSync(fx.tmp, { recursive: true, force: true }));
+  const idx = createIndexer({ brainRoots: [], claudeProjectsRoots: [fx.claudeRoot], telemetryDir: null, watchTelemetry: false, now: () => TS0 });
+  await idx.start();
+  try {
+    const trees = idx.getTrees();
+    const tree = trees.find((tr) => tr.rootId === fx.sess);
+    assert.ok(tree, 'session tree exists');
+    assert.equal(tree.coordPeakCtx, 1000, 'coordinator peak excludes shared sidechain turns');
+    assert.ok(tree.members.includes(fx.vid), 'shared agent conversation is a child of the session');
+    const side = tree.turns.find((u) => u.ctx === 160000);
+    assert.ok(side, 'sidechain turn is analyzed');
+    assert.equal(side.convId, fx.vid);
+    assert.equal(side.isRoot, false, 'sidechain turn is not a root turn');
+    assert.equal(tree.turns.some((u) => u.ctx === 170000), false, 'sidechain rows without agentId are not coordinator turns');
+    assert.equal(tree.turns.filter((u) => u.isRoot).length, 1, 'exactly one coordinator turn');
+    const conv = idx.listConversations().find((c) => c.convId === fx.vid);
+    assert.ok(conv, 'virtual agent conversation is listed');
+    assert.equal(conv.env, 'claude');
+    idx.sweepOnce();
+    assert.ok(idx.listConversations().some((c) => c.convId === fx.vid), 'sweepOnce keeps the virtual agent conversation while the host exists');
+    fs.rmSync(path.join(fx.projDir, `${fx.sess}.jsonl`));
+    idx.sweepOnce();
+    assert.equal(idx.listConversations().some((c) => c.convId === fx.vid), false, 'virtual agent conversation is evicted with its host');
+  } finally {
+    idx.stop();
+  }
+});
+
+test('codex PR11 D2: agent present both as shared rows and as a dedicated subagent file is counted once (dedicated wins)', async (t) => {
+  const fx = sharedSidechainFixture('tg-cl-shared2-');
+  t.after(() => fs.rmSync(fx.tmp, { recursive: true, force: true }));
+  const subDir = path.join(fx.projDir, fx.sess, 'subagents');
+  fs.mkdirSync(subDir, { recursive: true });
+  const dedicated = path.join(subDir, 'agent-a1b2c3.jsonl');
+  fs.writeFileSync(dedicated, JSON.stringify(fx.asst('ded-1', 2, 150000, { isSidechain: true, agentId: 'a1b2c3' })) + '\n', 'utf8');
+
+  for (const backgroundBackfill of [false, true]) {
+    const idx = createIndexer({
+      brainRoots: [], claudeProjectsRoots: [fx.claudeRoot], telemetryDir: null, watchTelemetry: false,
+      backgroundBackfill, initialBackfillBytes: 1, now: () => TS0,
+    });
+    await idx.start();
+    try {
+      const deadline = Date.now() + 3000;
+      while (idx.listConversations().length < 2 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      idx.sweepOnce();
+      const ids = idx.listConversations().map((c) => c.convId);
+      assert.equal(ids.filter((id) => id === fx.vid).length, 1, `agent conversation listed once (bg=${backgroundBackfill})`);
+      const tree = idx.getTrees().find((tr) => tr.rootId === fx.sess);
+      assert.ok(tree, 'session tree exists');
+      assert.deepEqual(agentTurnCtx(tree, fx.vid), [150000], `agent turns counted once from the dedicated file (bg=${backgroundBackfill})`);
+      assert.equal(tree.coordPeakCtx, 1000);
+    } finally {
+      idx.stop();
+    }
+  }
+
+  // Dedicated file discovered AFTER the host was ingested (sweep), then removed.
+  fs.renameSync(dedicated, dedicated + '.bak');
+  const idx = createIndexer({ brainRoots: [], claudeProjectsRoots: [fx.claudeRoot], telemetryDir: null, watchTelemetry: false, now: () => TS0 });
+  await idx.start();
+  try {
+    let tree = idx.getTrees().find((tr) => tr.rootId === fx.sess);
+    assert.deepEqual(agentTurnCtx(tree, fx.vid), [160000], 'shared rows used when no dedicated file exists');
+    fs.renameSync(dedicated + '.bak', dedicated);
+    idx.sweepOnce();
+    tree = idx.getTrees().find((tr) => tr.rootId === fx.sess);
+    assert.deepEqual(agentTurnCtx(tree, fx.vid), [150000], 'later-discovered dedicated file replaces shared rows');
+    fs.rmSync(dedicated);
+    idx.sweepOnce();
+    tree = idx.getTrees().find((tr) => tr.rootId === fx.sess);
+    assert.deepEqual(agentTurnCtx(tree, fx.vid), [160000], 'removed dedicated file falls back to shared rows');
+  } finally {
+    idx.stop();
+  }
+});
+
+test('codex PR11 D3: dedicated subagent transcript whose records all carry isSidechain is still ingested', async (t) => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tg-cl-shared3-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const claudeRoot = path.join(tmp, 'claude');
+  const projDir = path.join(claudeRoot, 'ded-proj');
+  const sess = 'sess-ded-01';
+  const subDir = path.join(projDir, sess, 'subagents');
+  fs.mkdirSync(subDir, { recursive: true });
+  const asst = (id, sec, input) => ({
+    type: 'assistant', timestamp: iso(sec), isSidechain: true, agentId: 'd4e5f6',
+    message: { id, usage: { input_tokens: input, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 10 }, content: [{ type: 'text', text: 'ok' }] },
+  });
+  fs.writeFileSync(path.join(projDir, `${sess}.jsonl`), JSON.stringify({
+    type: 'assistant', timestamp: iso(1),
+    message: { id: 'c1', usage: { input_tokens: 2000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 10 }, content: [{ type: 'text', text: 'ok' }] },
+  }) + '\n', 'utf8');
+  fs.writeFileSync(path.join(subDir, 'agent-d4e5f6.jsonl'), [asst('d1', 2, 30000), asst('d2', 3, 40000)].map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+  const idx = createIndexer({ brainRoots: [], claudeProjectsRoots: [claudeRoot], telemetryDir: null, watchTelemetry: false, now: () => TS0 });
+  await idx.start();
+  try {
+    const vid = `${sess}--agent-d4e5f6`;
+    const conv = idx.listConversations().find((c) => c.convId === vid);
+    assert.ok(conv, 'dedicated subagent conversation discovered');
+    assert.equal(conv.records, 2, 'all isSidechain records in a dedicated transcript are kept');
+    const tree = idx.getTrees().find((tr) => tr.rootId === sess);
+    assert.deepEqual(agentTurnCtx(tree, vid), [30000, 40000]);
+    assert.equal(tree.coordPeakCtx, 2000);
+  } finally {
+    idx.stop();
+  }
+});
