@@ -161,7 +161,7 @@ During a coding session in Antigravity or Claude Code, Token Governor runs at fo
 
 ## Live real-time dashboard
 
-Token Governor `v0.3.0` includes an optional, zero-dependency local web dashboard (`dashboard/` + `dashboard.ps1`) that indexes Antigravity session transcripts and local telemetry to show live token savings in your browser. It is not an MCP server (so it adds **zero MCP tool-schema overhead** to your chats), installs zero `npm` packages, makes zero outbound network calls, and binds strictly to loopback `127.0.0.1`.
+Token Governor `v0.3.0` includes an optional, zero-dependency local web dashboard (`dashboard/` + `dashboard.ps1`) that indexes both Google Antigravity (`~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain`) and Anthropic Claude Code (`~/.claude/projects/<project>/<sessionId>.jsonl` plus `subagents/agent-<id>.jsonl`) session transcripts alongside local telemetry to show live token savings in your browser. Workspaces shared across both hosts are merged into one project view (normalizing Claude Code `.claude/worktrees/*` paths back to their parent repository), while `claude`, `ide`, and `cli` step-1 helper baselines stay isolated. It is not an MCP server (so it adds **zero MCP tool-schema overhead** to your chats), installs zero `npm` packages, makes zero outbound network calls, and binds strictly to loopback `127.0.0.1`.
 
 ### Starting the dashboard
 
@@ -181,22 +181,22 @@ pwsh -NoProfile -File ./dashboard.ps1 -Once
 pwsh -NoProfile -File ./dashboard.ps1 -Check
 ```
 
-On macOS or Linux without `pwsh`, you can start the same server directly with `node ./dashboard/server.js` (tries port `47821` and automatically falls back to an available local port if `47821` is unavailable; pass `--port 47900` without `--port-fallback` to require an exact port, or `--once` for a single JSON snapshot).
+On macOS or Linux without `pwsh` (or when pointing at custom transcript folders on any OS), you can start the same server directly with `node ./dashboard/server.js` (tries port `47821` and automatically falls back to an available local port if `47821` is unavailable; pass `--port 47900` without `--port-fallback` to require an exact port, `--brain-root <dir>` and/or `--claude-root <dir>` to override Antigravity or Claude Code transcript roots, `--telemetry-dir <dir>` for a custom telemetry folder, or `--once` for a single JSON snapshot). In live server mode, Claude Code transcripts use compact streaming ingest and progressive background backfill so active sessions appear immediately while older archives drain asynchronously.
 
 ### Metric modes and controls
 
 - **Four metric modes:** Switch live between **Cost-Weighted Tokens** (Mode 1: weights uncached input at `1.0x`, cached replay at `0.10x` or `0.25x`, and retry output at `3.0x`), **Uncached Input Tokens** (Mode 2: new uncached tokens avoided), **Total Context Replay** (Mode 3: full uncached plus cached tokens across turns), and **Peak Context Headroom** (Mode 4: peak per-turn context tokens saved below the `135,000`-token ceiling).
 - **Strict empirical defaults (`Verified Direct Only` + `>= 1 read`):** Defaults the attribution tier to **`Verified Direct Only`** and the **Cohort** bar (`>= 1 read`, `Governed`, `All`, `Cold <= 5 turns`, `Deep >= 6 turns`) to **`>= 1 read`**, hiding zero read sessions on startup and using zero published benchmark constants. The headline pill shows total vs governed coverage (`N active convs / M trees (G governed)`).
-- **Transparent pre-plugin, range-read, and local A/B attribution:** Ungoverned pre-plugin sessions (trees with zero hook telemetry, zero `lean-worker`/`lean-auditor` helpers, zero hook denials, and zero `[token-governor]` reminders) remain in the `>= 1 read` and `All` denominators with `0` saved tokens (`0.0%`). In governed sessions, **Mechanism Attribution** separates **`Range slicing (hook-enforced)`** (where `deny_range` blocked an unbounded read on that file) from **`Bounded range reads (rule / voluntary)`** (proactive `StartLine`/`EndLine` reads). Tier-2 **`Calibrated routing (local A/B)`** stays at `0` tokens unless physical local A/B benchmark summaries (`scratch/ab-results/*/ab-summary.json`) exist on disk and `Verified + Calibrated Routing` is selected.
+- **Transparent pre-plugin, range-read, and local A/B attribution:** Ungoverned pre-plugin sessions (trees with zero hook telemetry, zero `lean-worker`/`lean-auditor` helpers, zero hook denials, and zero `[token-governor]` reminders) remain in the `>= 1 read` and `All` denominators with `0` saved tokens (`0.0%`). In governed sessions, **Mechanism Attribution** separates **`Range slicing (hook-enforced)`** (where `deny_range` blocked an unbounded read on that file) from **`Bounded range reads (rule / voluntary)`** (proactive `StartLine`/`EndLine` or `offset`/`limit` reads). Tier-2 **`Calibrated routing (local A/B)`** stays at `0` tokens unless physical local A/B benchmark summaries (`scratch/ab-results/*/ab-summary.json`) exist on disk and `Verified + Calibrated Routing` is selected.
 - **Real-time updates via SSE:** The browser receives live updates over local Server-Sent Events on `127.0.0.1` as new turns and hook events are written to disk.
 - **Theme toggle & Streamer Mode:** Switch between the **Astral Teal** and **Obsidian Razor** themes, or turn on **Streamer Mode** to mask project names (`Project #1..N`) before taking screenshots or sharing your screen (conversation IDs are never displayed in the UI).
 
 ### Fail-open local telemetry & opt-out
 
-In Antigravity, `plugins/token-governor/scripts/token-governor.js` records lightweight local hook events (`deny_dup`, `deny_range`, `confirm_read`, and one-time session-size reminder milestones) to `~/.gemini/token-governor-telemetry/events-YYYY-MM.jsonl`.
+Both Google Antigravity (`plugins/token-governor/scripts/token-governor.js`) and Anthropic Claude Code (`plugins/token-governor-claude/scripts/token-governor-claude.js`) record lightweight `v: 1` local hook events (`deny_dup`, `deny_range`, `confirm_read`, and one-time session-size reminder milestones `firewall_80k`, `firewall_135k`, and `worker_135k`) to `~/.gemini/token-governor-telemetry/events-YYYY-MM.jsonl`.
 
 - **Fail-open by design:** Telemetry always runs outside the session state lock, enforces a `< 1 KB` pure-ASCII line limit and `64 MB` per-month file cap, checks for shortcut links (`O_NOFOLLOW` and full parent directory chain validation), and fails silently if the directory is missing, read-only, full, or linked. It never blocks or alters a hook decision.
-- **Privacy-preserving:** Events never record file contents, full file paths, or usernames. Workspace labels are derived only from safe non-system workspace basenames plus a short SHA-256 project hash (home, drive-root, system, and temp paths fall back to `General / No Workspace`), and test runs under the OS temporary directory are skipped automatically.
+- **Privacy-preserving:** Events never record file contents, full file paths, or usernames. Workspace labels are derived only from safe non-system workspace basenames plus a short SHA-256 project hash (Claude Code `.claude/worktrees/*` paths normalize back to their parent repository, while home, drive-root, system, `.claude` internal, and temp paths fall back to `General / No Workspace`), and test runs under the OS temporary directory are skipped automatically.
 - **Opt-out or custom directory:**
   - Set `TOKEN_GOVERNOR_TELEMETRY=0` (also accepts `false` or `off`) to disable local telemetry completely.
   - Set `TOKEN_GOVERNOR_TELEMETRY_DIR` to a local folder path to write monthly JSONL files to a custom directory.
@@ -213,6 +213,7 @@ In Antigravity, `plugins/token-governor/scripts/token-governor.js` records light
 | **How permission prompts are preserved** | Returns `"allow"` only for plain single-link files inside `workspacePaths` with zero shortcut links in any parent folder; returns `"ask"` everywhere else; never hooks `run_command`. | Never returns `"permissionDecision": "allow"`; allowed reads exit `0` with `{}` so Claude Code's built-in `allow`, `ask`, and `deny` rules always decide. |
 | **How hooks start Node.js** | Antigravity runs `node` directly on `scripts/token-governor.js`, which sets `NoDefaultCurrentDirectoryInExePath=1` on startup. | Runs `scripts/run-hook.sh` via `"shell": "bash"`, which resolves a trusted `node` / `node.exe` outside the open project folder before starting `scripts/token-governor-claude.js`. |
 | **Helper built-in tool lists** | `lean-worker` (6 tools): `read_file, edit_file, write_file, run_command, manage_task, send_message`. `lean-auditor` (3 tools): `read_file, run_command, send_message`. | `lean-worker` (8 tools): `Read, Edit, Write, MultiEdit, Grep, Glob, Bash, PowerShell`. `lean-auditor` (5 tools): `Read, Grep, Glob, Bash, PowerShell`. Both exclude `mcp__*` and `ToolSearch`. |
+| **Local telemetry & live dashboard** | Emits `v: 1` events to `~/.gemini/token-governor-telemetry/events-YYYY-MM.jsonl` (opt-out `TOKEN_GOVERNOR_TELEMETRY=0`). Dashboard indexes `~/.gemini/antigravity/brain` (`ide`) and `~/.gemini/antigravity-cli/brain` (`cli`) with separate `ide` and `cli` step-1 helper baselines. | Emits matching `v: 1` events to `~/.gemini/token-governor-telemetry/events-YYYY-MM.jsonl` (opt-out `TOKEN_GOVERNOR_TELEMETRY=0`). Dashboard indexes `~/.claude/projects/<project>/<sessionId>.jsonl` plus subagents (override with `--claude-root`), normalizes `.claude/worktrees/*` to the parent repo to merge shared projects, and keeps `claude` step-1 helper baselines isolated from `ide`/`cli`. |
 
 ## What you need before you start
 
@@ -306,7 +307,7 @@ Choose any one of the three methods below:
 
 ### 3. Cross-Platform PowerShell 7 (`install.ps1`)
 
-With PowerShell 7 (`pwsh`) on Windows, macOS, or Linux, `install.ps1` runs every verification check (pure ASCII bytes, strict `CRLF` line endings on all repo `*.ps1` scripts including `install.ps1` and `dashboard.ps1`, all `99` automated tests across Antigravity, Claude Code, and the local dashboard, and strict CLI validation) before installing, updating, or uninstalling either host bundle:
+With PowerShell 7 (`pwsh`) on Windows, macOS, or Linux, `install.ps1` runs every verification check (pure ASCII bytes, strict `CRLF` line endings on all repo `*.ps1` scripts including `install.ps1` and `dashboard.ps1`, all `111` automated tests across Antigravity, Claude Code, and the local dashboard, and strict CLI validation) before installing, updating, or uninstalling either host bundle:
 
 ```powershell
 # Install or update the Antigravity bundle (works even while Antigravity is open on Windows)
@@ -353,7 +354,7 @@ git pull
 ## Security
 
 - **Zero external packages and zero outbound network calls:** Both hook scripts (`token-governor.js` and `token-governor-claude.js`) and the optional local dashboard (`dashboard/*.js`) use only built-in Node.js modules with zero `npm` dependencies and zero outbound network calls. Hooks never open network sockets or start background daemons. The optional dashboard only runs when you invoke `dashboard.ps1` (or `node ./dashboard/server.js`) and binds strictly to loopback `127.0.0.1`.
-- **Hardened local telemetry (opt-out):** Local telemetry in `token-governor.js` writes `< 1 KB` pure-ASCII JSONL events to `~/.gemini/token-governor-telemetry/events-YYYY-MM.jsonl` (64 MB per-file cap) only after full reparse-point chain validation and `O_NOFOLLOW` open checks, never stores file paths, file contents, or usernames, and can be disabled completely with `TOKEN_GOVERNOR_TELEMETRY=0`.
+- **Hardened local telemetry (opt-out):** Local telemetry in both `token-governor.js` and `token-governor-claude.js` writes `< 1 KB` pure-ASCII JSONL events to `~/.gemini/token-governor-telemetry/events-YYYY-MM.jsonl` (64 MB per-file cap) only after full reparse-point chain validation and `O_NOFOLLOW` open checks, never stores file paths, file contents, or usernames, and can be disabled completely with `TOKEN_GOVERNOR_TELEMETRY=0`.
 - **Permission prompts are never skipped for outside files or shortcut links:**
   - In **Antigravity**, `token-governor.js` checks every folder component from the drive root down to the target file before returning `"allow"`. If any folder or file is a symbolic link or Windows folder junction, has multiple hard links (`nlink > 1`), is missing, sits on a network share, or resolves outside your open `workspacePaths`, the hook returns `"ask"` so Antigravity prompts you normally. Terminal execution (`run_command`) is not hooked.
   - In **Claude Code**, `token-governor-claude.js` never returns `"permissionDecision": "allow"`. Allowed reads return `{}` so Claude Code's built-in permission system always enforces your configured `allow`, `ask`, and `deny` rules.
@@ -413,8 +414,8 @@ token-governor/
 |       +-- release-v0.3.0.svg               # Release v0.3.0 header badge
 |-- tests/
 |   |-- token-governor.test.js               # 23 Antigravity hook, telemetry & concurrency tests
-|   |-- token-governor-claude.test.js        # 29 Claude Code unit, CLI, and concurrency tests
-|   +-- dashboard.test.js                    # 47 dashboard engine, indexer, SSE & UI tests
+|   |-- token-governor-claude.test.js        # 34 Claude Code hook, telemetry, CLI & concurrency tests
+|   +-- dashboard.test.js                    # 54 dashboard engine, dual-host indexer, SSE & UI tests
 +-- plugins/
     |-- token-governor/                      # Runtime bundle installed into Google Antigravity
     |   |-- plugin.json                      # Antigravity plugin manifest (v0.3.0)
@@ -439,13 +440,13 @@ token-governor/
         |   +-- lean-auditor.md              # 5-tool read-only subagent without MCP tool lists
         |-- scripts/
         |   |-- run-hook.sh                  # Shell launcher finding Node.js outside the project
-        |   +-- token-governor-claude.js     # Claude Code Node.js hook script (< 120 ms)
+        |   +-- token-governor-claude.js     # Claude Code hook script (< 120 ms) + local telemetry
         +-- README.md                        # Claude Code & Desktop ("Code" tab) reference
 ```
 
 ## Working on this repository
 
-Run all `99` automated tests (`23` Antigravity tests + `29` Claude Code tests + `47` dashboard tests) on Windows, macOS, or Linux using Node.js 22 or newer:
+Run all `111` automated tests (`23` Antigravity tests + `34` Claude Code tests + `54` dashboard tests) on Windows, macOS, or Linux using Node.js 22 or newer:
 
 ```sh
 node --test ./tests/token-governor.test.js ./tests/token-governor-claude.test.js ./tests/dashboard.test.js
@@ -464,7 +465,7 @@ pwsh -NoProfile -File ./install.ps1 -Check -SkipAgy
 pwsh -NoProfile -File ./dashboard.ps1 -Check
 ```
 
-On GitHub, `.github/workflows/tests.yml` runs on every pull request and push to `main` across **Ubuntu Linux** and **Windows** on **Node.js 22, 24, and 26**, verifying pure ASCII bytes, strict `CRLF` on all `*.ps1` files and `LF` on `*.sh` files, all `99` automated tests (including `tests/token-governor.test.js`, which checks zero personal machine paths across non-ignored repository files), `dashboard.ps1 -Check` (dashboard ASCII, `dashboard.ps1` strict `CRLF`, JS syntax, and CSP checks), and `install.ps1 -Check -SkipAgy`.
+On GitHub, `.github/workflows/tests.yml` runs on every pull request and push to `main` across **Ubuntu Linux** and **Windows** on **Node.js 22, 24, and 26**, verifying pure ASCII bytes, strict `CRLF` on all `*.ps1` files and `LF` on `*.sh` files, all `111` automated tests (including `tests/token-governor.test.js`, which checks zero personal machine paths across non-ignored repository files), `dashboard.ps1 -Check` (dashboard ASCII, `dashboard.ps1` strict `CRLF`, JS syntax, and CSP checks), and `install.ps1 -Check -SkipAgy`.
 
 ## Troubleshooting
 

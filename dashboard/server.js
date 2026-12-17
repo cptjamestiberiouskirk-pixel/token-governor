@@ -1400,6 +1400,7 @@ function parseCliArgs(argv) {
     once: false,
     noWatch: false,
     brainRoots: null,
+    claudeProjectsRoots: null,
     telemetryDir: undefined,
   };
   let explicitFallbackFlag = false;
@@ -1424,6 +1425,11 @@ function parseCliArgs(argv) {
       if (typeof next !== 'string' || !next) throw new Error('Missing --brain-root path');
       if (!out.brainRoots) out.brainRoots = [];
       out.brainRoots.push(next);
+    } else if (arg === '--claude-root') {
+      const next = argv[++i];
+      if (typeof next !== 'string' || !next) throw new Error('Missing --claude-root path');
+      if (!out.claudeProjectsRoots) out.claudeProjectsRoots = [];
+      out.claudeProjectsRoots.push(next);
     } else if (arg === '--telemetry-dir') {
       const next = argv[++i];
       if (typeof next !== 'string') throw new Error('Missing --telemetry-dir path');
@@ -1439,8 +1445,18 @@ function parseCliArgs(argv) {
 async function runCli(argv = process.argv.slice(2)) {
   const args = parseCliArgs(argv);
   const indexerOptions = { watchTelemetry: !args.noWatch && !args.once };
-  if (args.brainRoots) indexerOptions.brainRoots = args.brainRoots;
+  if (args.brainRoots && args.claudeProjectsRoots) {
+    indexerOptions.brainRoots = args.brainRoots;
+    indexerOptions.claudeProjectsRoots = args.claudeProjectsRoots;
+  } else if (args.brainRoots) {
+    indexerOptions.brainRoots = args.brainRoots;
+    indexerOptions.claudeProjectsRoots = [];
+  } else if (args.claudeProjectsRoots) {
+    indexerOptions.brainRoots = [];
+    indexerOptions.claudeProjectsRoots = args.claudeProjectsRoots;
+  }
   if (args.telemetryDir !== undefined) indexerOptions.telemetryDir = args.telemetryDir;
+  if (!args.once) indexerOptions.backgroundBackfill = true;
 
   if (args.once) {
     const idx = createIndexer(indexerOptions);

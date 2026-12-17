@@ -5,6 +5,7 @@ process.env.NoDefaultCurrentDirectoryInExePath = '1';
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 
@@ -14,6 +15,12 @@ const MAX_HASH_BYTES = 5 * 1024 * 1024;
 const NUL_SNIFF_BYTES = 8192;
 const PENDING_TTL_MS = 15000;
 const MAX_LEDGER_ENTRIES = 512;
+const STATE_MAX_BYTES = 98304;
+const MAX_PENDING_TM = 32;
+const TELEMETRY_MAX_FILE_BYTES = 64 * 1024 * 1024;
+const TELEMETRY_MAX_LINE_BYTES = 1024;
+const UNASSIGNED_PROJECT = Object.freeze({ projId: 'unassigned', projName: 'General / No Workspace' });
+const SYSTEM_DIR_MARKERS = ['/.gemini/', '/.claude/', '/appdata/', '/library/application support/', '/.config/'];
 
 const COORD_MAX_BYTES = 32000;
 const COORD_MAX_LINES = 600;
@@ -81,6 +88,23 @@ function cleanTokenId(v) {
 
 function cleanToolUseId(v) {
   return typeof v === 'string' && v.length > 0 && v.length <= 256 ? v : '';
+}
+
+function cleanTelemetryCallId(v) {
+  if (typeof v !== 'string') return '';
+  return v.replace(/[^\x20-\x7E]/g, '').slice(0, 64);
+}
+
+function resolveNowMs(opts) {
+  if (isObj(opts)) {
+    if (typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs)) return opts.nowMs;
+    if (typeof opts.now === 'function') {
+      const v = opts.now();
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+    }
+    if (typeof opts.now === 'number' && Number.isFinite(opts.now)) return opts.now;
+  }
+  return Date.now();
 }
 
 function isSubagentPayload(payload) {
@@ -243,6 +267,33 @@ function hasNoReparseDirChain(dirPath, requireAllExist, fsImpl = fs, platform = 
   return true;
 }
 
+function hasNoExistingReparseAncestor(dirPath, fsImpl = fs, platform = process.platform) {
+  if (!isSafeLocalPath(dirPath, platform)) return false;
+  // Fast path: the strict chain check (shared with the hook's read guard).
+  if (hasNoReparseDirChain(dirPath, false, fsImpl, platform)) return true;
+  const pMod = platform === 'win32' ? path.win32 : path.posix;
+  const resolved = pMod.resolve(dirPath);
+  const parsed = pMod.parse(resolved);
+  const parts = resolved.slice(parsed.root.length).split(/[\\/]+/).filter(Boolean);
+  let cur = parsed.root;
+  const chain = [cur];
+  for (const part of parts) {
+    cur = pMod.join(cur, part);
+    chain.push(cur);
+  }
+  for (const p of chain) {
+    let st = null;
+    try {
+      st = fsImpl.lstatSync(p, { bigint: true });
+    } catch (e) {
+      if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) continue;
+      return false;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+  }
+  return true;
+}
+
 function hasNoReparseAncestors(targetInfo, fsImpl = fs, platform = process.platform) {
   const pMod = platform === 'win32' ? path.win32 : path.posix;
   const parentDir = pMod.dirname(targetInfo.absPath);
@@ -348,6 +399,15 @@ function normalizeComparePath(p, platform = process.platform) {
   }
   const s = path.posix.resolve(p);
   return s === '/' ? '/' : s.replace(/\/+$/, '');
+}
+
+function isRealPathInside(realDir, realFile, platform = process.platform) {
+  const dirNorm = normalizeComparePath(realDir, platform);
+  const fileNorm = normalizeComparePath(realFile, platform);
+  if (fileNorm === dirNorm) return true;
+  const sep = platform === 'win32' ? '\\' : '/';
+  const prefix = dirNorm.endsWith(sep) ? dirNorm : dirNorm + sep;
+  return fileNorm.startsWith(prefix);
 }
 
 function isBinaryExtension(filePath, platform = process.platform) {
@@ -688,7 +748,64 @@ function defaultState() {
     pendingPreCompact: false,
     buckets: {},
     entries: {},
+    pendingTm: {},
   };
+}
+
+function cleanTmInt(v) {
+  return typeof v === 'number' && Number.isInteger(v) && v >= -1 && v < 1e15 ? v : -1;
+}
+
+function cleanTmExt(v) {
+  if (typeof v !== 'string') return '';
+  return v.toLowerCase().replace(/[^a-z0-9._-]/g, '').slice(0, 16);
+}
+
+function sanitizeTm(tm) {
+  if (!isObj(tm)) return null;
+  const fb = cleanTmInt(tm.fb);
+  if (fb < 0) return null;
+  const sh =
+    typeof tm.sh === 'string' && /^(?:[0-9a-f]{8,12}|unhashed)$/.test(tm.sh) ? tm.sh : '';
+  const tsMs = typeof tm.tsMs === 'number' && Number.isFinite(tm.tsMs) ? tm.tsMs : 0;
+  return {
+    fb,
+    bin: tm.bin === 1 ? 1 : 0,
+    ext: cleanTmExt(tm.ext),
+    bd: tm.bd === 1 ? 1 : 0,
+    sl: cleanTmInt(tm.sl),
+    el: cleanTmInt(tm.el),
+    bo: cleanTmInt(tm.bo),
+    sh,
+    sub: tm.sub === 1 ? 1 : 0,
+    tsMs,
+  };
+}
+
+function trimPendingTmInPlace(pendingTmObj, maxCount = MAX_PENDING_TM) {
+  if (!isObj(pendingTmObj)) return false;
+  const keys = Object.keys(pendingTmObj);
+  if (keys.length <= maxCount) return false;
+  const toDelete = keys.length - maxCount;
+  for (let i = 0; i < toDelete; i++) {
+    delete pendingTmObj[keys[i]];
+  }
+  return true;
+}
+
+function pruneExpiredPendingTmInPlace(pendingTmObj, nowMs) {
+  if (!isObj(pendingTmObj)) return false;
+  let changed = false;
+  for (const [k, item] of Object.entries(pendingTmObj)) {
+    if (!isObj(item) || nowMs - item.tsMs >= PENDING_TTL_MS) {
+      delete pendingTmObj[k];
+      changed = true;
+    }
+  }
+  if (trimPendingTmInPlace(pendingTmObj, MAX_PENDING_TM)) {
+    changed = true;
+  }
+  return changed;
 }
 
 function sanitizeState(raw) {
@@ -733,6 +850,17 @@ function sanitizeState(raw) {
     }
   }
 
+  const pendingTm = {};
+  if (isObj(raw.pendingTm)) {
+    const pKeys = Object.keys(raw.pendingTm);
+    const slicePKeys = pKeys.length > MAX_PENDING_TM ? pKeys.slice(-MAX_PENDING_TM) : pKeys;
+    for (const pk of slicePKeys) {
+      if (pk.length === 0 || pk.length > 256) continue;
+      const tm = sanitizeTm(raw.pendingTm[pk]);
+      if (tm) pendingTm[pk] = tm;
+    }
+  }
+
   return {
     version: 1,
     compactionCount,
@@ -740,6 +868,7 @@ function sanitizeState(raw) {
     pendingPreCompact,
     buckets,
     entries,
+    pendingTm,
   };
 }
 
@@ -756,6 +885,7 @@ function applyCompactionMarkerInPlace(state, newestMarker) {
   state.compactionCount = (state.compactionCount || 0) + 1;
   state.entries = {};
   state.buckets = {};
+  state.pendingTm = {};
   return true;
 }
 
@@ -826,16 +956,25 @@ function saveStateUnlocked(stateInfo, state, fsImpl = fs) {
   }
 
   trimEntriesInPlace(state.entries, MAX_LEDGER_ENTRIES);
+  if (!isObj(state.pendingTm)) state.pendingTm = {};
+  trimPendingTmInPlace(state.pendingTm, MAX_PENDING_TM);
 
   let serialized = JSON.stringify(state);
-  while (serialized.length >= 98304) {
+  let byteLen = Buffer.byteLength(serialized, 'utf8');
+  if (byteLen >= STATE_MAX_BYTES && Object.keys(state.pendingTm).length > 0) {
+    state.pendingTm = {};
+    serialized = JSON.stringify(state);
+    byteLen = Buffer.byteLength(serialized, 'utf8');
+  }
+  while (byteLen >= STATE_MAX_BYTES) {
     const keys = Object.keys(state.entries);
     if (keys.length <= 1) break;
-    const drop = Math.max(1, Math.ceil((serialized.length - 90000) / 160));
+    const drop = Math.max(1, Math.ceil((byteLen - 90000) / 160));
     for (let i = 0; i < Math.min(drop, keys.length - 1); i++) {
       delete state.entries[keys[i]];
     }
     serialized = JSON.stringify(state);
+    byteLen = Buffer.byteLength(serialized, 'utf8');
   }
 
   const randHex = crypto.randomBytes(6).toString('hex');
@@ -926,6 +1065,377 @@ function mutateStateAtomic(stateInfo, mutatorFn, fsImpl = fs) {
       try { fsImpl.unlinkSync(stateInfo.lockPath); } catch { /* ignore */ }
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Local telemetry (opt-out via TOKEN_GOVERNOR_TELEMETRY=0|false|off).
+// Every helper below is fail-silent and runs outside mutateStateAtomic.
+// ---------------------------------------------------------------------------
+
+function isTelemetryDisabled() {
+  const v = process.env.TOKEN_GOVERNOR_TELEMETRY;
+  if (typeof v !== 'string') return false;
+  const s = v.trim().toLowerCase();
+  return s === '0' || s === 'false' || s === 'off';
+}
+
+function cleanCandidatePath(raw) {
+  const s = stripOuterQuotes(raw);
+  if (!s || s.length >= MAX_PATH_CHARS || /[\x00-\x1f]/.test(s)) return '';
+  return s;
+}
+
+function deepestExistingRealpath(p, fsImpl = fs) {
+  let cur = path.resolve(p);
+  for (let i = 0; i < 512; i++) {
+    try {
+      return realpathNative(cur, fsImpl);
+    } catch { /* walk up */ }
+    const parent = path.dirname(cur);
+    if (parent === cur) return '';
+    cur = parent;
+  }
+  return '';
+}
+
+function pathVariants(p, fsImpl = fs) {
+  const out = [];
+  if (typeof p !== 'string' || !p) return out;
+  out.push(p);
+  try {
+    const r = realpathNative(p, fsImpl);
+    if (r && r !== p) out.push(r);
+  } catch { /* ignore */ }
+  return out;
+}
+
+// True when any payload path lives under the host os.tmpdir() (test runs).
+function isTmpTestPayload(payload) {
+  try {
+    if (!isObj(payload)) return false;
+    const platform = process.platform;
+    const roots = pathVariants(os.tmpdir(), fs);
+    if (roots.length === 0) return false;
+    const cands = [payload.cwd, payload.transcript_path, payload.agent_transcript_path];
+    if (isObj(payload.tool_input) && typeof payload.tool_input.file_path === 'string') {
+      const fp = cleanCandidatePath(payload.tool_input.file_path);
+      const cleanCwd = cleanCandidatePath(payload.cwd);
+      if (fp) {
+        if (
+          cleanCwd &&
+          isSafeLocalPath(cleanCwd, platform) &&
+          !path.isAbsolute(fp) &&
+          !/^[\\/]{2}|^[\\/]\?\?[\\/]/.test(fp) &&
+          !/^[A-Za-z]:/.test(fp)
+        ) {
+          cands.push(path.resolve(cleanCwd, fp));
+        } else {
+          cands.push(fp);
+        }
+      }
+    }
+    for (const raw of cands) {
+      const c = cleanCandidatePath(raw);
+      if (!c) continue;
+      if (/^[\\/]{2}/.test(c) || /^[\\/]\?\?[\\/]/.test(c)) continue;
+      const resolved = path.resolve(c);
+      if (!isSafeLocalPath(resolved, platform)) continue;
+      const real = deepestExistingRealpath(resolved, fs);
+      for (const root of roots) {
+        if (isRealPathInside(root, resolved, platform)) return true;
+        if (real && isRealPathInside(root, real, platform)) return true;
+      }
+    }
+  } catch { /* fall through */ }
+  return false;
+}
+
+function resolveTelemetryDir(payload, deps = {}) {
+  if (isTelemetryDisabled()) return '';
+  if (isObj(deps) && typeof deps.telemetryDir === 'string' && deps.telemetryDir.length > 0) {
+    return deps.telemetryDir;
+  }
+  const envDir = process.env.TOKEN_GOVERNOR_TELEMETRY_DIR;
+  if (typeof envDir === 'string' && envDir.trim().length > 0) return envDir.trim();
+  if (isTmpTestPayload(payload)) return '';
+  const home = os.homedir();
+  if (!home) return '';
+  return path.join(home, '.gemini', 'token-governor-telemetry');
+}
+
+function normalizeClaudeWorkspace(cwd, opts = {}) {
+  try {
+    const platform = opts.platform || process.platform;
+    const fsImpl = opts.fs || fs;
+    const pMod = platform === 'win32' ? path.win32 : path.posix;
+    const cleaned = cleanCandidatePath(cwd);
+    if (!cleaned || !isSafeLocalPath(cleaned, platform)) return '';
+
+    let base = pMod.resolve(cleaned);
+    if (!isSafeLocalPath(base, platform)) return '';
+
+    const stripped = base.replace(/[\\/]\.claude[\\/]worktrees[\\/][^\\/]+(?:[\\/].*)?$/i, '');
+    if (stripped && isSafeLocalPath(stripped, platform)) {
+      const resolvedStripped = pMod.resolve(stripped);
+      if (
+        isSafeLocalPath(resolvedStripped, platform) &&
+        pMod.dirname(resolvedStripped) !== resolvedStripped &&
+        normalizeComparePath(resolvedStripped, platform) !==
+          normalizeComparePath(pMod.parse(resolvedStripped).root, platform)
+      ) {
+        base = resolvedStripped;
+      }
+    }
+
+    let dir = base;
+    // Reject the git-root walk if any EXISTING ancestor of base (or base itself)
+    // is a symlink/junction or not a directory. Missing components are tolerated
+    // (they cannot hide a reparse point), which keeps synthetic trees working.
+    if (!hasNoExistingReparseAncestor(base, fsImpl, platform)) return base;
+    for (let i = 0; i <= 12; i++) {
+      if (!isSafeLocalPath(dir, platform)) break;
+      if (pMod.dirname(dir) === dir) break;
+
+      let dirStat = null;
+      try {
+        dirStat = fsImpl.lstatSync(dir, { bigint: true });
+      } catch (e) {
+        if (!e || e.code !== 'ENOENT') break;
+      }
+      if (dirStat) {
+        if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) break;
+        const gitPath = pMod.join(dir, '.git');
+        if (isSafeLocalPath(gitPath, platform)) {
+          try {
+            const gitStat = fsImpl.lstatSync(gitPath, { bigint: true });
+            if (!gitStat.isSymbolicLink() && (gitStat.isDirectory() || gitStat.isFile())) {
+              return dir;
+            }
+          } catch { /* no .git at this hop */ }
+        }
+      }
+
+      const up = pMod.dirname(dir);
+      if (up === dir) break;
+      dir = up;
+    }
+
+    return base;
+  } catch {
+    return '';
+  }
+}
+
+// Shared parity with token-governor.js and dashboard/indexer.js: never derives
+// a project name from a home, drive-root, app-data, config, or temp directory.
+function resolveSafeProjectIdentity(workspacePaths, opts = {}) {
+  try {
+    const platform = opts.platform || process.platform;
+    const fsImpl = opts.fs || fs;
+    const pMod = platform === 'win32' ? path.win32 : path.posix;
+    const rawWs = Array.isArray(workspacePaths)
+      ? (workspacePaths.length > 0 ? workspacePaths[0] : '')
+      : workspacePaths;
+    const ws0 = cleanCandidatePath(rawWs);
+    if (!ws0 || !isSafeLocalPath(ws0, platform)) return { ...UNASSIGNED_PROJECT };
+    let realWs = pMod.resolve(ws0);
+    try {
+      const r = realpathNative(realWs, fsImpl);
+      if (r && isSafeLocalPath(r, platform)) realWs = pMod.resolve(r);
+    } catch { /* keep lexical path */ }
+
+    const norm = normalizeComparePath(realWs, platform);
+    if (pMod.dirname(realWs) === realWs || norm === normalizeComparePath(pMod.parse(realWs).root, platform)) {
+      return { ...UNASSIGNED_PROJECT };
+    }
+    const slashed = (norm.replace(/\\/g, '/') + '/').toLowerCase();
+    for (const marker of SYSTEM_DIR_MARKERS) {
+      if (slashed.includes(marker)) return { ...UNASSIGNED_PROJECT };
+    }
+    const homeRaw = opts.homedir !== undefined ? opts.homedir : os.homedir();
+    for (const h of pathVariants(homeRaw, fsImpl)) {
+      if (!isSafeLocalPath(h, platform)) continue;
+      if (isRealPathInside(norm, h, platform)) return { ...UNASSIGNED_PROJECT };
+    }
+    const tmpRaw = opts.tmpdir !== undefined ? opts.tmpdir : os.tmpdir();
+    for (const t of pathVariants(tmpRaw, fsImpl)) {
+      if (!isSafeLocalPath(t, platform)) continue;
+      if (isRealPathInside(t, norm, platform)) return { ...UNASSIGNED_PROJECT };
+    }
+
+    const projId = crypto.createHash('sha256').update(norm).digest('hex').slice(0, 16);
+    const projName =
+      pMod.basename(realWs).replace(/[^\x20-\x7E]/g, '').trim().slice(0, 64) ||
+      'workspace-' + projId.slice(0, 6);
+    return { projId, projName };
+  } catch {
+    return { ...UNASSIGNED_PROJECT };
+  }
+}
+
+function makeClaudeConvId(payload) {
+  if (!isObj(payload)) return '';
+  const sessionId = cleanTokenId(payload.session_id);
+  if (!sessionId || sessionId === '.' || sessionId === '..') return '';
+  if (!isSubagentPayload(payload)) return sessionId;
+
+  const rawAgent = typeof payload.agent_id === 'string' ? payload.agent_id.trim().replace(/^agent-/i, '') : '';
+  const agentId = cleanTokenId(rawAgent);
+  if (agentId && agentId !== '.' && agentId !== '..') {
+    const combined = `${sessionId}--agent-${agentId}`;
+    if (combined.length <= 128 && TOKEN_ID_RE.test(combined)) {
+      return combined;
+    }
+    const agentOnly = `agent-${agentId}`;
+    if (agentOnly.length <= 128 && TOKEN_ID_RE.test(agentOnly)) {
+      return agentOnly;
+    }
+  }
+  return sessionId;
+}
+
+function serializeTelemetryLine(event) {
+  if (!isObj(event)) return null;
+  const copy = { ...event };
+  if (typeof copy.callId === 'string') {
+    copy.callId = copy.callId.replace(/[^\x20-\x7E]/g, '').slice(0, 64);
+  }
+  const line = JSON.stringify(copy).replace(/[^\x00-\x7E]/g, '') + '\n';
+  const buf = Buffer.from(line, 'utf8');
+  return buf.length < TELEMETRY_MAX_LINE_BYTES ? buf : null;
+}
+
+function telemetryMonth(nowMs) {
+  const d = new Date(Number.isFinite(nowMs) ? nowMs : Date.now());
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+function appendTelemetryEvent(telemetryDir, event, deps = {}) {
+  try {
+    const fsImpl = (isObj(deps) && deps.fs) || fs;
+    const platform = (isObj(deps) && deps.platform) || process.platform;
+    const pMod = platform === 'win32' ? path.win32 : path.posix;
+    if (!isObj(event) || !isSafeLocalPath(telemetryDir, platform)) return false;
+    const dir = pMod.resolve(telemetryDir);
+    if (!hasNoReparseDirChain(dir, true, fsImpl, platform)) {
+      if (!hasNoReparseDirChain(dir, false, fsImpl, platform)) return false;
+      fsImpl.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (!hasNoReparseDirChain(dir, true, fsImpl, platform)) return false;
+    }
+    const realTelemetryDir = realpathNative(dir, fsImpl);
+    if (!isSafeLocalPath(realTelemetryDir, platform)) return false;
+
+    const buf = serializeTelemetryLine(event);
+    if (!buf) return false;
+
+    const eventFilePath = pMod.join(dir, `events-${telemetryMonth(event.ts)}.jsonl`);
+    let preLstat = null;
+    try {
+      preLstat = fsImpl.lstatSync(eventFilePath, { bigint: true });
+    } catch (e) {
+      if (!e || e.code !== 'ENOENT') return false;
+    }
+    if (preLstat && (preLstat.isSymbolicLink() || !preLstat.isFile())) return false;
+
+    const flags =
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW || 0);
+    const fd = fsImpl.openSync(eventFilePath, flags, 0o600);
+    try {
+      const fstat = fsImpl.fstatSync(fd, { bigint: true });
+      if (!fstat.isFile()) return false;
+      const multiLink = typeof fstat.nlink === 'bigint' ? fstat.nlink > 1n : Number(fstat.nlink) > 1;
+      if (multiLink) return false;
+      if (Number(fstat.size) >= TELEMETRY_MAX_FILE_BYTES) return false;
+      if (preLstat && (fstat.dev !== preLstat.dev || (preLstat.ino > 0n && fstat.ino !== preLstat.ino))) {
+        return false;
+      }
+      const realEventFile = realpathNative(eventFilePath, fsImpl);
+      const postLstat = fsImpl.lstatSync(realEventFile, { bigint: true });
+      if (
+        postLstat.isSymbolicLink() ||
+        !postLstat.isFile() ||
+        (typeof postLstat.nlink === 'bigint' ? postLstat.nlink > 1n : Number(postLstat.nlink) > 1) ||
+        postLstat.dev !== fstat.dev ||
+        !(fstat.ino <= 0n || postLstat.ino === fstat.ino) ||
+        !isRealPathInside(realTelemetryDir, realEventFile, platform)
+      ) {
+        return false;
+      }
+      fsImpl.writeSync(fd, buf);
+      return true;
+    } finally {
+      try { fsImpl.closeSync(fd); } catch { /* ignore */ }
+    }
+  } catch {
+    return false;
+  }
+}
+
+function emitTelemetry(telemetryDir, ev, payload, opts, nowMs, fields, callIdOverride) {
+  if (!telemetryDir) return false;
+  try {
+    const convId = makeClaudeConvId(payload);
+    if (!convId) return false;
+    const platform = (isObj(opts) && opts.platform) || process.platform;
+    const fsImpl = (isObj(opts) && opts.fs) || fs;
+    const ws = normalizeClaudeWorkspace(payload.cwd, { platform, fs: fsImpl });
+    const identOpts = { platform, fs: fsImpl };
+    if (isObj(opts) && opts.homedir !== undefined) identOpts.homedir = opts.homedir;
+    if (isObj(opts) && opts.tmpdir !== undefined) identOpts.tmpdir = opts.tmpdir;
+    const ident = resolveSafeProjectIdentity(ws, identOpts);
+    const rawCallId = callIdOverride !== undefined ? callIdOverride : payload.tool_use_id;
+    const event = {
+      v: 1,
+      ts: nowMs,
+      ev,
+      convId,
+      callId: cleanTelemetryCallId(rawCallId),
+      stepIdx: null,
+      projId: ident.projId,
+      projName: ident.projName,
+      ...fields,
+    };
+    return appendTelemetryEvent(telemetryDir, event, opts);
+  } catch {
+    return false;
+  }
+}
+
+function computeReadRangeTelemetry(offsetInfo, limitInfo) {
+  const hasPosLimit = limitInfo.present && limitInfo.valid && limitInfo.value >= 1;
+  const hasPosOffset = offsetInfo.present && offsetInfo.valid && offsetInfo.value >= 1;
+  const bounded = hasPosLimit ? 1 : 0;
+  const startLine = cleanTmInt(
+    bounded ? (hasPosOffset ? offsetInfo.value : 1) : (hasPosOffset ? offsetInfo.value : -1)
+  );
+  const endLine = bounded && startLine >= 1 ? cleanTmInt(startLine + limitInfo.value - 1) : -1;
+  return { bounded, startLine, endLine };
+}
+
+function computeDenyRangeTelemetry(offsetInfo, limitInfo) {
+  const hasPosOffset = offsetInfo.present && offsetInfo.valid && offsetInfo.value >= 1;
+  const hasPosLimit = limitInfo.present && limitInfo.valid && limitInfo.value >= 1;
+  const startLine = hasPosOffset ? cleanTmInt(offsetInfo.value) : -1;
+  const endLine = hasPosLimit
+    ? cleanTmInt((hasPosOffset ? offsetInfo.value : 1) + limitInfo.value - 1)
+    : -1;
+  return { startLine, endLine };
+}
+
+function tmToConfirmFields(tm) {
+  if (!tm) return null;
+  const f = {
+    fullBytes: tm.fb,
+    bin: tm.bin,
+    ext: tm.ext,
+    bounded: tm.bd,
+    startLine: tm.sl,
+    endLine: tm.el,
+    byteOff: -1,
+    sub: tm.sub === 1 ? 1 : 0,
+  };
+  if (tm.sh) f.shaId = tm.sh;
+  return f;
 }
 
 function safeTokenCount(v) {
@@ -1225,7 +1735,7 @@ function handleSessionStart(payload) {
 function handlePreRead(payload, opts = {}) {
   const fsImpl = opts.fs || fs;
   const platform = opts.platform || process.platform;
-  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const nowMs = resolveNowMs(opts);
   const pMod = platform === 'win32' ? path.win32 : path.posix;
 
   const toolInput = isObj(payload.tool_input) ? payload.tool_input : null;
@@ -1252,8 +1762,15 @@ function handlePreRead(payload, opts = {}) {
     const limitInfo = parseOptInt(toolInput.limit);
     const pagesInfo = parsePagesOption(toolInput.pages);
     const baseName = pMod.basename(target.absPath);
+    const extName = cleanTmExt(pMod.extname(target.absPath));
+    const telemetryDir = resolveTelemetryDir(payload, opts);
+    const convId = telemetryDir ? makeClaudeConvId(payload) : '';
+    const rangeTm = computeReadRangeTelemetry(offsetInfo, limitInfo);
+    const denyRangeTm = computeDenyRangeTelemetry(offsetInfo, limitInfo);
 
     let rangeDeniedReason = '';
+    let deniedLineCount = -1;
+    let isTextRangeDeny = false;
     if (!isBinary && opened.size > maxBytes) {
       const validOffset = !offsetInfo.present || (offsetInfo.valid && offsetInfo.value >= 0);
       const validLimit =
@@ -1265,6 +1782,8 @@ function handlePreRead(payload, opts = {}) {
 
       if (!validOffset || !validLimit || !noPagesOnText) {
         const lineCount = countLinesFast(opened.fd, opened.size, fsImpl);
+        deniedLineCount = lineCount;
+        isTextRangeDeny = true;
         rangeDeniedReason =
           `[token-governor] ${baseName} is ${opened.size} bytes (${lineCount} lines). ` +
           `Pass explicit offset and limit (max ${maxLines}-line span, e.g. offset: 1, limit: ${maxLines}) ` +
@@ -1296,10 +1815,42 @@ function handlePreRead(payload, opts = {}) {
     const toolUseId = cleanToolUseId(payload.tool_use_id);
 
     if (!stateInfo) {
-      if (rangeDeniedReason) return denyPreRead(rangeDeniedReason);
+      if (rangeDeniedReason) {
+        if (telemetryDir && convId && isTextRangeDeny) {
+          emitTelemetry(telemetryDir, 'deny_range', payload, opts, nowMs, {
+            fullBytes: opened.size,
+            bin: 0,
+            ext: extName,
+            lineCount: deniedLineCount,
+            maxSpan: maxLines,
+            startLine: denyRangeTm.startLine,
+            endLine: denyRangeTm.endLine,
+            sub: isSubagent ? 1 : 0,
+          });
+        }
+        return denyPreRead(rangeDeniedReason);
+      }
       return {};
     }
 
+    const pendingTmKey = toolUseId || (desc ? `key:${desc.key}` : '');
+    const pendingTmEntry =
+      telemetryDir && convId && pendingTmKey
+        ? sanitizeTm({
+            fb: opened.size,
+            bin: isBinary ? 1 : 0,
+            ext: extName,
+            bd: rangeTm.bounded,
+            sl: rangeTm.startLine,
+            el: rangeTm.endLine,
+            bo: -1,
+            sh: desc ? desc.shaShort : 'unhashed',
+            sub: isSubagent ? 1 : 0,
+            tsMs: nowMs,
+          })
+        : null;
+
+    let deniedKind = '';
     const lockRes = mutateStateAtomic(
       stateInfo,
       state => {
@@ -1312,6 +1863,9 @@ function handlePreRead(payload, opts = {}) {
         if (pruneExpiredPendingInPlace(state.entries, nowMs)) {
           shouldSave = true;
         }
+        if (pruneExpiredPendingTmInPlace(state.pendingTm, nowMs)) {
+          shouldSave = true;
+        }
 
         if (desc) {
           if (evictSupersededGenerationsInPlace(state.entries, desc.key)) {
@@ -1321,6 +1875,7 @@ function handlePreRead(payload, opts = {}) {
           const existing = state.entries[desc.key];
           if (existing) {
             if (existing.status === 'confirmed') {
+              deniedKind = 'dup';
               return {
                 shouldSave,
                 output: denyPreRead(
@@ -1332,6 +1887,7 @@ function handlePreRead(payload, opts = {}) {
             }
             if (existing.status === 'pending' && nowMs - existing.tsMs < PENDING_TTL_MS) {
               if (!toolUseId || !existing.toolUseId || existing.toolUseId !== toolUseId) {
+                deniedKind = 'dup';
                 return {
                   shouldSave,
                   output: denyPreRead(
@@ -1346,6 +1902,7 @@ function handlePreRead(payload, opts = {}) {
         }
 
         if (rangeDeniedReason) {
+          deniedKind = isTextRangeDeny ? 'range' : 'other';
           return {
             shouldSave,
             output: denyPreRead(rangeDeniedReason),
@@ -1364,6 +1921,13 @@ function handlePreRead(payload, opts = {}) {
           shouldSave = true;
         }
 
+        if (pendingTmEntry && pendingTmKey) {
+          delete state.pendingTm[pendingTmKey];
+          state.pendingTm[pendingTmKey] = pendingTmEntry;
+          trimPendingTmInPlace(state.pendingTm, MAX_PENDING_TM);
+          shouldSave = true;
+        }
+
         return {
           shouldSave,
           output: {},
@@ -1372,30 +1936,94 @@ function handlePreRead(payload, opts = {}) {
       fsImpl
     );
 
-    if (lockRes.output) return lockRes.output;
-    if (rangeDeniedReason) return denyPreRead(rangeDeniedReason);
-    return {};
+    const finalOut = lockRes.output
+      ? lockRes.output
+      : rangeDeniedReason
+        ? denyPreRead(rangeDeniedReason)
+        : {};
+
+    if (
+      telemetryDir &&
+      convId &&
+      isObj(finalOut.hookSpecificOutput) &&
+      finalOut.hookSpecificOutput.permissionDecision === 'deny'
+    ) {
+      if (deniedKind === 'dup' && desc) {
+        emitTelemetry(telemetryDir, 'deny_dup', payload, opts, nowMs, {
+          shaId: desc.shaShort,
+          fullBytes: opened.size,
+          bin: isBinary ? 1 : 0,
+          ext: extName,
+          matchedStepIdx: null,
+          bounded: rangeTm.bounded,
+          startLine: rangeTm.startLine,
+          endLine: rangeTm.endLine,
+          byteOff: -1,
+          sub: isSubagent ? 1 : 0,
+        });
+      } else if (isTextRangeDeny && rangeDeniedReason) {
+        emitTelemetry(telemetryDir, 'deny_range', payload, opts, nowMs, {
+          fullBytes: opened.size,
+          bin: 0,
+          ext: extName,
+          lineCount: deniedLineCount,
+          maxSpan: maxLines,
+          startLine: denyRangeTm.startLine,
+          endLine: denyRangeTm.endLine,
+          sub: isSubagent ? 1 : 0,
+        });
+      }
+    }
+
+    return finalOut;
+  } finally {
+    try { fsImpl.closeSync(opened.fd); } catch { /* ignore */ }
+  }
+}
+
+function inspectFallbackRead(payload, fsImpl, platform, withTm = false, nowMs = Date.now()) {
+  const toolInput = isObj(payload.tool_input) ? payload.tool_input : null;
+  const target = resolveTargetPath(toolInput, payload.cwd, platform);
+  if (!target.ok) return { desc: null, tm: null };
+  const opened = openVerifiedRegularFile(target, fsImpl, platform);
+  if (!opened.ok) return { desc: null, tm: null };
+  try {
+    const offsetInfo = parseOptInt(toolInput.offset);
+    const limitInfo = parseOptInt(toolInput.limit);
+    const pagesInfo = parsePagesOption(toolInput.pages);
+    let desc = null;
+    if (opened.size <= MAX_HASH_BYTES) {
+      const sha256 = hashFdSha256(opened.fd, opened.size, fsImpl);
+      desc = buildReadDescriptor(opened.realTarget, offsetInfo, limitInfo, pagesInfo, sha256, platform);
+    }
+    let tm = null;
+    if (withTm) {
+      const pMod = platform === 'win32' ? path.win32 : path.posix;
+      const isBinary =
+        isBinaryExtension(target.absPath, platform) ||
+        hasNulByteInHead(opened.fd, opened.size, fsImpl);
+      const rangeTm = computeReadRangeTelemetry(offsetInfo, limitInfo);
+      tm = sanitizeTm({
+        fb: opened.size,
+        bin: isBinary ? 1 : 0,
+        ext: cleanTmExt(pMod.extname(target.absPath)),
+        bd: rangeTm.bounded,
+        sl: rangeTm.startLine,
+        el: rangeTm.endLine,
+        bo: -1,
+        sh: desc ? desc.shaShort : 'unhashed',
+        sub: isSubagentPayload(payload) ? 1 : 0,
+        tsMs: nowMs,
+      });
+    }
+    return { desc, tm };
   } finally {
     try { fsImpl.closeSync(opened.fd); } catch { /* ignore */ }
   }
 }
 
 function computeFallbackDescriptor(payload, fsImpl, platform) {
-  const toolInput = isObj(payload.tool_input) ? payload.tool_input : null;
-  const target = resolveTargetPath(toolInput, payload.cwd, platform);
-  if (!target.ok) return null;
-  const opened = openVerifiedRegularFile(target, fsImpl, platform);
-  if (!opened.ok) return null;
-  try {
-    if (opened.size > MAX_HASH_BYTES) return null;
-    const sha256 = hashFdSha256(opened.fd, opened.size, fsImpl);
-    const offsetInfo = parseOptInt(toolInput.offset);
-    const limitInfo = parseOptInt(toolInput.limit);
-    const pagesInfo = parsePagesOption(toolInput.pages);
-    return buildReadDescriptor(opened.realTarget, offsetInfo, limitInfo, pagesInfo, sha256, platform);
-  } finally {
-    try { fsImpl.closeSync(opened.fd); } catch { /* ignore */ }
-  }
+  return inspectFallbackRead(payload, fsImpl, platform, false).desc;
 }
 
 function isToolResponseError(payload) {
@@ -1412,7 +2040,7 @@ function isToolResponseError(payload) {
 function rollbackPendingRead(payload, opts = {}) {
   const fsImpl = opts.fs || fs;
   const platform = opts.platform || process.platform;
-  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const nowMs = resolveNowMs(opts);
 
   const stateInfo = resolveStateInfo(payload, opts);
   if (!stateInfo) return {};
@@ -1430,6 +2058,9 @@ function rollbackPendingRead(payload, opts = {}) {
     stateInfo,
     state => {
       let changed = pruneExpiredPendingInPlace(state.entries, nowMs);
+      if (pruneExpiredPendingTmInPlace(state.pendingTm, nowMs)) {
+        changed = true;
+      }
       let removedById = false;
 
       if (toolUseId) {
@@ -1440,12 +2071,20 @@ function rollbackPendingRead(payload, opts = {}) {
             removedById = true;
           }
         }
+        if (isObj(state.pendingTm) && Object.prototype.hasOwnProperty.call(state.pendingTm, toolUseId)) {
+          delete state.pendingTm[toolUseId];
+          changed = true;
+        }
       }
 
       if (!removedById) {
         const desc = getFallbackDesc();
         if (desc && state.entries[desc.key] && state.entries[desc.key].status === 'pending') {
           delete state.entries[desc.key];
+          changed = true;
+        }
+        if (!toolUseId && desc && isObj(state.pendingTm) && Object.prototype.hasOwnProperty.call(state.pendingTm, `key:${desc.key}`)) {
+          delete state.pendingTm[`key:${desc.key}`];
           changed = true;
         }
       }
@@ -1461,11 +2100,33 @@ function rollbackPendingRead(payload, opts = {}) {
 function handlePostRead(payload, opts = {}) {
   const fsImpl = opts.fs || fs;
   const platform = opts.platform || process.platform;
-  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const nowMs = resolveNowMs(opts);
   const isErr = isToolResponseError(payload);
+  const telemetryDir = resolveTelemetryDir(payload, opts);
+  const convId = telemetryDir ? makeClaudeConvId(payload) : '';
+  const wantTm = Boolean(telemetryDir && convId && !isErr);
+
+  let cachedInspection;
+  const getFallbackInspection = needTm => {
+    if (cachedInspection === undefined || (needTm && !cachedInspection.withTm)) {
+      const res = inspectFallbackRead(payload, fsImpl, platform, wantTm || needTm, nowMs);
+      cachedInspection = { ...res, withTm: wantTm || needTm };
+    }
+    return cachedInspection;
+  };
+  const getFallbackDesc = () => getFallbackInspection(wantTm).desc;
 
   const stateInfo = resolveStateInfo(payload, opts);
-  if (!stateInfo) return {};
+  if (!stateInfo) {
+    if (wantTm) {
+      const fb = getFallbackInspection(true);
+      const confirmFields = tmToConfirmFields(fb ? fb.tm : null);
+      if (confirmFields) {
+        emitTelemetry(telemetryDir, 'confirm_read', payload, opts, nowMs, confirmFields);
+      }
+    }
+    return {};
+  }
 
   const trSel = resolveTranscriptSelection(payload, platform, fsImpl);
 
@@ -1481,13 +2142,9 @@ function handlePostRead(payload, opts = {}) {
   const newestMarker = tail ? tail.compactMarker : '';
 
   const toolUseId = cleanToolUseId(payload.tool_use_id);
-  let cachedDesc;
-  const getFallbackDesc = () => {
-    if (cachedDesc === undefined) {
-      cachedDesc = computeFallbackDescriptor(payload, fsImpl, platform);
-    }
-    return cachedDesc;
-  };
+  let stashedTm = null;
+  let firedWorker135k = false;
+  let workerTokens = 0;
 
   const lockRes = mutateStateAtomic(
     stateInfo,
@@ -1508,11 +2165,19 @@ function handlePostRead(payload, opts = {}) {
               removedById = true;
             }
           }
+          if (isObj(state.pendingTm) && Object.prototype.hasOwnProperty.call(state.pendingTm, toolUseId)) {
+            delete state.pendingTm[toolUseId];
+            shouldSave = true;
+          }
         }
         if (!removedById) {
           const desc = getFallbackDesc();
           if (desc && state.entries[desc.key] && state.entries[desc.key].status === 'pending') {
             delete state.entries[desc.key];
+            shouldSave = true;
+          }
+          if (!toolUseId && desc && isObj(state.pendingTm) && Object.prototype.hasOwnProperty.call(state.pendingTm, `key:${desc.key}`)) {
+            delete state.pendingTm[`key:${desc.key}`];
             shouldSave = true;
           }
         }
@@ -1603,9 +2268,30 @@ function handlePostRead(payload, opts = {}) {
           evictSupersededGenerationsInPlace(state.entries, promotedKey);
           trimEntriesInPlace(state.entries, MAX_LEDGER_ENTRIES);
         }
+
+        if (isObj(state.pendingTm)) {
+          if (toolUseId && Object.prototype.hasOwnProperty.call(state.pendingTm, toolUseId)) {
+            const rawStashed = state.pendingTm[toolUseId];
+            delete state.pendingTm[toolUseId];
+            shouldSave = true;
+            if (!matchedPendingMismatch) {
+              stashedTm = rawStashed;
+            }
+          } else if (!toolUseId && promotedKey && Object.prototype.hasOwnProperty.call(state.pendingTm, `key:${promotedKey}`)) {
+            const rawStashed = state.pendingTm[`key:${promotedKey}`];
+            delete state.pendingTm[`key:${promotedKey}`];
+            shouldSave = true;
+            if (!matchedPendingMismatch) {
+              stashedTm = rawStashed;
+            }
+          }
+        }
       }
 
       if (pruneExpiredPendingInPlace(state.entries, nowMs)) {
+        shouldSave = true;
+      }
+      if (pruneExpiredPendingTmInPlace(state.pendingTm, nowMs)) {
         shouldSave = true;
       }
 
@@ -1619,6 +2305,8 @@ function handlePostRead(payload, opts = {}) {
         if (tokens >= SUBAGENT_HARD_TOKENS && !state.buckets.sub_135k) {
           state.buckets.sub_135k = true;
           shouldSave = true;
+          firedWorker135k = true;
+          workerTokens = tokens;
           message =
             `[token-governor] Subagent context is at ~${Math.round(tokens / 1000)}K tokens ` +
             `(stage-split threshold: 135K). Complete your current check without reading additional ` +
@@ -1632,9 +2320,33 @@ function handlePostRead(payload, opts = {}) {
     fsImpl
   );
 
+  if (wantTm) {
+    let tm = stashedTm;
+    if (!tm) {
+      const fb = getFallbackInspection(true);
+      tm = fb ? fb.tm : null;
+    }
+    const confirmFields = tmToConfirmFields(tm);
+    if (confirmFields) {
+      emitTelemetry(telemetryDir, 'confirm_read', payload, opts, nowMs, confirmFields);
+    }
+  }
+
   // Strict Write-Before-Inject safety: only emit PostToolUse notice for subagents after state persists.
   if (!trSel.isSubagent || !lockRes.saved || !lockRes.output) {
     return {};
+  }
+
+  if (firedWorker135k && telemetryDir && convId) {
+    emitTelemetry(
+      telemetryDir,
+      'worker_135k',
+      payload,
+      opts,
+      nowMs,
+      { ctxTokens: workerTokens, sub: 1 },
+      ''
+    );
   }
 
   return {
@@ -1671,6 +2383,7 @@ function handlePreCompact(payload, opts = {}) {
     state => {
       state.entries = {};
       state.buckets = {};
+      state.pendingTm = {};
       state.compactionCount = (state.compactionCount || 0) + 1;
       state.pendingPreCompact = true;
       if (tail && tail.compactMarker) {
@@ -1691,6 +2404,7 @@ function handleUserPromptSubmit(payload, opts = {}) {
 
   const fsImpl = opts.fs || fs;
   const platform = opts.platform || process.platform;
+  const nowMs = resolveNowMs(opts);
 
   const stateInfo = resolveStateInfo(payload, opts);
   if (!stateInfo) return {};
@@ -1708,6 +2422,7 @@ function handleUserPromptSubmit(payload, opts = {}) {
 
   const tokens = tail.tokens;
   const newestMarker = tail.compactMarker;
+  let firedEv = '';
 
   const lockRes = mutateStateAtomic(
     stateInfo,
@@ -1730,6 +2445,7 @@ function handleUserPromptSubmit(payload, opts = {}) {
             state.buckets.coord_80k = true;
             state.buckets.coord_135k = true;
             shouldSave = true;
+            firedEv = 'firewall_135k';
             message =
               `[token-governor] Context is at ~${Math.round(tokens / 1000)}K tokens ` +
               `(hard orchestrator threshold: 135K). Act strictly as an orchestrator: ` +
@@ -1742,6 +2458,7 @@ function handleUserPromptSubmit(payload, opts = {}) {
           if (!state.buckets.coord_80k) {
             state.buckets.coord_80k = true;
             shouldSave = true;
+            firedEv = 'firewall_80k';
             message =
               `[token-governor] Context is at ~${Math.round(tokens / 1000)}K tokens ` +
               `(delegation threshold: 80K). Keep only targeted spot-checks inline via bounded ` +
@@ -1761,6 +2478,21 @@ function handleUserPromptSubmit(payload, opts = {}) {
   // Strict Write-Before-Inject safety: never inject if state persistence failed.
   if (!lockRes.saved || !lockRes.output) {
     return {};
+  }
+
+  if (firedEv) {
+    const telemetryDir = resolveTelemetryDir(payload, opts);
+    if (telemetryDir) {
+      emitTelemetry(
+        telemetryDir,
+        firedEv,
+        payload,
+        opts,
+        nowMs,
+        { ctxTokens: tokens, sub: 0 },
+        ''
+      );
+    }
   }
 
   return {
@@ -1807,7 +2539,7 @@ function readStdinJson() {
 
 function runHook(argv, payload, opts = {}) {
   if (!isObj(payload)) return {};
-  const args = Array.isArray(argv) ? argv : [];
+  const args = Array.isArray(argv) ? argv : typeof argv === 'string' ? [argv] : [];
   if (args.includes('--session-start')) return handleSessionStart(payload, opts);
   if (args.includes('--pre-read')) return handlePreRead(payload, opts);
   if (args.includes('--post-read')) return handlePostRead(payload, opts);
@@ -1845,4 +2577,14 @@ module.exports = {
   resolveTargetPath,
   resolveStateInfo,
   scanTranscriptTail,
+  resolveSafeProjectIdentity,
+  normalizeClaudeWorkspace,
+  resolveTelemetryDir,
+  isTmpTestPayload,
+  makeClaudeConvId,
+  isTelemetryDisabled,
+  appendTelemetryEvent,
+  serializeTelemetryLine,
+  normalizeComparePath,
+  isRealPathInside,
 };

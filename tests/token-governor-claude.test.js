@@ -4307,3 +4307,632 @@ test('29. run-hook.sh pre-resolves external node and blocks workspace, CLAUDE_PR
     assert.equal(fs.existsSync(markerFile), false, '29f: decoy must NOT execute');
   }
 });
+
+test('30. normalizeClaudeWorkspace and resolveSafeProjectIdentity match Antigravity parity and reject system/temp/.claude paths', t => {
+  const tgAgy = require(path.join(AGY_PLUGIN_DIR, 'scripts', 'token-governor.js'));
+  const fx = makeFixture(t);
+
+  const repoDir = path.join(fx.root, 'demo-repo');
+  const nestedDir = path.join(repoDir, 'src', 'nested');
+  const worktreeDir = path.join(repoDir, '.claude', 'worktrees', 'feat-telemetry', 'src');
+  const plainDir = path.join(fx.root, 'plain-dir');
+  fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+  fs.mkdirSync(nestedDir, { recursive: true });
+  fs.mkdirSync(worktreeDir, { recursive: true });
+  fs.mkdirSync(plainDir, { recursive: true });
+
+  assert.equal(tgc.normalizeClaudeWorkspace(repoDir), path.resolve(repoDir));
+  assert.equal(tgc.normalizeClaudeWorkspace(nestedDir), path.resolve(repoDir));
+  assert.equal(tgc.normalizeClaudeWorkspace(worktreeDir), path.resolve(repoDir));
+  assert.equal(tgc.normalizeClaudeWorkspace(plainDir), path.resolve(plainDir));
+
+  // Verify exact projId/projName parity on non-system, non-tmp synthetic workspace (works on Windows where os.tmpdir includes AppData)
+  const synRepo = '/opt/mock-work/demo-repo';
+  const synNested = '/opt/mock-work/demo-repo/src/nested';
+  const synWorktree = '/opt/mock-work/demo-repo/.claude/worktrees/feat-telemetry/src';
+  const synPlain = '/opt/mock-work/plain-dir';
+  const mockDirStat = { isSymbolicLink: () => false, isDirectory: () => true, isFile: () => false };
+  const mockFs = {
+    lstatSync(p) {
+      if (p === synRepo || p === `${synRepo}/.git` || p === synPlain) return mockDirStat;
+      const err = new Error('ENOENT');
+      err.code = 'ENOENT';
+      throw err;
+    },
+    realpathSync(p) { return p; },
+  };
+  mockFs.realpathSync.native = p => p;
+  const synOpts = { platform: 'linux', fs: mockFs, homedir: '/home/dev', tmpdir: '/tmp' };
+
+  const agyRepoId = tgAgy.resolveSafeProjectIdentity(synRepo, synOpts);
+  const clRepoId = tgc.resolveSafeProjectIdentity(tgc.normalizeClaudeWorkspace(synRepo, synOpts), synOpts);
+  const clNestedId = tgc.resolveSafeProjectIdentity(tgc.normalizeClaudeWorkspace(synNested, synOpts), synOpts);
+  const clWorktreeId = tgc.resolveSafeProjectIdentity(tgc.normalizeClaudeWorkspace(synWorktree, synOpts), synOpts);
+  const agyPlainId = tgAgy.resolveSafeProjectIdentity(synPlain, synOpts);
+  const clPlainId = tgc.resolveSafeProjectIdentity(tgc.normalizeClaudeWorkspace(synPlain, synOpts), synOpts);
+
+  assert.notEqual(agyRepoId.projId, 'unassigned');
+  assert.equal(agyRepoId.projName, 'demo-repo');
+  assert.deepEqual(clRepoId, agyRepoId, 'repo root projId/projName matches Antigravity');
+  assert.deepEqual(clNestedId, agyRepoId, 'nested subdir projId/projName matches Antigravity');
+  assert.deepEqual(clWorktreeId, agyRepoId, '.claude/worktrees/<slug> projId/projName matches Antigravity');
+  assert.deepEqual(clPlainId, agyPlainId, 'non-git safe dir matches Antigravity');
+
+  // Also verify live parity on REPO_ROOT without custom tmpdir when repo is outside os.tmpdir
+  const agyLive = tgAgy.resolveSafeProjectIdentity(REPO_ROOT);
+  const clLive = tgc.resolveSafeProjectIdentity(tgc.normalizeClaudeWorkspace(path.join(REPO_ROOT, '.claude', 'worktrees', 'wt-check', 'tests')));
+  assert.deepEqual(clLive, agyLive, 'real repo worktree matches Antigravity identity');
+
+  // Home dir, temp dir, AppData, and /.claude/ internal dirs -> UNASSIGNED
+  const UNASSIGNED = { projId: 'unassigned', projName: 'General / No Workspace' };
+  assert.deepEqual(tgc.resolveSafeProjectIdentity(os.homedir()), UNASSIGNED, 'home dir -> UNASSIGNED');
+  assert.deepEqual(tgc.resolveSafeProjectIdentity(os.tmpdir()), UNASSIGNED, 'temp dir -> UNASSIGNED');
+  assert.deepEqual(tgc.resolveSafeProjectIdentity(fx.ws), UNASSIGNED, 'temp subdir -> UNASSIGNED');
+
+  const appDataPath = process.platform === 'win32'
+    ? 'D:\\MockHome\\AppData\\Roaming\\app'
+    : '/mock/AppData/Roaming/app';
+  const claudeInternalPath = process.platform === 'win32'
+    ? 'D:\\MockHome\\.claude\\projects\\internal'
+    : '/mock/.claude/projects/internal';
+  assert.deepEqual(tgc.resolveSafeProjectIdentity(appDataPath), UNASSIGNED, 'AppData -> UNASSIGNED');
+  assert.deepEqual(tgc.resolveSafeProjectIdentity(claudeInternalPath), UNASSIGNED, '/.claude/ internal dir -> UNASSIGNED');
+});
+
+test('31. makeClaudeConvId, isTmpTestPayload, and resolveTelemetryDir opt-out/override/tmp suppression', t => {
+  const fx = makeFixture(t);
+
+  // makeClaudeConvId
+  assert.equal(tgc.makeClaudeConvId({ session_id: 'sess-abc-123' }), 'sess-abc-123');
+  assert.equal(tgc.makeClaudeConvId({ session_id: 'sess-abc-123', agent_id: 'w42' }), 'sess-abc-123--agent-w42');
+  assert.equal(tgc.makeClaudeConvId({}), '');
+  assert.equal(tgc.makeClaudeConvId({ session_id: '' }), '');
+  assert.equal(tgc.makeClaudeConvId({ session_id: '..' }), '');
+  assert.equal(tgc.makeClaudeConvId({ session_id: 'bad/session' }), '');
+  assert.equal(tgc.makeClaudeConvId({ session_id: 'has space' }), '');
+  const longSess = 's'.repeat(122);
+  assert.equal(tgc.makeClaudeConvId({ session_id: longSess, agent_id: 'sub1' }), 'agent-sub1');
+
+  // isTmpTestPayload
+  assert.equal(tgc.isTmpTestPayload({ cwd: fx.ws }), true, 'tmpdir cwd detected');
+  assert.equal(tgc.isTmpTestPayload({ transcript_path: fx.transcriptPath }), true, 'tmpdir transcript_path detected');
+  assert.equal(tgc.isTmpTestPayload({ tool_input: { file_path: path.join(fx.ws, 'a.js') } }), true, 'tmpdir file_path detected');
+  const safeNonTmp = process.platform === 'win32' ? 'D:\\MockProjects\\repo-alpha' : '/opt/mock-projects/repo-alpha';
+  assert.equal(tgc.isTmpTestPayload({ cwd: safeNonTmp, transcript_path: path.join(safeNonTmp, 's.jsonl') }), false);
+
+  // resolveTelemetryDir env controls
+  const prevTel = process.env.TOKEN_GOVERNOR_TELEMETRY;
+  const prevDir = process.env.TOKEN_GOVERNOR_TELEMETRY_DIR;
+  try {
+    const nonTmpPayload = { cwd: safeNonTmp };
+    const customDir = path.join(fx.root, 'env-tel-dir');
+    const depsDir = path.join(fx.root, 'deps-tel-dir');
+
+    for (const offVal of ['0', 'false', 'off', 'OFF']) {
+      process.env.TOKEN_GOVERNOR_TELEMETRY = offVal;
+      process.env.TOKEN_GOVERNOR_TELEMETRY_DIR = customDir;
+      assert.equal(tgc.resolveTelemetryDir(nonTmpPayload, { telemetryDir: depsDir }), '', `TOKEN_GOVERNOR_TELEMETRY=${offVal} disables telemetry`);
+    }
+
+    delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+    process.env.TOKEN_GOVERNOR_TELEMETRY_DIR = customDir;
+    assert.equal(tgc.resolveTelemetryDir(nonTmpPayload), customDir, 'TOKEN_GOVERNOR_TELEMETRY_DIR overrides default');
+    assert.equal(tgc.resolveTelemetryDir(nonTmpPayload, { telemetryDir: depsDir }), depsDir, 'deps.telemetryDir overrides env dir');
+
+    delete process.env.TOKEN_GOVERNOR_TELEMETRY_DIR;
+    assert.equal(tgc.resolveTelemetryDir({ cwd: fx.ws }), '', 'tmpdir payload suppresses default live telemetry dir');
+    assert.equal(
+      tgc.resolveTelemetryDir(nonTmpPayload),
+      path.join(os.homedir(), '.gemini', 'token-governor-telemetry'),
+      'non-tmp payload resolves default ~/.gemini/token-governor-telemetry',
+    );
+  } finally {
+    if (prevTel === undefined) delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+    else process.env.TOKEN_GOVERNOR_TELEMETRY = prevTel;
+    if (prevDir === undefined) delete process.env.TOKEN_GOVERNOR_TELEMETRY_DIR;
+    else process.env.TOKEN_GOVERNOR_TELEMETRY_DIR = prevDir;
+  }
+});
+
+test('32. runHook fail-open telemetry emission for deny_range, confirm_read (normal, >5MB, binary, fallback), and deny_dup', t => {
+  const fx = makeFixture(t);
+  const telDir = path.join(fx.root, 'telemetry');
+  const sentinelTmp = process.platform === 'win32' ? 'Z:\\__tgc_no_tmp__' : '/__tgc_no_tmp__';
+  const nowMs = Date.UTC(2026, 11, 16, 12, 0, 0);
+  const evFile = path.join(telDir, 'events-2026-12.jsonl');
+  const readEvents = () => fs.existsSync(evFile)
+    ? fs.readFileSync(evFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+    : [];
+
+  const prevTel = process.env.TOKEN_GOVERNOR_TELEMETRY;
+  try {
+    delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+
+    const large = buildLinesText(40000);
+    const largePath = path.join(fx.ws, 'large.txt');
+    fs.writeFileSync(largePath, large.content, 'utf8');
+
+    const baseOpts = { stateDir: fx.customStateDir, telemetryDir: telDir, nowMs, tmpdir: sentinelTmp };
+    const expectedIdent = tgc.resolveSafeProjectIdentity(tgc.normalizeClaudeWorkspace(REPO_ROOT), { tmpdir: sentinelTmp });
+
+    // 32a. deny_range on large text file without limit
+    const denyRangeOut = tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-tel-32',
+        tool_use_id: 'tu_deny_range',
+        cwd: REPO_ROOT,
+        transcript_path: fx.transcriptPath,
+        tool_input: { file_path: largePath },
+      },
+      baseOpts
+    );
+    assertPreReadDeny(denyRangeOut, '32a deny_range');
+    let evs = readEvents();
+    assert.equal(evs.length, 1);
+    assert.equal(evs[0].v, 1);
+    assert.equal(evs[0].ev, 'deny_range');
+    assert.equal(evs[0].fullBytes, large.byteLength);
+    assert.equal(evs[0].bin, 0);
+    assert.equal(evs[0].lineCount, large.lineCount);
+    assert.equal(evs[0].maxSpan, 600);
+    assert.equal(evs[0].ext, '.txt');
+    assert.equal(evs[0].projId, expectedIdent.projId);
+    assert.equal(evs[0].projName, expectedIdent.projName);
+    assert.equal(evs[0].convId, 'sess-tel-32');
+    assert.equal(evs[0].callId, 'tu_deny_range');
+    assert.equal(evs[0].stepIdx, null);
+    assert.equal(evs[0].sub, 0);
+
+    // 32b. confirm_read via pendingTm on normal bounded read
+    const preBounded = tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-tel-32',
+        tool_use_id: 'tu_bounded_1',
+        cwd: fx.ws,
+        transcript_path: fx.transcriptPath,
+        tool_input: { file_path: largePath, offset: 1, limit: 100 },
+      },
+      baseOpts
+    );
+    assertPassThrough(preBounded, '32b pre-read bounded');
+    const postBounded = tgc.runHook(
+      ['--post-read'],
+      {
+        session_id: 'sess-tel-32',
+        tool_use_id: 'tu_bounded_1',
+        cwd: fx.ws,
+        transcript_path: fx.transcriptPath,
+        tool_input: { file_path: largePath, offset: 1, limit: 100 },
+        tool_response: { content: 'ok' },
+      },
+      baseOpts
+    );
+    assertPassThrough(postBounded, '32b post-read bounded');
+    evs = readEvents();
+    assert.equal(evs.length, 2);
+    assert.equal(evs[1].ev, 'confirm_read');
+    assert.equal(evs[1].callId, 'tu_bounded_1');
+    assert.equal(evs[1].fullBytes, large.byteLength);
+    assert.equal(evs[1].bin, 0);
+    assert.equal(evs[1].ext, '.txt');
+    assert.equal(evs[1].bounded, 1);
+    assert.equal(evs[1].startLine, 1);
+    assert.equal(evs[1].endLine, 100);
+    assert.equal(evs[1].byteOff, -1);
+    assert.equal(evs[1].sub, 0);
+    assert.match(evs[1].shaId, /^[0-9a-f]{8}$/);
+
+    // 32c. deny_dup (confirmed)
+    const dupConfirmed = tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-tel-32',
+        tool_use_id: 'tu_dup_confirmed',
+        cwd: fx.ws,
+        transcript_path: fx.transcriptPath,
+        tool_input: { file_path: largePath, offset: 1, limit: 100 },
+      },
+      baseOpts
+    );
+    assertPreReadDeny(dupConfirmed, '32c deny_dup confirmed');
+    evs = readEvents();
+    assert.equal(evs.length, 3);
+    assert.equal(evs[2].ev, 'deny_dup');
+    assert.equal(evs[2].callId, 'tu_dup_confirmed');
+    assert.equal(evs[2].shaId, evs[1].shaId);
+    assert.equal(evs[2].matchedStepIdx, null);
+    assert.equal(evs[2].byteOff, -1);
+    assert.equal(evs[2].fullBytes, large.byteLength);
+
+    // 32d. deny_dup (in-flight)
+    assertPassThrough(
+      tgc.runHook(
+        ['--pre-read'],
+        {
+          session_id: 'sess-tel-32',
+          tool_use_id: 'tu_flight_1',
+          cwd: fx.ws,
+          transcript_path: fx.transcriptPath,
+          tool_input: { file_path: largePath, offset: 101, limit: 50 },
+        },
+        baseOpts
+      )
+    );
+    const dupInFlight = tgc.runHook(
+      ['--pre-read'],
+      {
+        session_id: 'sess-tel-32',
+        tool_use_id: 'tu_flight_dup',
+        cwd: fx.ws,
+        transcript_path: fx.transcriptPath,
+        tool_input: { file_path: largePath, offset: 101, limit: 50 },
+      },
+      baseOpts
+    );
+    assertPreReadDeny(dupInFlight, '32d deny_dup in-flight');
+    evs = readEvents();
+    assert.equal(evs.length, 4);
+    assert.equal(evs[3].ev, 'deny_dup');
+    assert.equal(evs[3].callId, 'tu_flight_dup');
+    assert.equal(evs[3].matchedStepIdx, null);
+    assert.equal(evs[3].byteOff, -1);
+    assert.match(evs[3].shaId, /^[0-9a-f]{8}$/);
+
+    // 32e. confirm_read via pendingTm on >5 MB binary read + binary .png read
+    const hugeBinPath = path.join(fx.ws, 'huge.bin');
+    const hugeBuf = Buffer.alloc(5 * 1024 * 1024 + 64, 0);
+    fs.writeFileSync(hugeBinPath, hugeBuf);
+    assertPassThrough(
+      tgc.runHook(
+        ['--pre-read'],
+        {
+          session_id: 'sess-tel-32',
+          tool_use_id: 'tu_huge_bin',
+          cwd: fx.ws,
+          transcript_path: fx.transcriptPath,
+          tool_input: { file_path: hugeBinPath },
+        },
+        baseOpts
+      )
+    );
+    assertPassThrough(
+      tgc.runHook(
+        ['--post-read'],
+        {
+          session_id: 'sess-tel-32',
+          tool_use_id: 'tu_huge_bin',
+          cwd: fx.ws,
+          transcript_path: fx.transcriptPath,
+          tool_input: { file_path: hugeBinPath },
+          tool_response: { content: 'binary' },
+        },
+        baseOpts
+      )
+    );
+    evs = readEvents();
+    assert.equal(evs.length, 5);
+    assert.equal(evs[4].ev, 'confirm_read');
+    assert.equal(evs[4].callId, 'tu_huge_bin');
+    assert.equal(evs[4].fullBytes, hugeBuf.length);
+    assert.equal(evs[4].bin, 1);
+    assert.equal(evs[4].ext, '.bin');
+    assert.equal(evs[4].shaId, 'unhashed');
+
+    // 32f. Fallback confirm_read when --post-read runs WITHOUT prior --pre-read
+    const smallPath = path.join(fx.ws, 'fallback.js');
+    fs.writeFileSync(smallPath, 'const z = 42;\n', 'utf8');
+    assertPassThrough(
+      tgc.runHook(
+        ['--post-read'],
+        {
+          session_id: 'sess-tel-32',
+          tool_use_id: 'tu_fallback_only',
+          cwd: fx.ws,
+          transcript_path: fx.transcriptPath,
+          tool_input: { file_path: smallPath },
+          tool_response: { content: 'const z = 42;\n' },
+        },
+        baseOpts
+      )
+    );
+    evs = readEvents();
+    assert.equal(evs.length, 6);
+    assert.equal(evs[5].ev, 'confirm_read');
+    assert.equal(evs[5].callId, 'tu_fallback_only');
+    assert.equal(evs[5].fullBytes, Buffer.byteLength('const z = 42;\n'));
+    assert.equal(evs[5].bin, 0);
+    assert.equal(evs[5].ext, '.js');
+    assert.match(evs[5].shaId, /^[0-9a-f]{8}$/);
+  } finally {
+    if (prevTel === undefined) delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+    else process.env.TOKEN_GOVERNOR_TELEMETRY = prevTel;
+  }
+});
+
+test('33. firewall_80k, firewall_135k, and worker_135k telemetry obey strict Write-Before-Inject gating', t => {
+  const fx = makeFixture(t);
+  const telDir = path.join(fx.root, 'tel-fw');
+  const nowMs = Date.UTC(2026, 11, 16, 13, 0, 0);
+  const evFile = path.join(telDir, 'events-2026-12.jsonl');
+  const readEvents = () => fs.existsSync(evFile)
+    ? fs.readFileSync(evFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+    : [];
+
+  const prevTel = process.env.TOKEN_GOVERNOR_TELEMETRY;
+  try {
+    delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+    const baseOpts = { stateDir: fx.customStateDir, telemetryDir: telDir, nowMs };
+
+    // 33a. Coordinator 80K -> firewall_80k emitted once with callId: '', sub: 0
+    const coordTranscript = path.join(fx.transcriptDir, 'sess-fw.jsonl');
+    fs.writeFileSync(
+      coordTranscript,
+      JSON.stringify({
+        type: 'assistant',
+        isSidechain: false,
+        message: { id: 'fw_85k', usage: { input_tokens: 5000, cache_creation_input_tokens: 0, cache_read_input_tokens: 80000, output_tokens: 0 } },
+      }) + '\n',
+      'utf8'
+    );
+    const out80 = tgc.runHook(
+      ['--user-prompt'],
+      { session_id: 'sess-fw', cwd: fx.ws, transcript_path: coordTranscript },
+      baseOpts
+    );
+    assertUserPromptNotice(out80, '33a 80K notice');
+    // Repeat at 85K must not re-fire
+    assertPassThrough(
+      tgc.runHook(['--user-prompt'], { session_id: 'sess-fw', cwd: fx.ws, transcript_path: coordTranscript }, baseOpts)
+    );
+    let evs = readEvents();
+    assert.equal(evs.length, 1);
+    assert.equal(evs[0].ev, 'firewall_80k');
+    assert.equal(evs[0].callId, '');
+    assert.equal(evs[0].ctxTokens, 85000);
+    assert.equal(evs[0].sub, 0);
+    assert.equal(evs[0].convId, 'sess-fw');
+
+    // 33b. Coordinator 135K -> firewall_135k emitted once
+    fs.appendFileSync(
+      coordTranscript,
+      JSON.stringify({
+        type: 'assistant',
+        isSidechain: false,
+        message: { id: 'fw_140k', usage: { input_tokens: 10000, cache_creation_input_tokens: 0, cache_read_input_tokens: 130000, output_tokens: 0 } },
+      }) + '\n',
+      'utf8'
+    );
+    const out135 = tgc.runHook(
+      ['--user-prompt'],
+      { session_id: 'sess-fw', cwd: fx.ws, transcript_path: coordTranscript },
+      baseOpts
+    );
+    assertUserPromptNotice(out135, '33b 135K notice');
+    evs = readEvents();
+    assert.equal(evs.length, 2);
+    assert.equal(evs[1].ev, 'firewall_135k');
+    assert.equal(evs[1].callId, '');
+    assert.equal(evs[1].ctxTokens, 140000);
+    assert.equal(evs[1].sub, 0);
+
+    // 33c. Subagent 135K on --post-read -> worker_135k with callId: '', sub: 1, convId: sess-fw--agent-w1
+    const subDir = path.join(fx.transcriptDir, 'sess-fw', 'subagents');
+    fs.mkdirSync(subDir, { recursive: true });
+    const subTranscript = path.join(subDir, 'agent-w1.jsonl');
+    fs.writeFileSync(
+      subTranscript,
+      JSON.stringify({
+        type: 'assistant',
+        isSidechain: true,
+        agentId: 'w1',
+        message: { id: 'sub_142k', usage: { input_tokens: 2000, cache_creation_input_tokens: 0, cache_read_input_tokens: 140000, output_tokens: 0 } },
+      }) + '\n',
+      'utf8'
+    );
+    const subReadFile = path.join(fx.ws, 'sub-file.js');
+    fs.writeFileSync(subReadFile, 'module.exports = 7;\n', 'utf8');
+    const outWorker = tgc.runHook(
+      ['--post-read'],
+      {
+        session_id: 'sess-fw',
+        agent_id: 'w1',
+        tool_use_id: 'tu_worker_r1',
+        cwd: fx.ws,
+        transcript_path: coordTranscript,
+        agent_transcript_path: subTranscript,
+        tool_input: { file_path: subReadFile },
+        tool_response: { content: 'module.exports = 7;\n' },
+      },
+      baseOpts
+    );
+    assertPostToolNotice(outWorker, '33c worker 135K notice');
+    evs = readEvents();
+    const wEvs = evs.filter(e => e.ev === 'worker_135k');
+    assert.equal(wEvs.length, 1);
+    assert.equal(wEvs[0].callId, '');
+    assert.equal(wEvs[0].ctxTokens, 142000);
+    assert.equal(wEvs[0].sub, 1);
+    assert.equal(wEvs[0].convId, 'sess-fw--agent-w1');
+
+    // 33d. Write-Before-Inject failure (lock fails) emits ZERO firewall_80k / firewall_135k / worker_135k telemetry
+    const telLockedDir = path.join(fx.root, 'tel-lock-fail');
+    const lockFailFs = {
+      ...fs,
+      openSync(p, ...rest) {
+        if (String(p).endsWith('.lock')) {
+          const err = new Error('EIO');
+          err.code = 'EIO';
+          throw err;
+        }
+        return fs.openSync(p, ...rest);
+      },
+    };
+    const lockFailOpts = { stateDir: path.join(fx.root, 'state-lock-fail'), telemetryDir: telLockedDir, nowMs, fs: lockFailFs };
+    assertPassThrough(
+      tgc.runHook(['--user-prompt'], { session_id: 'sess-lock-fail', cwd: fx.ws, transcript_path: coordTranscript }, lockFailOpts),
+      '33d coordinator lock failure suppresses injection'
+    );
+    assertPassThrough(
+      tgc.runHook(
+        ['--post-read'],
+        {
+          session_id: 'sess-lock-fail',
+          agent_id: 'w2',
+          tool_use_id: 'tu_lock_sub',
+          cwd: fx.ws,
+          transcript_path: coordTranscript,
+          agent_transcript_path: subTranscript,
+          tool_input: { file_path: subReadFile },
+          tool_response: { is_error: true, error: 'ignored' },
+        },
+        lockFailOpts
+      ),
+      '33d subagent lock failure suppresses injection'
+    );
+    const lockedFile = path.join(telLockedDir, 'events-2026-12.jsonl');
+    const lockedEvs = fs.existsSync(lockedFile)
+      ? fs.readFileSync(lockedFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+      : [];
+    assert.equal(
+      lockedEvs.filter(e => e.ev === 'firewall_80k' || e.ev === 'firewall_135k' || e.ev === 'worker_135k').length,
+      0,
+      'zero milestone telemetry emitted when state lock fails'
+    );
+  } finally {
+    if (prevTel === undefined) delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+    else process.env.TOKEN_GOVERNOR_TELEMETRY = prevTel;
+  }
+});
+
+test('34. Non-emitting paths, pendingTm cleanup on failure/pre-compact, and fail-open telemetry dir safety', t => {
+  const fx = makeFixture(t);
+  const telDir = path.join(fx.root, 'tel-noop');
+  const nowMs = Date.UTC(2026, 11, 16, 14, 0, 0);
+  const evFile = path.join(telDir, 'events-2026-12.jsonl');
+
+  const prevTel = process.env.TOKEN_GOVERNOR_TELEMETRY;
+  try {
+    delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+    const baseOpts = { stateDir: fx.customStateDir, telemetryDir: telDir, nowMs };
+    const sampleFile = path.join(fx.ws, 'sample.js');
+    fs.writeFileSync(sampleFile, 'export const a = 1;\n', 'utf8');
+    const pdfFile = path.join(fx.ws, 'doc.pdf');
+    fs.writeFileSync(pdfFile, '%PDF-1.4\n', 'utf8');
+
+    // 34a. Non-emitting hooks: --session-start, --pre-compact, --post-read-failure, invalid PDF pages, missing session_id
+    tgc.runHook(['--session-start'], { session_id: 'sess-noop', cwd: fx.ws }, baseOpts);
+    const invalidPagesOut = tgc.runHook(
+      ['--pre-read'],
+      { session_id: 'sess-noop', tool_use_id: 'tu_pdf_bad', cwd: fx.ws, transcript_path: fx.transcriptPath, tool_input: { file_path: pdfFile, pages: '0-2' } },
+      baseOpts
+    );
+    assertPreReadDeny(invalidPagesOut, '34a invalid PDF pages denied without telemetry');
+
+    const large = buildLinesText(35000);
+    const largePath = path.join(fx.ws, 'no-sess-large.txt');
+    fs.writeFileSync(largePath, large.content, 'utf8');
+    const noSessDeny = tgc.runHook(
+      ['--pre-read'],
+      { tool_use_id: 'tu_no_sess', cwd: fx.ws, tool_input: { file_path: largePath } },
+      baseOpts
+    );
+    assertPreReadDeny(noSessDeny, '34a missing session_id still enforces deny_range without telemetry');
+
+    // Stage pendingTm via --pre-read, then verify --post-read-failure clears pendingTm with zero telemetry
+    assertPassThrough(
+      tgc.runHook(
+        ['--pre-read'],
+        { session_id: 'sess-noop', tool_use_id: 'tu_fail_clean', cwd: fx.ws, transcript_path: fx.transcriptPath, tool_input: { file_path: sampleFile } },
+        baseOpts
+      )
+    );
+    const stateInfo = tgc.resolveStateInfo({ session_id: 'sess-noop', transcript_path: fx.transcriptPath }, baseOpts);
+    const stateBeforeFail = JSON.parse(fs.readFileSync(stateInfo.statePath, 'utf8'));
+    assert.ok(stateBeforeFail.pendingTm && stateBeforeFail.pendingTm.tu_fail_clean, 'pendingTm staged before failure');
+
+    assertPassThrough(
+      tgc.runHook(
+        ['--post-read-failure'],
+        { session_id: 'sess-noop', tool_use_id: 'tu_fail_clean', cwd: fx.ws, transcript_path: fx.transcriptPath, tool_input: { file_path: sampleFile } },
+        baseOpts
+      )
+    );
+    const stateAfterFail = JSON.parse(fs.readFileSync(stateInfo.statePath, 'utf8'));
+    assert.equal(stateAfterFail.pendingTm.tu_fail_clean, undefined, '--post-read-failure clears pendingTm entry');
+
+    // Stage another pendingTm, then verify --pre-compact clears pendingTm to {} with zero telemetry
+    assertPassThrough(
+      tgc.runHook(
+        ['--pre-read'],
+        { session_id: 'sess-noop', tool_use_id: 'tu_compact_clean', cwd: fx.ws, transcript_path: fx.transcriptPath, tool_input: { file_path: sampleFile } },
+        baseOpts
+      )
+    );
+    assertPassThrough(
+      tgc.runHook(
+        ['--pre-compact'],
+        { session_id: 'sess-noop', cwd: fx.ws, transcript_path: fx.transcriptPath },
+        baseOpts
+      )
+    );
+    const stateAfterCompact = JSON.parse(fs.readFileSync(stateInfo.statePath, 'utf8'));
+    assert.deepEqual(stateAfterCompact.pendingTm, {}, '--pre-compact clears pendingTm');
+    assert.equal(fs.existsSync(evFile), false, 'non-emitting paths produce zero telemetry lines');
+
+    // 34b. Fail-open safety when telemetryDir is a regular file or symlink/junction
+    const regularFileTel = path.join(fx.root, 'tel-is-a-file');
+    fs.writeFileSync(regularFileTel, 'keep-me-intact', 'utf8');
+    const denyWithFileTel = tgc.runHook(
+      ['--pre-read'],
+      { session_id: 'sess-failopen-file', tool_use_id: 'tu_fo_1', cwd: fx.ws, transcript_path: fx.transcriptPath, tool_input: { file_path: largePath } },
+      { stateDir: fx.customStateDir, telemetryDir: regularFileTel, nowMs }
+    );
+    assertPreReadDeny(denyWithFileTel, '34b regular-file telemetryDir fails open cleanly');
+    assert.equal(fs.readFileSync(regularFileTel, 'utf8'), 'keep-me-intact', 'regular file untouched');
+
+    const outsideTarget = path.join(fx.outside, 'sym-tel-target');
+    fs.mkdirSync(outsideTarget, { recursive: true });
+    const symTelDir = path.join(fx.root, 'tel-symlink');
+    let createdSym = true;
+    try {
+      fs.symlinkSync(outsideTarget, symTelDir, process.platform === 'win32' ? 'junction' : 'dir');
+    } catch { createdSym = false; }
+    if (createdSym) {
+      const denyWithSymTel = tgc.runHook(
+        ['--pre-read'],
+        { session_id: 'sess-failopen-sym', tool_use_id: 'tu_fo_2', cwd: fx.ws, transcript_path: fx.transcriptPath, tool_input: { file_path: largePath } },
+        { stateDir: fx.customStateDir, telemetryDir: symTelDir, nowMs }
+      );
+      assertPreReadDeny(denyWithSymTel, '34b symlink telemetryDir fails open cleanly');
+      assert.deepEqual(fs.readdirSync(outsideTarget), [], 'symlinked telemetryDir writes nothing outside');
+    }
+  } finally {
+    if (prevTel === undefined) delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+    else process.env.TOKEN_GOVERNOR_TELEMETRY = prevTel;
+  }
+});
+
+test('35. makeClaudeConvId strips leading agent- (parity with savings-engine) and normalizeClaudeWorkspace resolves .. before strip', t => {
+  const engine = require(path.join(REPO_ROOT, 'dashboard', 'savings-engine.js'));
+  const sess = 'sess-parity-01';
+  for (const raw of ['agent-abc123', 'AGENT-abc123', 'abc123']) {
+    const id = tgc.makeClaudeConvId({ session_id: sess, agent_id: raw });
+    assert.equal(id, `${sess}--agent-abc123`, `agent_id ${raw} -> single agent- prefix`);
+    assert.equal(id, engine.makeClaudeSubagentConvId(sess, raw), `hook id matches savings-engine for ${raw}`);
+  }
+  assert.equal(tgc.makeClaudeConvId({ session_id: sess }), sess, 'main session id unchanged');
+
+  const fx = makeFixture(t);
+  const root = fs.realpathSync(fx.root);
+  const repoDir = path.join(root, 'trav-repo');
+  const plainDir = path.join(root, 'plain-trav');
+  fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, '.claude', 'worktrees', 'feat-x'), { recursive: true });
+  fs.mkdirSync(plainDir, { recursive: true });
+  const sep = path.sep;
+  const traversal = [repoDir, '.claude', 'worktrees', 'feat-x', '..', '..', '..', '..', 'plain-trav'].join(sep);
+  assert.equal(tgc.normalizeClaudeWorkspace(traversal), path.resolve(plainDir), '.. resolved before worktree strip');
+  assert.notEqual(tgc.normalizeClaudeWorkspace(traversal), path.resolve(repoDir));
+});
