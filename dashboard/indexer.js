@@ -24,6 +24,12 @@ const SWEEP_MS = 15000;
 const DEBOUNCE_MS = 50;
 const ACTIVE_WINDOW_MS = 2 * 60 * 60 * 1000;
 const BACKFILL_YIELD_EVERY = 25;
+const INITIAL_BACKFILL_BYTES = 64 * 1024 * 1024;
+const BG_BATCH_BYTES = 8 * 1024 * 1024;
+const BG_BATCH_FILES = 10;
+const BG_NOTIFY_MS = 500;
+const BG_NOTIFY_FILES = 20;
+const MAX_PENDING_CLAUDE_CALLS = 1024;
 const MAX_TELEMETRY_PER_CONV = 5000;
 const MAX_DIR_CACHE = 4096;
 const MAX_PATH_CHARS = 4096;
@@ -31,6 +37,19 @@ const CONV_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const TELEMETRY_FILE_RE = /^events-\d{4}-\d{2}\.jsonl$/;
 const TRANSCRIPT_REL = ['.system_generated', 'logs', 'transcript_full.jsonl'];
 const WIN_DOS_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])$/i;
+const CLAUDE_WORKTREE_RE = /[\\/]\.claude[\\/]worktrees[\\/][^\\/]+(?:[\\/].*)?$/i;
+const MAX_DENIAL_TEXT_CHARS = 2048;
+
+const BUF_TYPE_ASSISTANT_1 = Buffer.from('"type":"assistant"');
+const BUF_TYPE_ASSISTANT_2 = Buffer.from('"type": "assistant"');
+const BUF_TYPE_USER_1 = Buffer.from('"type":"user"');
+const BUF_TYPE_USER_2 = Buffer.from('"type": "user"');
+const BUF_COMPACT_BOUNDARY = Buffer.from('"compact_boundary"');
+const BUF_TG_NOTICE = Buffer.from('[token-governor]');
+const BUF_SKIP_API_BLOB = Buffer.from('"type":"api-request');
+const BUF_SKIP_DATA_FLOW = Buffer.from('"type":"data-flow');
+const BUF_SKIP_FILE_HIST = Buffer.from('"type":"file-history');
+const BUF_SKIP_PROGRESS = Buffer.from('"type":"progress"');
 
 function checkWin32BodySegments(body) {
   if (typeof body !== 'string') return false;
@@ -74,6 +93,109 @@ function defaultBrainRoots() {
   ];
 }
 
+function defaultClaudeProjectsRoots() {
+  return [path.join(os.homedir(), '.claude', 'projects')];
+}
+
+function normClaudeRoots(roots) {
+  if (!Array.isArray(roots)) return [];
+  const out = [];
+  for (const r of roots) {
+    if (typeof r === 'string' && r.trim()) {
+      out.push({ path: r, env: 'claude' });
+    } else if (r && typeof r === 'object' && typeof r.path === 'string' && r.path.trim()) {
+      out.push({ path: String(r.path), env: 'claude' });
+    }
+  }
+  return out;
+}
+
+function findGitRootForDirStandalone(startDir, fsImpl = nodeFs, platform = process.platform) {
+  if (!isSafeLocalPath(startDir, platform)) return '';
+  const pMod = platform === 'win32' ? path.win32 : path.posix;
+  let dir = startDir;
+  for (let i = 0; i < 12; i++) {
+    if (!isSafeLocalPath(dir, platform)) return '';
+    // Stop the walk at any existing hop that is a symlink/junction or not a
+    // directory. A missing hop (ENOENT) cannot hold a real .git either, but the
+    // walk continues upward so synthetic/mock trees keep resolving.
+    let ds = null;
+    try { ds = fsImpl.lstatSync(dir); } catch { ds = null; }
+    if (ds && (ds.isSymbolicLink() || !ds.isDirectory())) return '';
+    const gitPath = pMod.join(dir, '.git');
+    if (isSafeLocalPath(gitPath, platform)) {
+      let g = null;
+      try { g = fsImpl.lstatSync(gitPath); } catch { g = null; }
+      if (isGitMarkerStat(g)) return dir;
+    }
+    const up = pMod.dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+  return '';
+}
+
+function isGitMarkerStat(g) {
+  if (!g || typeof g.isSymbolicLink !== 'function' || g.isSymbolicLink()) return false;
+  const isDir = typeof g.isDirectory === 'function' && g.isDirectory();
+  const isFile = typeof g.isFile === 'function' && g.isFile();
+  return Boolean(isDir || isFile);
+}
+
+function isRootLike(p, pMod) {
+  if (!p) return true;
+  if (pMod.dirname(p) === p) return true;
+  const root = pMod.parse(p).root;
+  return p.replace(/[\\/]+$/, '').toLowerCase() === root.replace(/[\\/]+$/, '').toLowerCase();
+}
+
+function normalizeClaudeWorkspace(rawPath, opts = {}) {
+  const platform = opts.platform || process.platform;
+  const fsImpl = opts.fs || nodeFs;
+  const pMod = platform === 'win32' ? path.win32 : path.posix;
+  if (typeof rawPath !== 'string') return '';
+  const trimmed = rawPath.trim().replace(/^["']|["']$/g, '');
+  if (!trimmed || !isSafeLocalPath(trimmed, platform)) return '';
+  // Resolve '..' / '.' segments BEFORE stripping the worktree suffix so a
+  // traversal such as <repo>/.claude/worktrees/x/../../.. cannot be mis-stripped
+  // (parity with the Claude hook script).
+  let resolved = pMod.resolve(trimmed);
+  if (!isSafeLocalPath(resolved, platform)) return '';
+  const stripped = resolved.replace(CLAUDE_WORKTREE_RE, '');
+  if (stripped && stripped !== resolved && isSafeLocalPath(stripped, platform)) {
+    const resolvedStripped = pMod.resolve(stripped);
+    if (isSafeLocalPath(resolvedStripped, platform) && !isRootLike(resolvedStripped, pMod)) {
+      resolved = resolvedStripped;
+    }
+  }
+  const gitRoot = typeof opts.findGitRoot === 'function'
+    ? opts.findGitRoot(resolved)
+    : findGitRootForDirStandalone(resolved, fsImpl, platform);
+  if (gitRoot && isSafeLocalPath(gitRoot, platform)) return gitRoot;
+  return resolved;
+}
+
+function claudeLineMightBeRelevant(buf) {
+  if (!buf || buf.length < 10) return false;
+  const head = buf.length > 512 ? buf.subarray(0, 512) : buf;
+  if (
+    head.includes(BUF_SKIP_API_BLOB) ||
+    head.includes(BUF_SKIP_DATA_FLOW) ||
+    head.includes(BUF_SKIP_FILE_HIST) ||
+    head.includes(BUF_SKIP_PROGRESS)
+  ) {
+    return false;
+  }
+  return (
+    buf.includes(BUF_TYPE_ASSISTANT_1) ||
+    buf.includes(BUF_TYPE_USER_1) ||
+    buf.includes(BUF_COMPACT_BOUNDARY) ||
+    buf.includes(BUF_TG_NOTICE) ||
+    buf.includes(BUF_TYPE_ASSISTANT_2) ||
+    buf.includes(BUF_TYPE_USER_2)
+  );
+}
+
 // Dashboard is read-only: honor TOKEN_GOVERNOR_TELEMETRY_DIR directly if
 // non-empty, regardless of TOKEN_GOVERNOR_TELEMETRY=0.
 function defaultTelemetryDir(env = process.env) {
@@ -108,16 +230,40 @@ function createIndexer(options = {}) {
   const fs = options.fs || nodeFs;
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
   const roots = normRoots(options.brainRoots);
+  const claudeRoots = options.claudeProjectsRoots !== undefined
+    ? normClaudeRoots(options.claudeProjectsRoots)
+    : (options.brainRoots !== undefined ? [] : normClaudeRoots(defaultClaudeProjectsRoots()));
   const telemetryDir = options.telemetryDir === undefined ? defaultTelemetryDir() : options.telemetryDir;
   const pollMs = options.pollMs || POLL_MS;
   const sweepMs = options.sweepMs || SWEEP_MS;
   const debounceMs = options.debounceMs || DEBOUNCE_MS;
   const activeWindowMs = options.activeWindowMs || ACTIVE_WINDOW_MS;
   const watchTelemetry = options.watchTelemetry !== false;
+  const backgroundBackfill = options.backgroundBackfill === true;
+  const initialBackfillBytes = (typeof options.initialBackfillBytes === 'number' && Number.isFinite(options.initialBackfillBytes) && options.initialBackfillBytes > 0)
+    ? options.initialBackfillBytes
+    : INITIAL_BACKFILL_BYTES;
   const onChange = typeof options.onChange === 'function' ? options.onChange : null;
-  const resolveIdentity = typeof options.resolveIdentity === 'function'
-    ? options.resolveIdentity
-    : (ws) => (tg ? tg.resolveSafeProjectIdentity(ws, { fs }) : { ...engine.UNASSIGNED });
+  const customResolveIdentity = typeof options.resolveIdentity === 'function' ? options.resolveIdentity : null;
+  const resolveIdentity = (ws) => {
+    if (customResolveIdentity) return customResolveIdentity(ws);
+    if (typeof ws === 'string') {
+      const slashed = (ws.replace(/\\/g, '/') + '/').toLowerCase();
+      if (slashed.includes('/.claude/')) return { ...engine.UNASSIGNED };
+      // Also check the real (symlink/junction-resolved) path; tolerate mock fs
+      // objects without realpathSync.native.
+      try {
+        const rp = fs.realpathSync && typeof fs.realpathSync.native === 'function'
+          ? fs.realpathSync.native(ws)
+          : '';
+        if (typeof rp === 'string' && rp) {
+          const realSlashed = (rp.replace(/\\/g, '/') + '/').toLowerCase();
+          if (realSlashed.includes('/.claude/')) return { ...engine.UNASSIGNED };
+        }
+      } catch { /* missing path or mock fs: keep lexical check only */ }
+    }
+    return tg ? tg.resolveSafeProjectIdentity(ws, { fs }) : { ...engine.UNASSIGNED };
+  };
   const inferWorkspace = typeof options.inferWorkspace === 'function' ? options.inferWorkspace : defaultInferWorkspace;
   const analyzeConv = typeof options.analyzeConversation === 'function'
     ? options.analyzeConversation
@@ -128,12 +274,17 @@ function createIndexer(options = {}) {
 
   const convs = new Map(); // convId -> entry
   const activeConvSet = new Set();
+  const fsChildrenByParent = new Map(); // parentConvId -> Set<childConvId>
   const telemetry = new Map(); // convId -> events[]
   const telemetryCursors = new Map(); // file -> { cursor, skipping }
   const telemetryLatestTs = new Map(); // convId -> max finite telemetry tsMs
   const telemetryVersions = new Map(); // convId -> integer version
   const analyzedCache = new Map(); // convId -> { key, value }
   const dirWorkspaceCache = new Map(); // normalized dir -> git root or ''
+  let bgQueue = [];
+  const bgQueuedIds = new Set();
+  const virtualChanged = new Set(); // virtual shared-agent convIds changed since last notify
+  let bgTimer = null;
   let version = 0;
   let cache = { version: -1, trees: null, analyzed: null };
   let pollTimer = null;
@@ -144,6 +295,26 @@ function createIndexer(options = {}) {
 
   function lstatSafe(p) {
     try { return fs.lstatSync(p); } catch { return null; }
+  }
+
+  // Open read-only without following a final symlink where supported, and skip
+  // anything that is not a regular file. Stays compatible with mock fs objects
+  // that lack fs.constants or fstatSync.
+  function openReadNoFollow(file) {
+    const c = fs.constants;
+    const flags = (c && typeof c.O_RDONLY === 'number')
+      ? (c.O_RDONLY | (c.O_NOFOLLOW || 0))
+      : 'r';
+    const fd = fs.openSync(file, flags);
+    if (typeof fs.fstatSync === 'function') {
+      let st = null;
+      try { st = fs.fstatSync(fd); } catch { st = null; }
+      if (!st || typeof st.isFile !== 'function' || !st.isFile()) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+        return null;
+      }
+    }
+    return fd;
   }
 
   function loadDefaultTier2Calibration() {
@@ -209,6 +380,87 @@ function createIndexer(options = {}) {
     return null;
   }
 
+  function safeClaudeTranscript(claudeRoot, projDirName, relParts) {
+    const rs = lstatSafe(claudeRoot);
+    if (!rs || rs.isSymbolicLink() || !rs.isDirectory()) return null;
+    if (!projDirName || projDirName === '.' || projDirName === '..') return null;
+    let cur = path.join(claudeRoot, projDirName);
+    const ps = lstatSafe(cur);
+    if (!ps || ps.isSymbolicLink() || !ps.isDirectory()) return null;
+    for (let i = 0; i < relParts.length; i++) {
+      const seg = relParts[i];
+      if (!seg || seg === '.' || seg === '..') return null;
+      cur = path.join(cur, seg);
+      const st = lstatSafe(cur);
+      if (!st || st.isSymbolicLink()) return null;
+      const last = i === relParts.length - 1;
+      if (last ? !st.isFile() : !st.isDirectory()) return null;
+      if (last) return { file: cur, st };
+    }
+    return null;
+  }
+
+  function readLineBuffers(file, state, size, onLineBuf) {
+    if (size < state.cursor) { state.cursor = 0; state.skipping = false; state.reset = true; }
+    if (size <= state.cursor) return 0;
+    let fd = null;
+    let count = 0;
+    try {
+      fd = openReadNoFollow(file);
+      if (fd === null) return 0;
+      const buf = Buffer.allocUnsafe(CHUNK_BYTES);
+      let pos = state.cursor;
+      let committed = state.cursor;
+      let carry = [];
+      let carryLen = 0;
+      let skipping = !!state.skipping;
+      while (pos < size) {
+        const want = Math.min(CHUNK_BYTES, size - pos);
+        const n = fs.readSync(fd, buf, 0, want, pos);
+        if (n <= 0) break;
+        const chunk = buf.subarray(0, n);
+        const chunkStart = pos;
+        pos += n;
+        let start = 0;
+        for (;;) {
+          const idx = chunk.indexOf(0x0a, start);
+          if (idx < 0) break;
+          if (skipping) {
+            skipping = false;
+          } else if (carryLen + (idx - start) > MAX_CARRY_BYTES) {
+            /* pathological line: drop it */
+          } else {
+            const slice = chunk.subarray(start, idx);
+            const lineBuf = carry.length === 0 ? slice : Buffer.concat([...carry, slice]);
+            onLineBuf(lineBuf);
+            count++;
+          }
+          carry = [];
+          carryLen = 0;
+          start = idx + 1;
+          committed = chunkStart + idx + 1;
+        }
+        if (start < n && !skipping) {
+          carry.push(Buffer.from(chunk.subarray(start, n)));
+          carryLen += n - start;
+          if (carryLen > MAX_CARRY_BYTES) {
+            skipping = true;
+            carry = [];
+            carryLen = 0;
+          }
+        }
+        if (skipping) committed = pos;
+      }
+      state.cursor = committed;
+      state.skipping = skipping;
+    } catch {
+      /* transient read error: retry next poll */
+    } finally {
+      if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+    }
+    return count;
+  }
+
   // Chunked delta reader shared by transcripts and telemetry files.
   function readLines(file, state, size, onLine) {
     if (size < state.cursor) { state.cursor = 0; state.skipping = false; state.reset = true; }
@@ -216,7 +468,8 @@ function createIndexer(options = {}) {
     let fd = null;
     let count = 0;
     try {
-      fd = fs.openSync(file, 'r');
+      fd = openReadNoFollow(file);
+      if (fd === null) return 0;
       const buf = Buffer.allocUnsafe(CHUNK_BYTES);
       let pos = state.cursor;
       let committed = state.cursor;
@@ -279,15 +532,191 @@ function createIndexer(options = {}) {
     } catch { return null; }
   }
 
+  function trackClaudeCwd(entry, rec) {
+    if (!entry || !rec || typeof rec.cwd !== 'string') return;
+    const rawCwd = rec.cwd.trim();
+    if (!rawCwd) return;
+    if (!entry.cwdCounts) entry.cwdCounts = new Map();
+    entry.cwdCounts.set(rawCwd, (entry.cwdCounts.get(rawCwd) || 0) + 1);
+  }
+
+  function recordPendingClaudeCall(entry, callId, info) {
+    if (!callId || !entry.claudePendingCalls) return;
+    if (entry.claudePendingCalls.size >= MAX_PENDING_CLAUDE_CALLS && !entry.claudePendingCalls.has(callId)) {
+      const oldest = entry.claudePendingCalls.keys().next().value;
+      if (oldest !== undefined) entry.claudePendingCalls.delete(oldest);
+    }
+    entry.claudePendingCalls.set(callId, info);
+  }
+
+  function compactClaudeRecord(rec, entry) {
+    if (!rec || typeof rec !== 'object') return null;
+    const type = rec.type;
+    if (type === 'assistant') {
+      trackClaudeCwd(entry, rec);
+      const msg = rec.message && typeof rec.message === 'object' ? rec.message : null;
+      const u = (msg && msg.usage && typeof msg.usage === 'object')
+        ? msg.usage
+        : (rec.usage && typeof rec.usage === 'object' ? rec.usage : null);
+      const usage = u ? {
+        input_tokens: Number(u.input_tokens) || 0,
+        cache_creation_input_tokens: Number(u.cache_creation_input_tokens) || 0,
+        cache_read_input_tokens: Number(u.cache_read_input_tokens) || 0,
+        output_tokens: Number(u.output_tokens) || 0,
+      } : null;
+      const toolUses = [];
+      const content = msg && Array.isArray(msg.content) ? msg.content : [];
+      for (const b of content) {
+        if (!b || b.type !== 'tool_use') continue;
+        const id = typeof b.id === 'string' ? b.id.trim() : '';
+        const name = typeof b.name === 'string' ? b.name : '';
+        const inp = b.input && typeof b.input === 'object' ? b.input : {};
+        if (name === 'Read') {
+          const args = {};
+          if (typeof inp.file_path === 'string') args.file_path = inp.file_path;
+          if (inp.offset !== undefined && inp.offset !== null) args.offset = inp.offset;
+          if (inp.limit !== undefined && inp.limit !== null) args.limit = inp.limit;
+          if (inp.pages !== undefined && inp.pages !== null) args.pages = inp.pages;
+          toolUses.push({ id, name, args });
+          const hasOffset = args.offset !== undefined;
+          const hasLimit = args.limit !== undefined && Number(args.limit) > 0;
+          const startLine = hasLimit
+            ? (hasOffset ? Math.max(1, Number(args.offset) || 1) : 1)
+            : (hasOffset ? Math.max(1, Number(args.offset) || 1) : null);
+          const endLine = hasLimit ? (startLine + Number(args.limit) - 1) : null;
+          recordPendingClaudeCall(entry, id, { name, req: { startLine, endLine } });
+        } else if (name === 'Agent' || name === 'Task') {
+          const args = {};
+          if (typeof inp.subagent_type === 'string') args.subagent_type = inp.subagent_type;
+          toolUses.push({ id, name, args });
+          recordPendingClaudeCall(entry, id, { name, req: {} });
+        } else {
+          toolUses.push({ id, name });
+          recordPendingClaudeCall(entry, id, { name, req: {} });
+        }
+      }
+      return {
+        type: 'assistant',
+        timestamp: rec.timestamp || rec.created_at || null,
+        requestId: typeof rec.requestId === 'string' ? rec.requestId : '',
+        msgId: (msg && typeof msg.id === 'string') ? msg.id : (typeof rec.msgId === 'string' ? rec.msgId : ''),
+        usage,
+        toolUses,
+      };
+    }
+    if (type === 'user') {
+      trackClaudeCwd(entry, rec);
+      const tgNotice = rec._tgNotice === true || engine.containsTokenGovernor(rec.hookText);
+      if (rec.isCompactSummary === true) {
+        const out = { type: 'user', timestamp: rec.timestamp || rec.created_at || null, isCompactSummary: true };
+        if (tgNotice) out._tgNotice = true;
+        return out;
+      }
+      const msg = rec.message && typeof rec.message === 'object' ? rec.message : null;
+      const trBlocks = msg && Array.isArray(msg.content)
+        ? msg.content.filter((b) => b && b.type === 'tool_result')
+        : [];
+      if (trBlocks.length > 0) {
+        const resolvedInfos = trBlocks.map((b) => {
+          const tid = typeof b.tool_use_id === 'string' ? b.tool_use_id.trim() : '';
+          const info = (tid && entry.claudePendingCalls && entry.claudePendingCalls.has(tid))
+            ? entry.claudePendingCalls.get(tid)
+            : null;
+          if (info && entry.claudePendingCalls) entry.claudePendingCalls.delete(tid);
+          return { b, tid, info };
+        });
+        const readBlockCount = resolvedInfos.filter((x) => !x.info || x.info.name === 'Read').length;
+        const agentBlockCount = resolvedInfos.filter((x) => !x.info || x.info.name === 'Agent' || x.info.name === 'Task').length;
+        const toolResults = [];
+        for (const { b, tid, info } of resolvedInfos) {
+          const isError = b.is_error === true;
+          const text = engine.extractToolResultText(b.content);
+          const resBytes = Buffer.byteLength(text, 'utf8');
+          const item = { _compact: true, tool_use_id: tid, is_error: isError, resBytes };
+          let trResult = null;
+          if (b.toolUseResult && typeof b.toolUseResult === 'object') {
+            trResult = b.toolUseResult;
+          } else if (rec.toolUseResult && typeof rec.toolUseResult === 'object') {
+            if (trBlocks.length === 1) trResult = rec.toolUseResult;
+            else if ((!info || info.name === 'Read') && readBlockCount === 1 && rec.toolUseResult.file) trResult = rec.toolUseResult;
+            else if ((!info || info.name === 'Agent' || info.name === 'Task') && agentBlockCount === 1 && (rec.toolUseResult.agentId || rec.toolUseResult.agent_id)) trResult = rec.toolUseResult;
+          }
+          if (!info || info.name === 'Read') {
+            const denial = (text && isError)
+              ? engine.normalizeDenial({ content: text })
+              : null;
+            if (denial) {
+              // Bounded: hook denial messages are short; never retain file bodies.
+              item.denialText = text.length > MAX_DENIAL_TEXT_CHARS ? text.slice(0, MAX_DENIAL_TEXT_CHARS) : text;
+            } else if (!isError) {
+              const parsed = engine.parseClaudeRead(text, trResult, info ? info.req : {});
+              if (parsed && parsed.ok) item.readParsed = parsed;
+            }
+          }
+          if (!info || info.name === 'Agent' || info.name === 'Task') {
+            if (!isError) {
+              const agentId = engine.extractClaudeAgentId(trResult, text);
+              if (agentId) item.agentId = agentId;
+            }
+          }
+          toolResults.push(item);
+        }
+        const out = { type: 'user', timestamp: rec.timestamp || rec.created_at || null, toolResults };
+        if (tgNotice) out._tgNotice = true;
+        return out;
+      }
+      const isUserPrompt = !rec.isMeta && !rec.isCompactSummary && !rec.isVisibleInTranscriptOnly && engine.hasNonEmptyUserText(msg);
+      if (isUserPrompt || tgNotice) {
+        const out = { type: 'user', timestamp: rec.timestamp || rec.created_at || null, isUserPrompt };
+        if (tgNotice) out._tgNotice = true;
+        return out;
+      }
+      return null;
+    }
+    if (type === 'system') {
+      trackClaudeCwd(entry, rec);
+      const isBoundary = rec.subtype === 'compact_boundary';
+      const tgNotice = rec._tgNotice === true || engine.containsTokenGovernor(rec.content) || engine.containsTokenGovernor(rec.hookAdditionalContext);
+      if (!isBoundary && !tgNotice) return null;
+      const out = { type: 'system', subtype: isBoundary ? 'compact_boundary' : '', timestamp: rec.timestamp || rec.created_at || null };
+      if (tgNotice) out._tgNotice = true;
+      return out;
+    }
+    if (type === 'attachment') {
+      if (rec.attachment && rec.attachment.type === 'hook_additional_context' && engine.containsTokenGovernor(rec.attachment.content)) {
+        return { type: 'tg_notice', timestamp: rec.timestamp || rec.created_at || null, _tgNotice: true };
+      }
+      return null;
+    }
+    return null;
+  }
+
+  function registerFsChild(parentConvId, childConvId) {
+    if (!parentConvId || !childConvId || parentConvId === childConvId) return;
+    let set = fsChildrenByParent.get(parentConvId);
+    if (!set) { set = new Set(); fsChildrenByParent.set(parentConvId, set); }
+    set.add(childConvId);
+  }
+
+  function unregisterFsChild(entry) {
+    if (!entry || !entry.parentConvId) return;
+    const set = fsChildrenByParent.get(entry.parentConvId);
+    if (!set) return;
+    set.delete(entry.convId);
+    if (set.size === 0) fsChildrenByParent.delete(entry.parentConvId);
+  }
+
   function discover(root, convId) {
     if (convs.has(convId)) return convs.get(convId);
     const t = safeTranscript(root.path, convId);
     if (!t) return null;
     const entry = {
       convId,
+      kind: 'antigravity',
       root: root.path,
       env: root.env,
       file: t.file,
+      parentConvId: null,
       state: { cursor: 0, skipping: false },
       records: [],
       mtimeMs: Number(t.st.mtimeMs) || 0,
@@ -299,8 +728,259 @@ function createIndexer(options = {}) {
     return entry;
   }
 
+  function removeConvEntry(id) {
+    const e = convs.get(id);
+    if (!e) return;
+    unregisterFsChild(e);
+    convs.delete(id);
+    activeConvSet.delete(id);
+    analyzedCache.delete(id);
+    version++;
+    virtualChanged.add(id);
+  }
+
+  // Shared subagent layout: Claude can write subagent rows into the MAIN
+  // session transcript with isSidechain === true and an agentId (the hook's
+  // shared_subagent mode). Such rows never count as coordinator turns. Rows
+  // with a valid agentId are routed to a per-agent state on the host entry and
+  // surfaced as a virtual child conversation (convId from
+  // makeClaudeSubagentConvId, same as a dedicated file would get). Sidechain
+  // rows WITHOUT a valid agentId cannot be attributed to any agent, so they are
+  // dropped (kept out of the coordinator and not counted anywhere).
+  // Returns true when the row was consumed here (routed or dropped).
+  function routeSharedSidechain(entry, rec) {
+    if (!entry.sharedAgents || entry.parentConvId || rec.isSidechain !== true) return false;
+    const rawAgent = typeof rec.agentId === 'string' ? rec.agentId.trim() : '';
+    const vid = rawAgent ? engine.makeClaudeSubagentConvId(entry.convId, rawAgent) : '';
+    if (!vid || !isValidConvId(vid) || !vid.startsWith(entry.convId + '--agent-')) return true;
+    let st = entry.sharedAgents.get(vid);
+    if (!st) {
+      st = { records: [], cwdCounts: new Map(), claudePendingCalls: new Map(), dirty: true };
+      entry.sharedAgents.set(vid, st);
+    }
+    const compact = compactClaudeRecord(rec, st);
+    if (compact) {
+      compact.isSidechain = true;
+      compact.agentId = vid.slice(entry.convId.length + 8);
+      st.records.push(compact);
+      st.dirty = true;
+    }
+    return true;
+  }
+
+  // Materialize/refresh/remove the virtual child conversations of a host main
+  // transcript. A real (file-backed) entry with the same convId always wins.
+  function syncSharedAgents(host) {
+    if (!host || host.virtual || !host.sharedAgents) return;
+    const kids = fsChildrenByParent.get(host.convId);
+    if (kids) {
+      for (const cid of [...kids]) {
+        const c = convs.get(cid);
+        if (c && c.virtual && c.hostConvId === host.convId && !host.sharedAgents.has(cid)) removeConvEntry(cid);
+      }
+    }
+    for (const [vid, st] of host.sharedAgents) {
+      const existing = convs.get(vid);
+      if (existing && !existing.virtual) { st.dirty = false; continue; }
+      if (!existing) {
+        const v = {
+          convId: vid,
+          kind: 'claude',
+          virtual: true,
+          hostConvId: host.convId,
+          root: host.root,
+          claudeRoot: host.claudeRoot,
+          env: 'claude',
+          file: host.file,
+          parentConvId: host.convId,
+          cwdCounts: st.cwdCounts,
+          state: { cursor: 0, skipping: false },
+          records: st.records,
+          mtimeMs: host.mtimeMs,
+          size: 0,
+          version: 1,
+        };
+        convs.set(vid, v);
+        registerFsChild(host.convId, vid);
+        if (now() - v.mtimeMs <= activeWindowMs || activeConvSet.has(host.convId)) activeConvSet.add(vid);
+        st.dirty = false;
+        version++;
+        virtualChanged.add(vid);
+        continue;
+      }
+      existing.mtimeMs = host.mtimeMs;
+      existing.file = host.file;
+      if (existing.records !== st.records || existing.cwdCounts !== st.cwdCounts || st.dirty) {
+        existing.records = st.records;
+        existing.cwdCounts = st.cwdCounts;
+        existing.version++;
+        st.dirty = false;
+        version++;
+        virtualChanged.add(vid);
+      }
+    }
+  }
+
+  function discoverClaude(desc) {
+    if (!desc || !isValidConvId(desc.convId)) return null;
+    if (convs.has(desc.convId) && !convs.get(desc.convId).virtual) return convs.get(desc.convId);
+    const t = safeClaudeTranscript(desc.claudeRoot, desc.projDirName, desc.relParts);
+    if (!t) return null;
+    const entry = {
+      convId: desc.convId,
+      kind: 'claude',
+      root: desc.claudeRoot,
+      claudeRoot: desc.claudeRoot,
+      projDirName: desc.projDirName,
+      relParts: desc.relParts.slice(),
+      env: 'claude',
+      file: t.file,
+      parentConvId: desc.parentConvId || null,
+      cwdCounts: new Map(),
+      claudePendingCalls: new Map(),
+      // Main session transcripts only: shared subagent rows (isSidechain with
+      // an agentId) keyed by their virtual child convId. See routeSharedSidechain.
+      sharedAgents: desc.parentConvId ? null : new Map(),
+      state: { cursor: 0, skipping: false },
+      records: [],
+      mtimeMs: Number(t.st.mtimeMs) || 0,
+      size: 0,
+      version: 0,
+    };
+    // A dedicated subagents/agent-<id>.jsonl file is authoritative over shared
+    // sidechain rows for the same agent: drop the virtual conversation built
+    // from the parent's shared rows so the agent's turns are counted once.
+    const prior = convs.get(desc.convId);
+    if (prior && prior.virtual) removeConvEntry(desc.convId);
+    convs.set(desc.convId, entry);
+    if (entry.parentConvId) registerFsChild(entry.parentConvId, entry.convId);
+    if (now() - entry.mtimeMs <= activeWindowMs) activeConvSet.add(desc.convId);
+    return entry;
+  }
+
+  function scanClaudeEntries() {
+    const out = [];
+    const seenIds = new Set();
+    for (const croot of claudeRoots) {
+      const rs = lstatSafe(croot.path);
+      if (!rs || rs.isSymbolicLink() || !rs.isDirectory()) continue;
+      let projDirs = [];
+      try { projDirs = fs.readdirSync(croot.path, { withFileTypes: true }); } catch { continue; }
+      for (const pd of projDirs) {
+        if (!pd.isDirectory() || pd.isSymbolicLink() || pd.name === '.' || pd.name === '..') continue;
+        const projPath = path.join(croot.path, pd.name);
+        const ps = lstatSafe(projPath);
+        if (!ps || ps.isSymbolicLink() || !ps.isDirectory()) continue;
+        let items = [];
+        try { items = fs.readdirSync(projPath, { withFileTypes: true }); } catch { continue; }
+        for (const it of items) {
+          if (it.isSymbolicLink()) continue;
+          if (it.isFile() && it.name.endsWith('.jsonl')) {
+            const stem = it.name.slice(0, -6);
+            if (!isValidConvId(stem) || stem.startsWith('agent-') || seenIds.has(stem)) continue;
+            const relParts = [it.name];
+            const t = safeClaudeTranscript(croot.path, pd.name, relParts);
+            if (!t) continue;
+            seenIds.add(stem);
+            out.push({
+              convId: stem,
+              claudeRoot: croot.path,
+              projDirName: pd.name,
+              relParts,
+              file: t.file,
+              st: t.st,
+              mtimeMs: Number(t.st.mtimeMs) || 0,
+              size: Number(t.st.size) || 0,
+              parentConvId: null,
+            });
+          } else if (it.isDirectory() && isValidConvId(it.name)) {
+            const sessionId = it.name;
+            const sessPath = path.join(projPath, sessionId);
+            const ss = lstatSafe(sessPath);
+            if (!ss || ss.isSymbolicLink() || !ss.isDirectory()) continue;
+            const subDir = path.join(sessPath, 'subagents');
+            const subStat = lstatSafe(subDir);
+            if (!subStat || subStat.isSymbolicLink() || !subStat.isDirectory()) continue;
+            let subItems = [];
+            try { subItems = fs.readdirSync(subDir, { withFileTypes: true }); } catch { continue; }
+            for (const sf of subItems) {
+              if (!sf.isFile() || sf.isSymbolicLink()) continue;
+              if (!sf.name.startsWith('agent-') || !sf.name.endsWith('.jsonl')) continue;
+              const agentId = sf.name.slice(6, -6);
+              if (!isValidConvId(agentId)) continue;
+              const convId = engine.makeClaudeSubagentConvId(sessionId, agentId);
+              if (!isValidConvId(convId) || seenIds.has(convId)) continue;
+              const relParts = [sessionId, 'subagents', sf.name];
+              const t = safeClaudeTranscript(croot.path, pd.name, relParts);
+              if (!t) continue;
+              seenIds.add(convId);
+              out.push({
+                convId,
+                claudeRoot: croot.path,
+                projDirName: pd.name,
+                relParts,
+                file: t.file,
+                st: t.st,
+                mtimeMs: Number(t.st.mtimeMs) || 0,
+                size: Number(t.st.size) || 0,
+                parentConvId: sessionId,
+              });
+            }
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  function findAndDiscoverClaudeById(convId) {
+    if (!claudeRoots.length || !isValidConvId(convId)) return null;
+    const subSep = convId.indexOf('--agent-');
+    let relParts = null;
+    let parentConvId = null;
+    if (subSep > 0) {
+      const sessionId = convId.slice(0, subSep);
+      const agentId = convId.slice(subSep + 8);
+      if (!isValidConvId(sessionId) || !isValidConvId(agentId)) return null;
+      relParts = [sessionId, 'subagents', 'agent-' + agentId + '.jsonl'];
+      parentConvId = sessionId;
+    } else if (!convId.startsWith('agent-')) {
+      relParts = [convId + '.jsonl'];
+    } else {
+      return null;
+    }
+    for (const croot of claudeRoots) {
+      const rs = lstatSafe(croot.path);
+      if (!rs || rs.isSymbolicLink() || !rs.isDirectory()) continue;
+      let projDirs = [];
+      try { projDirs = fs.readdirSync(croot.path, { withFileTypes: true }); } catch { continue; }
+      for (const pd of projDirs) {
+        if (!pd.isDirectory() || pd.isSymbolicLink() || pd.name === '.' || pd.name === '..') continue;
+        const t = safeClaudeTranscript(croot.path, pd.name, relParts);
+        if (!t) continue;
+        bgQueuedIds.delete(convId);
+        return discoverClaude({
+          convId,
+          claudeRoot: croot.path,
+          projDirName: pd.name,
+          relParts,
+          parentConvId,
+        });
+      }
+    }
+    return null;
+  }
+
   function ingestConv(entry) {
-    const t = safeTranscript(entry.root, entry.convId);
+    if (entry && entry.virtual) {
+      // Virtual shared-agent conversations have no file of their own; their
+      // records come from the host main transcript.
+      const host = convs.get(entry.hostConvId);
+      return host && !host.virtual ? ingestConv(host) : 0;
+    }
+    const t = entry.kind === 'claude'
+      ? safeClaudeTranscript(entry.claudeRoot, entry.projDirName, entry.relParts)
+      : safeTranscript(entry.root, entry.convId);
     if (!t) return 0;
     entry.mtimeMs = Number(t.st.mtimeMs) || entry.mtimeMs;
     const size = Number(t.st.size) || 0;
@@ -309,12 +989,33 @@ function createIndexer(options = {}) {
       entry.records = [];
       entry.state.cursor = 0;
       entry.state.skipping = false;
+      if (entry.cwdCounts) entry.cwdCounts.clear();
+      if (entry.claudePendingCalls) entry.claudePendingCalls.clear();
+      if (entry.sharedAgents) entry.sharedAgents.clear();
       truncated = true;
     }
-    let n = readLines(t.file, entry.state, size, (line) => {
-      const rec = parseJsonLine(line);
-      if (rec) entry.records.push(rec);
-    });
+    let n = 0;
+    if (entry.kind === 'claude') {
+      let kept = 0;
+      const linesRead = readLineBuffers(t.file, entry.state, size, (lineBuf) => {
+        if (!claudeLineMightBeRelevant(lineBuf)) return;
+        const rec = parseJsonLine(lineBuf.toString('utf8'));
+        if (!rec) return;
+        if (routeSharedSidechain(entry, rec)) { kept++; return; }
+        const compact = compactClaudeRecord(rec, entry);
+        if (compact) {
+          entry.records.push(compact);
+          kept++;
+        }
+      });
+      n = kept > 0 ? kept : (linesRead > 0 && entry.version === 0 ? 1 : 0);
+      if (entry.sharedAgents && (kept > 0 || truncated)) syncSharedAgents(entry);
+    } else {
+      n = readLines(t.file, entry.state, size, (line) => {
+        const rec = parseJsonLine(line);
+        if (rec) entry.records.push(rec);
+      });
+    }
     entry.state.reset = false;
     entry.size = size;
     if (truncated) n = Math.max(1, n);
@@ -354,7 +1055,7 @@ function createIndexer(options = {}) {
           if (e && ingestConv(e) > 0) changedSet.add(e.convId);
         } else if (!activeConvSet.has(d.name)) {
           const e = convs.get(d.name);
-          if (e && e.root === root.path) {
+          if (e && e.kind !== 'claude' && e.root === root.path) {
             const t = safeTranscript(e.root, e.convId);
             if (t) {
               const stSize = Number(t.st.size) || 0;
@@ -373,14 +1074,52 @@ function createIndexer(options = {}) {
         }
       }
     }
+    for (const desc of scanClaudeEntries()) {
+      seen.add(desc.convId);
+      const withinWin = (tNow - desc.mtimeMs <= activeWindowMs);
+      const known = convs.get(desc.convId);
+      if (!known || known.virtual) {
+        if (bgQueuedIds.has(desc.convId) && !withinWin) continue;
+        bgQueuedIds.delete(desc.convId);
+        const e = discoverClaude(desc);
+        if (e && ingestConv(e) > 0) changedSet.add(e.convId);
+      } else if (!activeConvSet.has(desc.convId)) {
+        const e = convs.get(desc.convId);
+        if (e && e.kind === 'claude' && e.file === desc.file) {
+          const stSize = desc.size;
+          const stMtime = desc.mtimeMs;
+          const prevCursor = e.state.cursor;
+          if (stSize !== prevCursor || stMtime > e.mtimeMs || withinWin) {
+            const n = ingestConv(e);
+            e.mtimeMs = Math.max(e.mtimeMs, stMtime);
+            if (stSize !== prevCursor || n > 0) e.reactivatedAtMs = tNow;
+            if (withinWin || stSize !== prevCursor || n > 0) activeConvSet.add(e.convId);
+            if (n > 0) changedSet.add(e.convId);
+          }
+        }
+      }
+    }
+    for (const qid of bgQueuedIds) seen.add(qid);
+    // Virtual shared-agent conversations live as long as their host main
+    // transcript is still present (and no dedicated file replaced them).
+    for (const id of [...seen]) {
+      const h = convs.get(id);
+      if (!h || h.virtual || !h.sharedAgents) continue;
+      for (const vid of h.sharedAgents.keys()) {
+        const v = convs.get(vid);
+        if (v && v.virtual && v.hostConvId === id) seen.add(vid);
+      }
+    }
     for (const id of [...convs.keys()]) {
       if (!seen.has(id)) {
-        convs.delete(id);
-        activeConvSet.delete(id);
-        analyzedCache.delete(id);
-        version++;
+        removeConvEntry(id);
         changedSet.add(id);
       }
+    }
+    // A dedicated subagent file that disappeared falls back to the shared rows
+    // still present in its host transcript.
+    for (const h of [...convs.values()]) {
+      if (!h.virtual && h.sharedAgents && h.sharedAgents.size > 0) syncSharedAgents(h);
     }
     if (!watcher && !stopped) {
       for (const id of startWatcher({ silent: true })) changedSet.add(id);
@@ -406,6 +1145,17 @@ function createIndexer(options = {}) {
     return false;
   }
 
+  function activateChildrenOf(parentId) {
+    const e = convs.get(parentId);
+    if (e) {
+      for (const c of quickChildRefs(e)) if (convs.has(c)) activeConvSet.add(c);
+    }
+    const fsKids = fsChildrenByParent.get(parentId);
+    if (fsKids) {
+      for (const c of fsKids) if (convs.has(c)) activeConvSet.add(c);
+    }
+  }
+
   function refreshActiveChildren() {
     const t = now();
     for (const id of [...activeConvSet]) {
@@ -414,10 +1164,29 @@ function createIndexer(options = {}) {
       if (!isWithinActiveWindow(t, e, id)) activeConvSet.delete(id);
     }
     // Discovered child subagents of active conversations stay active.
-    for (const id of [...activeConvSet]) {
+    const queue = [...activeConvSet];
+    const visited = new Set(queue);
+    while (queue.length) {
+      const id = queue.shift();
       const e = convs.get(id);
       if (!e) continue;
-      for (const c of quickChildRefs(e)) if (convs.has(c)) activeConvSet.add(c);
+      for (const c of quickChildRefs(e)) {
+        if (convs.has(c) && !visited.has(c)) {
+          visited.add(c);
+          activeConvSet.add(c);
+          queue.push(c);
+        }
+      }
+      const fsKids = fsChildrenByParent.get(id);
+      if (fsKids) {
+        for (const c of fsKids) {
+          if (convs.has(c) && !visited.has(c)) {
+            visited.add(c);
+            activeConvSet.add(c);
+            queue.push(c);
+          }
+        }
+      }
     }
   }
 
@@ -435,16 +1204,24 @@ function createIndexer(options = {}) {
     const prevVersion = version;
     const changedSet = new Set();
     const tNow = now();
+    const polled = new Set();
     for (const id of [...activeConvSet]) {
-      const e = convs.get(id);
+      let e = convs.get(id);
       if (!e) continue;
+      if (e.virtual) {
+        // Poll the host transcript that carries this virtual conversation.
+        e = convs.get(e.hostConvId);
+        if (!e || e.virtual) continue;
+      }
+      if (polled.has(e.convId)) continue;
+      polled.add(e.convId);
       const st = lstatSafe(e.file);
       if (!st || st.isSymbolicLink()) continue;
       if (Number(st.size) === e.state.cursor && Number(st.mtimeMs) === e.mtimeMs) continue;
       if (ingestConv(e) > 0) {
         e.reactivatedAtMs = tNow;
-        changedSet.add(id);
-        for (const c of quickChildRefs(e)) if (convs.has(c)) activeConvSet.add(c);
+        changedSet.add(e.convId);
+        activateChildrenOf(e.convId);
       }
     }
     if (!sameSet(prevActive, activeConvSet)) {
@@ -458,6 +1235,10 @@ function createIndexer(options = {}) {
 
   function ingestTelemetryOnce(opts = {}) {
     const silent = Boolean(opts && opts.silent);
+    // deferColdClaude: only set by start() with backgroundBackfill, so cold
+    // telemetry-referenced Claude transcripts are left to backfill()'s
+    // hot/budget/background-queue split instead of being parsed here.
+    const deferColdClaude = Boolean(opts && opts.deferColdClaude);
     if (!telemetryDir) return [];
     const ds = lstatSafe(telemetryDir);
     if (!ds || ds.isSymbolicLink() || !ds.isDirectory()) return [];
@@ -492,14 +1273,19 @@ function createIndexer(options = {}) {
     const tNow = now();
     for (const id of touched) {
       if (!convs.has(id)) {
-        for (const root of roots) { if (discover(root, id)) break; }
+        let found = false;
+        for (const root of roots) { if (discover(root, id)) { found = true; break; } }
+        if (!found) {
+          if (deferColdClaude && !isWithinActiveWindow(tNow, null, id)) continue;
+          findAndDiscoverClaudeById(id);
+        }
       }
       const e = convs.get(id);
       if (e) {
         ingestConv(e);
         if (isWithinActiveWindow(tNow, e, id)) {
           activeConvSet.add(id);
-          for (const c of quickChildRefs(e)) if (convs.has(c)) activeConvSet.add(c);
+          activateChildrenOf(id);
         }
       } else if (isWithinActiveWindow(tNow, null, id)) {
         activeConvSet.add(id);
@@ -541,22 +1327,108 @@ function createIndexer(options = {}) {
   }
 
   function notify(ids) {
-    if (onChange) { try { onChange(ids); } catch { /* ignore */ } }
+    let out = ids;
+    if (virtualChanged.size > 0) {
+      out = [...new Set([...ids, ...virtualChanged])];
+      virtualChanged.clear();
+    }
+    if (onChange) { try { onChange(out); } catch { /* ignore */ } }
+  }
+
+  function scheduleBackgroundDrain() {
+    if (stopped || bgTimer || bgQueue.length === 0) return;
+    let pendingNotify = [];
+    let lastNotifyMs = now();
+    const step = () => {
+      bgTimer = null;
+      if (stopped) return;
+      let batchBytes = 0;
+      let batchFiles = 0;
+      while (bgQueue.length > 0 && (batchFiles === 0 || (batchFiles < BG_BATCH_FILES && batchBytes < BG_BATCH_BYTES))) {
+        const desc = bgQueue.shift();
+        bgQueuedIds.delete(desc.convId);
+        const known = convs.get(desc.convId);
+        if (known && !known.virtual) continue;
+        const e = discoverClaude(desc);
+        if (e) {
+          const n = ingestConv(e);
+          batchBytes += e.size;
+          batchFiles += 1;
+          if (n > 0) pendingNotify.push(e.convId);
+        }
+      }
+      const tNow = now();
+      if (pendingNotify.length > 0 && (bgQueue.length === 0 || pendingNotify.length >= BG_NOTIFY_FILES || (tNow - lastNotifyMs) >= BG_NOTIFY_MS)) {
+        const toSend = pendingNotify;
+        pendingNotify = [];
+        lastNotifyMs = tNow;
+        refreshActiveChildren();
+        notify(toSend);
+      }
+      if (!stopped && bgQueue.length > 0) {
+        bgTimer = setImmediate(step);
+      }
+    };
+    bgTimer = setImmediate(step);
   }
 
   async function backfill() {
     let i = 0;
+    const agItems = [];
     for (const root of roots) {
       const rs = lstatSafe(root.path);
       if (!rs || rs.isSymbolicLink() || !rs.isDirectory()) continue;
       let dirents = [];
       try { dirents = fs.readdirSync(root.path, { withFileTypes: true }); } catch { continue; }
       for (const d of dirents) {
-        if (stopped) return;
         if (!d.isDirectory() || d.isSymbolicLink() || !isValidConvId(d.name)) continue;
-        const e = discover(root, d.name);
+        const t = safeTranscript(root.path, d.name);
+        if (!t) continue;
+        agItems.push({ root, convId: d.name, mtimeMs: Number(t.st.mtimeMs) || 0 });
+      }
+    }
+    agItems.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const item of agItems) {
+      if (stopped) return;
+      const e = discover(item.root, item.convId);
+      if (e) ingestConv(e);
+      if (++i % BACKFILL_YIELD_EVERY === 0) await new Promise((r) => setImmediate(r));
+    }
+
+    const claudeItems = scanClaudeEntries();
+    claudeItems.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    if (!backgroundBackfill) {
+      for (const desc of claudeItems) {
+        if (stopped) return;
+        const e = discoverClaude(desc);
         if (e) ingestConv(e);
         if (++i % BACKFILL_YIELD_EVERY === 0) await new Promise((r) => setImmediate(r));
+      }
+      return;
+    }
+
+    const tNow = now();
+    const activeParentIds = new Set();
+    for (const desc of claudeItems) {
+      if (!desc.parentConvId && (tNow - desc.mtimeMs <= activeWindowMs)) {
+        activeParentIds.add(desc.convId);
+      }
+    }
+    let syncedBytes = 0;
+    for (const desc of claudeItems) {
+      if (stopped) return;
+      const isHot = (tNow - desc.mtimeMs <= activeWindowMs) ||
+        (desc.parentConvId && activeParentIds.has(desc.parentConvId));
+      if (isHot || syncedBytes < initialBackfillBytes) {
+        const e = discoverClaude(desc);
+        if (e) {
+          ingestConv(e);
+          syncedBytes += e.size;
+        }
+        if (++i % BACKFILL_YIELD_EVERY === 0) await new Promise((r) => setImmediate(r));
+      } else {
+        bgQueue.push(desc);
+        bgQueuedIds.add(desc.convId);
       }
     }
   }
@@ -564,7 +1436,7 @@ function createIndexer(options = {}) {
   async function start() {
     if (!stopped) return;
     stopped = false;
-    ingestTelemetryOnce({ silent: true });
+    ingestTelemetryOnce({ silent: true, deferColdClaude: backgroundBackfill });
     await backfill();
     if (stopped) return;
     startWatcher({ silent: true });
@@ -574,16 +1446,22 @@ function createIndexer(options = {}) {
     if (pollTimer.unref) pollTimer.unref();
     if (sweepTimer.unref) sweepTimer.unref();
     notify([...convs.keys()]);
+    if (bgQueue.length > 0) scheduleBackgroundDrain();
   }
 
   function stop() {
     stopped = true;
+    if (bgTimer) { clearImmediate(bgTimer); bgTimer = null; }
+    bgQueue = [];
+    bgQueuedIds.clear();
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     if (sweepTimer) { clearInterval(sweepTimer); sweepTimer = null; }
     if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
     if (watcher) { try { watcher.close(); } catch { /* ignore */ } watcher = null; }
     convs.clear();
     activeConvSet.clear();
+    virtualChanged.clear();
+    fsChildrenByParent.clear();
     telemetry.clear();
     telemetryCursors.clear();
     telemetryLatestTs.clear();
@@ -623,9 +1501,11 @@ function createIndexer(options = {}) {
         break;
       }
       visited.push(key);
+      const ds = lstatSafe(dir);
+      if (ds && (ds.isSymbolicLink() || !ds.isDirectory())) { exhausted = false; break; }
       const gitPath = path.join(dir, '.git');
       const g = isSafeLocalPath(gitPath) ? lstatSafe(gitPath) : null;
-      if (g && !g.isSymbolicLink()) {
+      if (isGitMarkerStat(g)) {
         found = dir;
         exhausted = false;
         break;
@@ -648,7 +1528,10 @@ function createIndexer(options = {}) {
       if (!isSafeLocalPath(p)) continue;
       const resolved = path.resolve(p);
       if (!isSafeLocalPath(resolved)) continue;
-      const ws = findGitRootForDir(path.dirname(resolved));
+      let dir = path.dirname(resolved);
+      const stripped = dir.replace(CLAUDE_WORKTREE_RE, '');
+      if (stripped !== dir && isSafeLocalPath(stripped)) dir = stripped;
+      const ws = findGitRootForDir(dir);
       if (ws) counts.set(ws, (counts.get(ws) || 0) + 1);
     }
     let best = '';
@@ -668,22 +1551,47 @@ function createIndexer(options = {}) {
     const e = convs.get(convId);
     if (!e) return null;
     if (e.inferredProjVersion === e.version) return e.inferredProj;
-    const paths = [];
-    for (const r of e.records) {
-      if (r && r.type === 'PLANNER_RESPONSE' && Array.isArray(r.tool_calls)) {
-        for (const c of r.tool_calls) {
-          const a = c && c.args;
-          if (a && (typeof a.Path === 'string' || typeof a.AbsolutePath === 'string')) paths.push(a.Path || a.AbsolutePath);
+    let inferred = null;
+    if (e.cwdCounts && e.cwdCounts.size > 0) {
+      const ranked = [...e.cwdCounts.entries()].sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
+      for (const [rawCwd] of ranked) {
+        const ws = normalizeClaudeWorkspace(rawCwd, { fs, findGitRoot: findGitRootForDir });
+        if (ws && isSafeLocalPath(ws)) {
+          const id = resolveIdentity(ws);
+          if (id && id.projId && id.projId !== 'unassigned') {
+            inferred = { projId: id.projId, projName: id.projName, source: 'cwd' };
+            break;
+          }
         }
       }
     }
-    let inferred = null;
-    if (paths.length > 0) {
-      const ws = inferWorkspace(paths);
-      if (ws && isSafeLocalPath(ws)) {
-        const id = resolveIdentity(ws);
-        if (id && id.projId && id.projId !== 'unassigned') {
-          inferred = { projId: id.projId, projName: id.projName, source: 'inferred' };
+    if (!inferred) {
+      const paths = [];
+      for (const r of e.records) {
+        if (r && r.type === 'PLANNER_RESPONSE' && Array.isArray(r.tool_calls)) {
+          for (const c of r.tool_calls) {
+            const a = c && c.args;
+            if (a && (typeof a.Path === 'string' || typeof a.AbsolutePath === 'string')) paths.push(a.Path || a.AbsolutePath);
+          }
+        } else if (r && r.type === 'assistant') {
+          if (Array.isArray(r.toolUses)) {
+            for (const tu of r.toolUses) {
+              if (tu && tu.args && typeof tu.args.file_path === 'string') paths.push(tu.args.file_path);
+            }
+          } else if (r.message && Array.isArray(r.message.content)) {
+            for (const b of r.message.content) {
+              if (b && b.type === 'tool_use' && b.input && typeof b.input.file_path === 'string') paths.push(b.input.file_path);
+            }
+          }
+        }
+      }
+      if (paths.length > 0) {
+        const ws = inferWorkspace(paths);
+        if (ws && isSafeLocalPath(ws)) {
+          const id = resolveIdentity(ws);
+          if (id && id.projId && id.projId !== 'unassigned') {
+            inferred = { projId: id.projId, projName: id.projName, source: 'inferred' };
+          }
         }
       }
     }
@@ -696,7 +1604,21 @@ function createIndexer(options = {}) {
     if (cache.version === version && cache.trees) return cache;
     const ids = [...convs.keys()];
     const childMap = new Map();
-    for (const id of ids) childMap.set(id, quickChildRefs(convs.get(id)).filter((c) => convs.has(c)));
+    for (const id of ids) {
+      const kids = new Set(quickChildRefs(convs.get(id)).filter((c) => convs.has(c)));
+      const fsKids = fsChildrenByParent.get(id);
+      if (fsKids) {
+        for (const c of fsKids) if (c !== id && convs.has(c)) kids.add(c);
+      }
+      childMap.set(id, [...kids]);
+    }
+    for (const id of ids) {
+      const e = convs.get(id);
+      if (e && e.parentConvId && e.parentConvId !== id && convs.has(e.parentConvId)) {
+        const list = childMap.get(e.parentConvId);
+        if (list && !list.includes(id)) list.push(id);
+      }
+    }
     const trees = engine.buildTrees(ids, childMap);
     const analyzed = new Map();
     const bptKey = optBytesPerToken !== null ? String(optBytesPerToken) : 'auto';
@@ -744,6 +1666,7 @@ function createIndexer(options = {}) {
       const buckets = {
         ide: { research: [], self: [] },
         cli: { research: [], self: [] },
+        claude: { research: [], self: [] },
       };
       for (const id of ids) {
         const e = convs.get(id);
@@ -751,7 +1674,7 @@ function createIndexer(options = {}) {
         if (!e || !a || !(a.turn1Ctx > 0)) continue;
         const st = childTypeMap.get(id) || a.subType || null;
         if (st !== 'research' && st !== 'self') continue;
-        const envKey = e.env === 'cli' ? 'cli' : 'ide';
+        const envKey = e.env === 'cli' ? 'cli' : (e.env === 'claude' ? 'claude' : 'ide');
         buckets[envKey][st].push(a.turn1Ctx);
       }
       effectiveBaselines = {
@@ -762,6 +1685,10 @@ function createIndexer(options = {}) {
         cli: {
           research: medianTokens(buckets.cli.research),
           self: medianTokens(buckets.cli.self),
+        },
+        claude: {
+          research: medianTokens(buckets.claude.research),
+          self: medianTokens(buckets.claude.self),
         },
       };
     }
@@ -864,7 +1791,9 @@ module.exports = {
   ACTIVE_WINDOW_MS,
   isSafeLocalPath,
   localIsSafeLocalPath,
+  normalizeClaudeWorkspace,
   createIndexer,
   defaultBrainRoots,
+  defaultClaudeProjectsRoots,
   defaultTelemetryDir,
 };

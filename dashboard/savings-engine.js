@@ -27,7 +27,7 @@ const UNASSIGNED = Object.freeze({ projId: 'unassigned', projName: 'General / No
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.tif', '.tiff', '.svgz', '.heic']);
 const MEDIA_EXTS = new Set(['.pdf', '.mp3', '.mp4', '.wav', '.ogg', '.webm', '.mov', '.m4a', '.flac', '.avi', '.mkv']);
-const READ_TOOLS = new Set(['read_file', 'view_file']);
+const READ_TOOLS = new Set(['read_file', 'view_file', 'Read']);
 
 const TS_HEADER_RE = /^(?:Created At:[^\r\n]*\r?\nCompleted At:[^\r\n]*\r?\n)+/;
 const NO_EOL_RE = /\r?\n\(no newline at end of file\)\r?$/;
@@ -36,6 +36,18 @@ const PARTIAL_RE = /^Partial read \(lines (\d+)-(\d+) of (\d+)\)\. Showing bytes
 const WRAPPER_RE = /^(?:Encountered error in (?:step|tool) execution|Hook denied tool execution|tool call denied by pre-tool hook):\s*/i;
 const DENY_DUP_RE = /Identical content \(.+?, SHA-256 ([0-9a-f]{8}), unchanged on disk\)[^]*?step (\d+|earlier|in-flight)/;
 const DENY_RANGE_RE = /([^\r\n:\\/]+) is (\d+) bytes \((\d+) lines\)\. Pass both StartLine and EndLine \(max (\d+)-line span/;
+const CLAUDE_DENY_RANGE_RE = /(?:\[token-governor\]\s*)?([^\r\n:\\/]+) is (\d+) bytes \((\d+) lines\)\. Pass explicit offset and limit \(max (\d+)-line span/;
+// The Claude hook's range label may itself contain parentheses, e.g.
+// "lines 1-30 (offset: 1, limit: 30)", so match lazily up to the fixed
+// ", SHA-256 <sha8>, unchanged on disk) is already in" suffix.
+const CLAUDE_DENY_DUP_RE = /(?:\[token-governor\]\s*)?Identical content for ([^\r\n]+?) \(([^\r\n]*?), SHA-256 ([0-9a-f]{8}), unchanged on disk\) is already in (?:flight or )?active context/i;
+const CLAUDE_TOOL_USE_ERROR_OPEN_RE = /^<tool_use_error>\s*/i;
+const CLAUDE_TOOL_USE_ERROR_CLOSE_RE = /\s*<\/tool_use_error>$/i;
+const CLAUDE_HOOK_ERROR_PREFIX_RE = /^PreToolUse:Read hook error:\s*/i;
+const SYSTEM_REMINDER_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/gi;
+const CLAUDE_LINE_NUM_RE = /(?:^|\n)\s*(\d+)(?:\t|\u2192)/g;
+const CLAUDE_AGENT_ID_RE = /(?:\\?"?agent_?Id\\?"?\s*[:=]\s*\\?"?|agentId:\s*)([A-Za-z0-9._-]{1,64})/i;
+const CONV_ID_TOKEN_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
 function num(v, d = 0) {
   const n = Number(v);
@@ -143,6 +155,136 @@ function parseGenericRead(content, req = {}) {
   return out;
 }
 
+function stripSystemReminders(text) {
+  if (typeof text !== 'string' || !text) return '';
+  if (!/<system-reminder>/i.test(text)) return text;
+  return text
+    .replace(SYSTEM_REMINDER_RE, '')
+    .replace(/(?:\r?\n){2,}$/, '\n')
+    .replace(/^(?:\r?\n)+/, '');
+}
+
+function extractToolResultText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    const parts = [];
+    for (const b of content) {
+      if (typeof b === 'string') parts.push(b);
+      else if (b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string') parts.push(b.text);
+    }
+    return parts.join('\n');
+  }
+  return '';
+}
+
+function containsTokenGovernor(v) {
+  if (typeof v === 'string') return v.includes('[token-governor]');
+  if (Array.isArray(v)) {
+    for (const item of v) {
+      if (containsTokenGovernor(item)) return true;
+    }
+  } else if (v && typeof v === 'object') {
+    if (typeof v.text === 'string' && v.text.includes('[token-governor]')) return true;
+    if (typeof v.content === 'string' && v.content.includes('[token-governor]')) return true;
+  }
+  return false;
+}
+
+function hasNonEmptyUserText(message) {
+  if (!message || typeof message !== 'object') return false;
+  const c = message.content;
+  if (typeof c === 'string') return c.trim().length > 0;
+  if (Array.isArray(c)) {
+    for (const b of c) {
+      if (typeof b === 'string' && b.trim().length > 0) return true;
+      if (b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string' && b.text.trim().length > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function parseClaudeRead(contentText, toolUseResult, req = {}) {
+  if (contentText && typeof contentText === 'object' && !Array.isArray(contentText) && contentText._parsed) {
+    return { ...contentText._parsed };
+  }
+  const rawText = typeof contentText === 'string' ? contentText : extractToolResultText(contentText);
+  const strippedContent = stripSystemReminders(rawText);
+  if (toolUseResult && typeof toolUseResult === 'object' && toolUseResult.file && typeof toolUseResult.file === 'object' && num(toolUseResult.file.numLines, 0) > 0) {
+    const f = toolUseResult.file;
+    const X_ret = Math.max(1, num(f.startLine, req && req.startLine ? req.startLine : 1));
+    const returnedLines = num(f.numLines, 0);
+    const Y_ret = X_ret + returnedLines - 1;
+    const total = Math.max(Y_ret, num(f.totalLines, Y_ret));
+    const totalKnown = num(f.totalLines, 0) > 0;
+    let prefixedBodyBytes = 0;
+    if (strippedContent.length > 0) {
+      prefixedBodyBytes = Buffer.byteLength(strippedContent, 'utf8');
+    } else if (typeof f.content === 'string') {
+      prefixedBodyBytes = Buffer.byteLength(f.content, 'utf8') + totalLinePrefixBytes(Y_ret) - totalLinePrefixBytes(X_ret - 1);
+    }
+    return {
+      ok: true,
+      kind: 'claude_read',
+      statusStart: X_ret,
+      statusEnd: Y_ret,
+      total,
+      totalKnown,
+      startByte: 0,
+      endByte: null,
+      rangeBytes: null,
+      prefixedBodyBytes,
+      X_ret,
+      Y_ret,
+      returnedLines,
+      isByteTruncatedPartial: false,
+    };
+  }
+  const matches = [...strippedContent.matchAll(CLAUDE_LINE_NUM_RE)];
+  if (matches.length > 0) {
+    const X_ret = Number(matches[0][1]);
+    const Y_ret = Number(matches[matches.length - 1][1]);
+    const returnedLines = Math.max(1, Y_ret - X_ret + 1);
+    const total = Math.max(Y_ret, num(req && req.totalLines, 0));
+    // Without file metadata the last returned line is not the end of the
+    // file, so the total is only known when the caller supplies it.
+    const totalKnown = num(req && req.totalLines, 0) > 0;
+    const prefixedBodyBytes = Buffer.byteLength(strippedContent, 'utf8');
+    return {
+      ok: true,
+      kind: 'claude_read',
+      statusStart: X_ret,
+      statusEnd: Y_ret,
+      total,
+      totalKnown,
+      startByte: 0,
+      endByte: null,
+      rangeBytes: null,
+      prefixedBodyBytes,
+      X_ret,
+      Y_ret,
+      returnedLines,
+      isByteTruncatedPartial: false,
+    };
+  }
+  return {
+    ok: false,
+    kind: null,
+    statusStart: null,
+    statusEnd: null,
+    total: null,
+    startByte: 0,
+    endByte: null,
+    rangeBytes: null,
+    prefixedBodyBytes: 0,
+    X_ret: null,
+    Y_ret: null,
+    returnedLines: 0,
+    isByteTruncatedPartial: false,
+  };
+}
+
 function isSaturated(r) {
   return r.returnedLines >= PAGE_LINES || r.prefixedBodyBytes >= PAGE_BYTES || !!r.isByteTruncatedPartial;
 }
@@ -152,8 +294,31 @@ function isSaturated(r) {
 
 function stripErrorWrappers(text) {
   let s = typeof text === 'string' ? text.trim() : '';
-  while (WRAPPER_RE.test(s)) s = s.replace(WRAPPER_RE, '').trim();
+  for (let guard = 0; guard < 8; guard++) {
+    const before = s;
+    while (WRAPPER_RE.test(s)) s = s.replace(WRAPPER_RE, '').trim();
+    // Claude Code wrappers: <tool_use_error>...</tool_use_error> and a
+    // leading "PreToolUse:Read hook error:" prefix (never emitted by Antigravity).
+    s = s.replace(CLAUDE_TOOL_USE_ERROR_OPEN_RE, '').replace(CLAUDE_TOOL_USE_ERROR_CLOSE_RE, '').trim();
+    s = s.replace(CLAUDE_HOOK_ERROR_PREFIX_RE, '').trim();
+    if (s === before) break;
+  }
   return s;
+}
+
+// Normalize a Claude Read `pages` argument the same way the Claude hook's
+// parsePagesOption does ("2" -> "2-2", "1 - 5" -> "1-5"); missing or empty
+// -> ''. Unparseable values are kept trimmed so they only match themselves.
+function normalizeReadPages(raw) {
+  if (raw === undefined || raw === null) return '';
+  const s = String(raw).trim();
+  if (s === '') return '';
+  const m = /^(\d{1,6})(?:\s*-\s*(\d{1,6}))?$/.exec(s);
+  if (!m) return 'invalid:' + s.slice(0, 64);
+  const p1 = Number(m[1]);
+  const p2 = m[2] !== undefined ? Number(m[2]) : p1;
+  if (!(p1 >= 1 && p2 >= p1)) return 'invalid:' + s.slice(0, 64);
+  return p1 + '-' + p2;
 }
 
 function normalizeDenial(rec) {
@@ -167,11 +332,27 @@ function normalizeDenial(rec) {
     const step = /^\d+$/.test(m[2]) ? Number(m[2]) : m[2];
     return { kind: 'deny_dup', sha8: m[1], citedStep: step, denyMsgBytes, text };
   }
+  m = CLAUDE_DENY_DUP_RE.exec(text);
+  if (m) {
+    return { kind: 'deny_dup', sha8: m[3].toLowerCase(), citedStep: 'earlier', denyMsgBytes, text };
+  }
   m = DENY_RANGE_RE.exec(text);
   if (m) {
     return {
       kind: 'deny_range',
       fileName: m[1].trim(),
+      fullBytes: Number(m[2]),
+      totalLines: Number(m[3]),
+      maxSpan: Number(m[4]),
+      denyMsgBytes,
+      text,
+    };
+  }
+  m = CLAUDE_DENY_RANGE_RE.exec(text);
+  if (m) {
+    return {
+      kind: 'deny_range',
+      fileName: m[1].replace(/^.*\[token-governor\]\s*/i, '').replace(/^<tool_use_error>\s*/i, '').trim(),
       fullBytes: Number(m[2]),
       totalLines: Number(m[3]),
       maxSpan: Number(m[4]),
@@ -201,16 +382,42 @@ function fullPrefixedBytesFor(p) {
 // ---------------------------------------------------------------------------
 // C.1 Epochs
 
+function isClaudeCompactBoundary(rec) {
+  return !!rec && rec.type === 'system' && rec.subtype === 'compact_boundary';
+}
+
+function isClaudeCompactSummary(rec) {
+  return !!rec && rec.type === 'user' && rec.isCompactSummary === true;
+}
+
 function isEpochBoundary(rec) {
-  return !!rec && rec.type === 'CHECKPOINT' && rec.source === 'SYSTEM' &&
-    typeof rec.content === 'string' && rec.content.startsWith(COMPACT_PREFIX);
+  if (!rec || typeof rec !== 'object') return false;
+  if (rec.type === 'CHECKPOINT' && rec.source === 'SYSTEM' &&
+    typeof rec.content === 'string' && rec.content.startsWith(COMPACT_PREFIX)) {
+    return true;
+  }
+  return isClaudeCompactBoundary(rec) || isClaudeCompactSummary(rec);
 }
 
 function assignEpochs(records) {
   const out = new Array(records.length);
   let e = 0;
+  let sawClaudeBoundary = false;
   for (let i = 0; i < records.length; i++) {
-    if (isEpochBoundary(records[i])) e += 1;
+    const rec = records[i];
+    if (rec && rec.type === 'assistant') {
+      sawClaudeBoundary = false;
+    }
+    if (isClaudeCompactBoundary(rec)) {
+      e += 1;
+      sawClaudeBoundary = true;
+    } else if (isClaudeCompactSummary(rec)) {
+      if (!sawClaudeBoundary) e += 1;
+      sawClaudeBoundary = false;
+    } else if (isEpochBoundary(rec)) {
+      e += 1;
+      sawClaudeBoundary = false;
+    }
     out[i] = e;
   }
   return out;
@@ -263,6 +470,11 @@ function extractConversation(records, opts = {}) {
   const childSpawnCtx = {};
   const userInputRecIdxs = [];
   let pending = [];
+  const claudeTurnsByKey = new Map();
+  const claudeUsageByTurn = new Map();
+  const pendingById = new Map();
+  const claudePendingNoId = [];
+  const seenClaudeToolUseIds = new Set();
   let userPrompts = 0;
   let hasTokenGovernorSystemNotice = false;
   let currentTurn = null;
@@ -275,6 +487,214 @@ function extractConversation(records, opts = {}) {
     }
     if (rec.type === 'SYSTEM_MESSAGE' && typeof rec.content === 'string' && rec.content.includes('[token-governor]')) {
       hasTokenGovernorSystemNotice = true;
+    }
+    if (rec.type === 'tg_notice' || rec._tgNotice === true) {
+      hasTokenGovernorSystemNotice = true;
+      if (rec.type === 'tg_notice') continue;
+    }
+    if (rec.type === 'attachment') {
+      if (rec.attachment && rec.attachment.type === 'hook_additional_context' && containsTokenGovernor(rec.attachment.content)) {
+        hasTokenGovernorSystemNotice = true;
+      }
+      continue;
+    }
+    if (rec.type === 'system') {
+      if (containsTokenGovernor(rec.content) || containsTokenGovernor(rec.hookAdditionalContext)) {
+        hasTokenGovernorSystemNotice = true;
+      }
+      continue;
+    }
+    if (rec.type === 'assistant') {
+      const msg = rec.message && typeof rec.message === 'object' ? rec.message : null;
+      const rawKey = (msg && typeof msg.id === 'string' && msg.id) ||
+        (typeof rec.msgId === 'string' && rec.msgId) ||
+        (typeof rec.requestId === 'string' && rec.requestId) ||
+        '';
+      const mapKey = rawKey ? (epochs[i] + '|' + rawKey) : '';
+      let turn = mapKey ? claudeTurnsByKey.get(mapKey) : null;
+      const ts = parseTsMs(rec.timestamp || rec.created_at);
+      if (!turn) {
+        turn = {
+          idx: turns.length,
+          recIdx: i,
+          stepIndex: i,
+          tsMs: ts,
+          epoch: epochs[i],
+          input: 0,
+          cacheRead: 0,
+          output: 0,
+          ctx: 0,
+          calls: [],
+          results: [],
+          hasSubagentSpawn: false,
+        };
+        turns.push(turn);
+        claudeUsageByTurn.set(turn, { rawIn: 0, cacheCreate: 0, cacheRead: 0, output: 0 });
+        if (mapKey) claudeTurnsByKey.set(mapKey, turn);
+      } else if (!Number.isFinite(turn.tsMs) && Number.isFinite(ts)) {
+        turn.tsMs = ts;
+      }
+      const u = (msg && msg.usage && typeof msg.usage === 'object')
+        ? msg.usage
+        : (rec.usage && typeof rec.usage === 'object' ? rec.usage : null);
+      if (u) {
+        const st = claudeUsageByTurn.get(turn);
+        st.rawIn = Math.max(st.rawIn, num(u.input_tokens));
+        st.cacheCreate = Math.max(st.cacheCreate, num(u.cache_creation_input_tokens));
+        st.cacheRead = Math.max(st.cacheRead, num(u.cache_read_input_tokens));
+        st.output = Math.max(st.output, num(u.output_tokens));
+        turn.input = st.rawIn + st.cacheCreate;
+        turn.cacheRead = st.cacheRead;
+        turn.output = st.output;
+        turn.ctx = turn.input + turn.cacheRead;
+      }
+      const rawToolUses = Array.isArray(rec.toolUses)
+        ? rec.toolUses
+        : (msg && Array.isArray(msg.content) ? msg.content.filter((b) => b && b.type === 'tool_use') : []);
+      for (const b of rawToolUses) {
+        if (!b || typeof b !== 'object') continue;
+        const callId = typeof b.id === 'string' ? b.id.trim() : '';
+        if (callId) {
+          if (seenClaudeToolUseIds.has(callId)) continue;
+          seenClaudeToolUseIds.add(callId);
+        }
+        const name = typeof b.name === 'string' ? b.name : '';
+        const rawArgs = b.args && typeof b.args === 'object'
+          ? b.args
+          : (b.input && typeof b.input === 'object' ? b.input : {});
+        const call = { name, args: rawArgs, callId };
+        const ci = turn.calls.length;
+        turn.calls.push(call);
+        const item = { call, ci, turn };
+        if (callId) pendingById.set(callId, item);
+        else claudePendingNoId.push(item);
+      }
+      continue;
+    }
+    if (rec.type === 'user') {
+      if (containsTokenGovernor(rec.hookText)) {
+        hasTokenGovernorSystemNotice = true;
+      }
+      const msg = rec.message && typeof rec.message === 'object' ? rec.message : null;
+      const isCompactTr = Array.isArray(rec.toolResults);
+      const trList = isCompactTr
+        ? rec.toolResults
+        : (msg && Array.isArray(msg.content) ? msg.content.filter((b) => b && b.type === 'tool_result') : []);
+      if (trList.length === 0) {
+        const isPrompt = rec.isUserPrompt === true ||
+          (!rec.isMeta && !rec.isCompactSummary && !rec.isVisibleInTranscriptOnly && hasNonEmptyUserText(msg));
+        if (isPrompt) {
+          userPrompts += 1;
+          userInputRecIdxs.push(i);
+        }
+        continue;
+      }
+      const matchedPairs = trList.map((tr) => {
+        const tid = tr && typeof tr.tool_use_id === 'string' ? tr.tool_use_id.trim() : '';
+        let p = null;
+        if (tid && pendingById.has(tid)) {
+          p = pendingById.get(tid);
+          pendingById.delete(tid);
+        } else if (!tid && claudePendingNoId.length > 0) {
+          p = claudePendingNoId.shift();
+        }
+        return { tr, tid, p };
+      });
+      const readPairCount = matchedPairs.filter((x) => x.p && x.p.call.name === 'Read').length;
+      const agentPairCount = matchedPairs.filter((x) => x.p && (x.p.call.name === 'Agent' || x.p.call.name === 'Task')).length;
+      for (const { tr, tid, p } of matchedPairs) {
+        if (!p || !tr) continue;
+        const compactItem = isCompactTr || tr._compact === true || typeof tr.resBytes === 'number';
+        const isError = tr.is_error === true;
+        const text = compactItem
+          ? (typeof tr.denialText === 'string' ? tr.denialText : '')
+          : extractToolResultText(tr.content);
+        const resBytes = compactItem ? num(tr.resBytes, 0) : Buffer.byteLength(text, 'utf8');
+        let trToolUseResult = null;
+        if (!compactItem) {
+          if (tr.toolUseResult && typeof tr.toolUseResult === 'object') {
+            trToolUseResult = tr.toolUseResult;
+          } else if (rec.toolUseResult && typeof rec.toolUseResult === 'object') {
+            if (trList.length === 1) trToolUseResult = rec.toolUseResult;
+            else if (p.call.name === 'Read' && readPairCount === 1 && rec.toolUseResult.file) trToolUseResult = rec.toolUseResult;
+            else if ((p.call.name === 'Agent' || p.call.name === 'Task') && agentPairCount === 1 && (rec.toolUseResult.agentId || rec.toolUseResult.agent_id)) trToolUseResult = rec.toolUseResult;
+          }
+        }
+        const preParsed = compactItem
+          ? (tr.readParsed || null)
+          : (tr.content && typeof tr.content === 'object' && !Array.isArray(tr.content) && tr.content._parsed ? tr.content._parsed : null);
+        const preAgentId = compactItem && typeof tr.agentId === 'string' ? tr.agentId : '';
+
+        const result = { recIdx: i, name: p.call.name, bytes: resBytes, status: isError ? 'ERROR' : 'SUCCESS', read: null };
+        p.turn.results.push(result);
+
+        if (!isError && (p.call.name === 'Agent' || p.call.name === 'Task')) {
+          p.turn.hasSubagentSpawn = true;
+          const typeName = safeTypeName(p.call.args.subagent_type);
+          const agentId = preAgentId || extractClaudeAgentId(trToolUseResult, text);
+          const childConvId = agentId ? makeClaudeSubagentConvId(opts.convId, agentId) : '';
+          if (childConvId) {
+            childRefs.add(childConvId);
+            if (typeName && !childTypes[childConvId]) childTypes[childConvId] = typeName;
+            if (!Number.isFinite(childSpawnCtx[childConvId])) childSpawnCtx[childConvId] = p.turn.ctx;
+          }
+        }
+        if (p.call.name !== 'Read') continue;
+        const a = p.call.args;
+        const targetPath = typeof a.file_path === 'string' ? a.file_path : '';
+        const hasOffset = a.offset !== undefined && a.offset !== null;
+        const hasLimit = a.limit !== undefined && a.limit !== null && num(a.limit, 0) > 0;
+        const X_req = hasLimit
+          ? (hasOffset ? Math.max(1, num(a.offset, 1)) : 1)
+          : (hasOffset ? Math.max(1, num(a.offset, 1)) : null);
+        const Y_req = hasLimit ? (X_req + num(a.limit) - 1) : null;
+        const bounded = hasLimit;
+        const read = {
+          recIdx: i,
+          turnIdx: p.turn.idx,
+          stepIndex: i,
+          plannerStep: p.turn.stepIndex,
+          callId: p.call.callId || tid,
+          tsMs: parseTsMs(rec.timestamp || rec.created_at),
+          epoch: epochs[i],
+          targetPath,
+          fileKey: normalizeTargetPath(targetPath),
+          ext: extOf(targetPath),
+          X_req,
+          Y_req,
+          byteOffReq: 0,
+          pages: normalizeReadPages(a.pages),
+          bounded,
+          outcome: 'other',
+          parsed: null,
+          denial: null,
+        };
+        // Only error results (raw is_error === true, or a compacted record that
+        // carries denialText, which the indexer stores for is_error only) can be
+        // hook denials. A successful Read of a file whose body merely quotes the
+        // denial wording must never be classified as a denial.
+        const denialEligible = isError || (compactItem && typeof tr.denialText === 'string' && tr.denialText.length > 0);
+        const denial = (text && denialEligible)
+          ? normalizeDenial({ content: text })
+          : null;
+        if (denial) {
+          read.outcome = denial.kind;
+          read.denial = denial;
+        } else if (!isError) {
+          const parsed = preParsed
+            ? { ...preParsed }
+            : (compactItem ? { ok: false } : parseClaudeRead(text, trToolUseResult, { startLine: X_req, endLine: Y_req }));
+          if (parsed && parsed.ok) {
+            read.outcome = 'read';
+            read.parsed = parsed;
+          } else {
+            read.outcome = 'read_raw';
+          }
+        }
+        result.read = read;
+        reads.push(read);
+      }
+      continue;
     }
     if (rec.type === 'PLANNER_RESPONSE') {
       const calls = Array.isArray(rec.tool_calls) ? rec.tool_calls : [];
@@ -383,7 +803,7 @@ function extractConversation(records, opts = {}) {
   return {
     convId: opts.convId || '',
     role,
-    subType: opts.subType || null,
+    subType: safeTypeName(opts.subType) || opts.subType || null,
     turns,
     reads,
     epochs,
@@ -426,10 +846,39 @@ function isManageSubagentCall(name) {
 }
 function isInvokeSubagentCall(name) {
   const n = String(name || '');
-  return /subagent/i.test(n) && !isManageSubagentCall(n);
+  return n === 'Agent' || n === 'Task' || (/subagent/i.test(n) && !isManageSubagentCall(n));
 }
 function safeTypeName(v) {
-  return typeof v === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(v) ? v : null;
+  if (typeof v !== 'string') return null;
+  const stripped = v.trim().replace(/^[A-Za-z0-9._-]+:/, '');
+  return /^[A-Za-z0-9._-]{1,64}$/.test(stripped) ? stripped : null;
+}
+function isValidIdToken(v) {
+  return typeof v === 'string' && CONV_ID_TOKEN_RE.test(v) && v !== '.' && v !== '..';
+}
+function makeClaudeSubagentConvId(parentConvId, agentId) {
+  const rawAgent = typeof agentId === 'string' ? agentId.trim().replace(/^agent-/i, '') : '';
+  if (!isValidIdToken(rawAgent)) return '';
+  const parent = typeof parentConvId === 'string' ? parentConvId.trim() : '';
+  if (isValidIdToken(parent)) {
+    const combined = parent + '--agent-' + rawAgent;
+    if (combined.length <= 128 && isValidIdToken(combined)) return combined;
+  }
+  const fallback = 'agent-' + rawAgent;
+  return fallback.length <= 128 && isValidIdToken(fallback) ? fallback : '';
+}
+function extractClaudeAgentId(toolUseResult, text) {
+  if (toolUseResult && typeof toolUseResult === 'object') {
+    const raw = typeof toolUseResult.agentId === 'string' ? toolUseResult.agentId
+      : (typeof toolUseResult.agent_id === 'string' ? toolUseResult.agent_id : '');
+    const cleaned = raw.trim();
+    if (cleaned && isValidIdToken(cleaned.replace(/^agent-/, ''))) return cleaned;
+  }
+  if (typeof text === 'string' && text) {
+    const m = CLAUDE_AGENT_ID_RE.exec(text);
+    if (m && m[1] && isValidIdToken(m[1].replace(/^agent-/, ''))) return m[1];
+  }
+  return '';
 }
 
 // Text-only consecutive turn pairs used to refine bytesPerToken.
@@ -688,6 +1137,7 @@ function duplicateDeltaTokens(conv, read, bpt, telemetryLookup) {
   const d = read.denial;
   const readTel = resolveReadTelemetry(telemetryLookup, read);
   const readByteOff = (r) => num(r.byteOffReq !== undefined ? r.byteOffReq : r.byteOff, 0);
+  const readPages = (r) => (typeof r.pages === 'string' ? r.pages : '');
   // Locate the prior confirmed read.
   let prev = null;
   if (typeof d.citedStep === 'number') {
@@ -699,12 +1149,15 @@ function duplicateDeltaTokens(conv, read, bpt, telemetryLookup) {
         r.fileKey === read.fileKey &&
         r.X_req === read.X_req &&
         r.Y_req === read.Y_req &&
-        readByteOff(r) === readByteOff(read)
+        readByteOff(r) === readByteOff(read) &&
+        readPages(r) === readPages(read)
       )));
   }
   if (!prev) {
+    // Only reads of the same page selection (Claude PDF `pages`; '' for
+    // everything else) can be the prior copy of the denied content.
     const same = conv.reads.filter((r) => (r.outcome === 'read' || r.outcome === 'read_raw') && r.recIdx < read.recIdx &&
-      r.epoch === read.epoch && r.fileKey === read.fileKey);
+      r.epoch === read.epoch && r.fileKey === read.fileKey && readPages(r) === readPages(read));
     prev = same.find((r) => r.X_req === read.X_req && r.Y_req === read.Y_req && readByteOff(r) === readByteOff(read)) ||
       same[same.length - 1] || null;
   }
@@ -793,13 +1246,20 @@ function telescopeRangeSlicing(fileReads, turns, info, bpt) {
 
 // True when the union of complete (non-byte-truncated, startByte === 0)
 // returned [X_ret, Y_ret] spans covers 1..total.
+// A read whose total line count is unknown (totalKnown === false) never
+// supplies the total, so a partial result cannot claim full coverage.
+function knownTotalLines(p) {
+  if (!p || p.totalKnown === false) return 0;
+  return num(p.total, 0);
+}
+
 function fullyCovered(reads, totalHint) {
   let total = num(totalHint, 0);
   const spans = [];
   for (const r of reads) {
     const p = r.parsed;
     if (!p) continue;
-    total = Math.max(total, num(p.total, 0));
+    total = Math.max(total, knownTotalLines(p));
     if (p.isByteTruncatedPartial || num(p.startByte, 0) > 0) continue;
     if (p.returnedLines > 0 && Number.isFinite(p.X_ret) && Number.isFinite(p.Y_ret)) spans.push([p.X_ret, p.Y_ret]);
   }
@@ -873,7 +1333,7 @@ function analyzeConversation(records, opts = {}) {
   for (const [k, fileReads] of groups) {
     const first = fileReads[0];
     const fullBytes = fullBytesByFile.has(k) ? fullBytesByFile.get(k) : undefined;
-    const total = fileReads.reduce((m, r) => Math.max(m, num(r.parsed.total)), totalByFile.get(k) || 0);
+    const total = fileReads.reduce((m, r) => Math.max(m, knownTotalLines(r.parsed)), totalByFile.get(k) || 0);
     if (fullBytes !== undefined ? !(fullBytes > roleMaxBytes) : !(total > roleMaxSpan)) continue;
     let fp = { value: null };
     let avgBpl = 0;
@@ -906,7 +1366,7 @@ function analyzeConversation(records, opts = {}) {
     const denied = new Set(prevT.results.filter((r) => r.read && r.read.denial).map((r) => r.read.fileKey));
     if (denied.size === 0 || t.calls.length === 0) continue;
     const retryOnly = t.calls.every((c) => READ_TOOLS.has(c.name) &&
-      denied.has(normalizeTargetPath(c.args.Path || c.args.AbsolutePath || '')));
+      denied.has(normalizeTargetPath(c.args.Path || c.args.AbsolutePath || c.args.file_path || '')));
     if (retryOnly) push('1c', t, -t.input, -t.cacheRead, -t.output);
   }
 
@@ -953,8 +1413,9 @@ function buildTrees(convIds, childMap) {
 // 1d header shedding for a lean subagent conversation.
 function headerSheddingEvents(child, parentTurn1Ctx, baselines) {
   if (!child || !baselines) return [];
-  const H = child.subType === 'lean-auditor' ? baselines.research
-    : child.subType === 'lean-worker' ? baselines.self : null;
+  const st = safeTypeName(child.subType);
+  const H = st === 'lean-auditor' ? baselines.research
+    : st === 'lean-worker' ? baselines.self : null;
   if (!(num(H, 0) > 0)) return [];
   const bench = parentTurn1Ctx > 0 ? Math.min(parentTurn1Ctx, H) : H;
   const save = Math.max(0, bench - child.turn1Ctx);
@@ -1014,7 +1475,8 @@ function overDelegationEvents(root, subs, bpt = DEFAULT_BYTES_PER_TOKEN) {
 }
 
 function isLeanSubType(subType) {
-  return subType === 'lean-worker' || subType === 'lean-auditor';
+  const st = safeTypeName(subType);
+  return st === 'lean-worker' || st === 'lean-auditor';
 }
 
 function isTier2Eligible(tree) {
@@ -1385,6 +1847,7 @@ module.exports = {
   stripTimestampHeaders,
   totalLinePrefixBytes,
   parseGenericRead,
+  parseClaudeRead,
   isSaturated,
   stripErrorWrappers,
   normalizeDenial,
@@ -1396,6 +1859,11 @@ module.exports = {
   baseNameOf,
   uuidsIn,
   conversationIdFields,
+  makeClaudeSubagentConvId,
+  extractClaudeAgentId,
+  extractToolResultText,
+  hasNonEmptyUserText,
+  containsTokenGovernor,
   fullyCovered,
   tier1PositiveSavings,
   extractConversation,

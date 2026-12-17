@@ -32,7 +32,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     '1a': 'Tokens saved when PreToolUse matched a file SHA-256 hash + line range already in active chat context and blocked re-reading identical text.',
     '1b': 'Tokens avoided by reading bounded line ranges of large text files instead of loading the full file into context.',
     '1b_enforced': 'Causal hook savings: tokens avoided on large files (> 32 KB main / > 36 KB helper) after PreToolUse denied an unbounded read and forced <= 600/800-line slices.',
-    '1b_guided': 'Rule-guided voluntary savings: tokens avoided when the agent proactively passed StartLine/EndLine on a large file in a governed session without needing a denial first.',
+    '1b_guided': 'Rule-guided voluntary savings: tokens avoided when the agent proactively passed StartLine/EndLine or offset/limit on a large file in a governed session without needing a denial first.',
     '1d': 'Tokens saved on every subagent turn by running lean-worker or lean-auditor (built-in tools only) instead of loading full MCP server tool schemas.',
     '2': 'Estimated main-session replay savings from delegating multi-file work, shown only when local A/B benchmark calibration summaries exist on disk (0 otherwise).',
     '1c_1e': 'Honest negative deduction for extra tokens spent recovering from a hook denial (1c) or spawning a subagent on a small cold chat where startup overhead exceeded inline work (1e).',
