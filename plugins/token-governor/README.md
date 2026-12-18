@@ -1,12 +1,12 @@
 # Token Governor for Google Antigravity
 
-Token Governor (`v0.3.0`) is a plugin for Google Antigravity (`agy` command-line tool and code editor) that reduces AI input token use on Windows, macOS, and Linux. It uses only built-in Node.js 22+ modules (`fs`, `path`, `os`, `crypto`, and `perf_hooks`; zero external `npm` packages, zero background daemons, and zero network calls), keeps your selected AI model (`Model: "inherit"`), keeps Antigravity's built-in permission prompts and terminal sandbox rules, and runs alongside `trailmark-antigravity`. A companion bundle for Anthropic Claude Code and Claude Desktop's **Code** tab lives in `plugins/token-governor-claude/`, and an optional local live savings dashboard lives at the repository root (`dashboard.ps1` + `dashboard/`).
+Token Governor (`v0.3.1`) is a plugin for Google Antigravity (`agy` command-line tool and code editor) that reduces AI input token use on Windows, macOS, and Linux. It uses only built-in Node.js 22+ modules (`fs`, `path`, `os`, `crypto`, and `perf_hooks`; zero external `npm` packages, zero background daemons, and zero network calls), keeps your selected AI model (`Model: "inherit"`), keeps Antigravity's built-in permission prompts and terminal sandbox rules, and runs alongside `trailmark-antigravity`. A companion bundle for Anthropic Claude Code and Claude Desktop's **Code** tab lives in `plugins/token-governor-claude/`, and an optional local live savings dashboard lives at the repository root (`dashboard.ps1` + `dashboard/`).
 
 In a 4-turn multi-file comparison measured in Antigravity, Token Governor reduced total input tokens in the main session by `57.7%` (`858,000` down to `363,000`), reduced the largest single turn by `39.5%` (`121,000` down to `73,000`), and reduced combined input tokens across the main session and helper sessions by `33.0%` (`1,306,000` down to `875,000`). When extra Model Context Protocol (MCP) tool servers were connected in Antigravity, helper step-1 tool-list size dropped from about `25,800` tokens to `13,500`-`14,700` tokens.
 
 ## Files Included in This Bundle
 
-- `plugin.json`: Antigravity plugin manifest (`token-governor` `v0.3.0`).
+- `plugin.json`: Antigravity plugin manifest (`token-governor` `v0.3.1`).
 - `hooks.json` and `scripts/token-governor.js`:
   - **Before opening a file (`PreToolUse` on `read_file` and `view_file`, `--pre-read`):**
     - **Keeps permission prompts intact:** Returns `"allow"` only for regular single-link files inside your open project folders (`workspacePaths`) when no parent folder is a symbolic link or Windows folder junction. Returns `"ask"` for files outside your project, missing files, multi-link files, or linked paths so Antigravity shows its normal approval prompt. Terminal commands (`run_command`) are not hooked.

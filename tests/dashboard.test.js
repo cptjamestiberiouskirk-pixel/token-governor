@@ -4673,3 +4673,515 @@ test('codex PR11 E: fallback Claude reads without file metadata keep the total l
   const b = E.analyzeConversation(records, { convId: 'conv-e', role: 'coord', telemetry });
   assert.ok(b.events.some((e) => e.tier === '1b' && e.uncached > 0), 'known total yields 1b savings');
 });
+
+// ---------------------------------------------------------------------------
+// Issue #12 regressions (v0.3.1) + P50/P90 KPI split CSS alignment
+
+test('Issue #12.1: duplicateDeltaTokens matches latest post-edit read without telemetry and matches shaId generation + offset:1 full-file equivalence', () => {
+  const bigBody = '   1\t' + 'a'.repeat(9994) + '\n';
+  const smallBody = '   1\t' + 'b'.repeat(994) + '\n';
+  assert.equal(Buffer.byteLength(bigBody, 'utf8'), 10000);
+  assert.equal(Buffer.byteLength(smallBody, 'utf8'), 1000);
+
+  const claudeDupText = (sha8, rangeLabel = 'lines 1-50') =>
+    `[token-governor] Identical content for app.js (${rangeLabel}, SHA-256 ${sha8}, unchanged on disk) is already in active context. Reuse it directly instead of re-reading.`;
+
+  // Sub-case A: transcript-only (no telemetry). Read 10,000B -> Edit -> re-Read 1,000B -> deny_dup.
+  // Must credit the latest 1,000B post-edit generation (~206 tokens at bpt=4), NOT the stale 10,000B pre-edit read (~2,456 tokens).
+  const dupMsgA = claudeDupText('22222222');
+  const denyBytesA = Buffer.byteLength(dupMsgA, 'utf8');
+  const recsNoTel = [
+    { type: 'user', timestamp: iso(0), message: { role: 'user', content: 'update app.js' } },
+    {
+      type: 'assistant', timestamp: iso(1),
+      message: {
+        id: 'm_a1',
+        usage: { input_tokens: 2000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 40 },
+        content: [{ type: 'tool_use', id: 'tu_r1', name: 'Read', input: { file_path: '/repo/app.js', offset: 1, limit: 50 } }],
+      },
+    },
+    {
+      type: 'user', timestamp: iso(2),
+      toolUseResult: { file: { filePath: '/repo/app.js', startLine: 1, numLines: 50, totalLines: 120 } },
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_r1', content: bigBody }] },
+    },
+    {
+      type: 'assistant', timestamp: iso(3),
+      message: {
+        id: 'm_a2',
+        usage: { input_tokens: 500, cache_creation_input_tokens: 0, cache_read_input_tokens: 4500, output_tokens: 60 },
+        content: [{ type: 'tool_use', id: 'tu_ed', name: 'Edit', input: { file_path: '/repo/app.js' } }],
+      },
+    },
+    {
+      type: 'user', timestamp: iso(4),
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_ed', content: 'edited' }] },
+    },
+    {
+      type: 'assistant', timestamp: iso(5),
+      message: {
+        id: 'm_a3',
+        usage: { input_tokens: 400, cache_creation_input_tokens: 0, cache_read_input_tokens: 4900, output_tokens: 40 },
+        content: [{ type: 'tool_use', id: 'tu_r2', name: 'Read', input: { file_path: '/repo/app.js', offset: 1, limit: 50 } }],
+      },
+    },
+    {
+      type: 'user', timestamp: iso(6),
+      toolUseResult: { file: { filePath: '/repo/app.js', startLine: 1, numLines: 50, totalLines: 60 } },
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_r2', content: smallBody }] },
+    },
+    {
+      type: 'assistant', timestamp: iso(7),
+      message: {
+        id: 'm_a4',
+        usage: { input_tokens: 300, cache_creation_input_tokens: 0, cache_read_input_tokens: 5200, output_tokens: 40 },
+        content: [{ type: 'tool_use', id: 'tu_d1', name: 'Read', input: { file_path: '/repo/app.js', offset: 1, limit: 50 } }],
+      },
+    },
+    {
+      type: 'user', timestamp: iso(8),
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_d1', is_error: true, content: dupMsgA }] },
+    },
+    {
+      type: 'assistant', timestamp: iso(9),
+      message: {
+        id: 'm_a5',
+        usage: { input_tokens: 200, cache_creation_input_tokens: 0, cache_read_input_tokens: 5400, output_tokens: 30 },
+        content: [{ type: 'text', text: 'done' }],
+      },
+    },
+  ];
+  const resNoTel = E.analyzeConversation(recsNoTel, { convId: 'iss12-1a-notel', bytesPerToken: 4 });
+  const evNoTel1a = resNoTel.events.filter((e) => e.tier === '1a');
+  assert.equal(evNoTel1a.length, 1);
+  const expectedSmallTokens = Math.round((1000 - denyBytesA) / 4);
+  assert.equal(evNoTel1a[0].uncached, expectedSmallTokens, 'transcript-only deny_dup credits latest 1,000B post-edit read, not stale 10,000B pre-edit read');
+
+  // Sub-case B: telemetry shaId generation matching (including revert to earlier SHA) +
+  // unbounded Read({ file_path }) (X_req: null, Y_req: null) <-> Read({ file_path, offset: 1 }) (X_req: 1, Y_req: null) equivalence.
+  const tinySliceBody = '  10\t' + 'c'.repeat(74) + '\n';
+  const dupFull2 = claudeDupText('22222222', 'full file');
+  const dupFull1 = claudeDupText('11111111', 'full file');
+  const recsTel = [
+    { type: 'user', timestamp: iso(10), message: { role: 'user', content: 'inspect full app.js' } },
+    // Read #1 (callId: c1, shaId: 11111111, 10,000B, omitted offset -> X_req: null, Y_req: null)
+    {
+      type: 'assistant', timestamp: iso(11),
+      message: {
+        id: 'm_b1',
+        usage: { input_tokens: 2000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 40 },
+        content: [{ type: 'tool_use', id: 'c1', name: 'Read', input: { file_path: '/repo/app.js' } }],
+      },
+    },
+    {
+      type: 'user', timestamp: iso(12),
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: bigBody }] },
+    },
+    // Read #2 (callId: c2, shaId: 22222222, 1,000B, omitted offset -> X_req: null, Y_req: null)
+    {
+      type: 'assistant', timestamp: iso(13),
+      message: {
+        id: 'm_b2',
+        usage: { input_tokens: 500, cache_creation_input_tokens: 0, cache_read_input_tokens: 4500, output_tokens: 40 },
+        content: [{ type: 'tool_use', id: 'c2', name: 'Read', input: { file_path: '/repo/app.js' } }],
+      },
+    },
+    {
+      type: 'user', timestamp: iso(14),
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c2', content: smallBody }] },
+    },
+    // Read #2b (callId: c2b, bounded slice offset:10, limit:5, 80B) so same[same.length - 1] is NOT the full-file read!
+    {
+      type: 'assistant', timestamp: iso(15),
+      message: {
+        id: 'm_b2b',
+        usage: { input_tokens: 300, cache_creation_input_tokens: 0, cache_read_input_tokens: 4800, output_tokens: 30 },
+        content: [{ type: 'tool_use', id: 'c2b', name: 'Read', input: { file_path: '/repo/app.js', offset: 10, limit: 5 } }],
+      },
+    },
+    {
+      type: 'user', timestamp: iso(16),
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c2b', content: tinySliceBody }] },
+    },
+    // Deny #1 (callId: c3, offset: 1 -> X_req: 1, Y_req: null, sha=22222222) -> matches Read #2 via equivRange + shaId
+    {
+      type: 'assistant', timestamp: iso(17),
+      message: {
+        id: 'm_b3',
+        usage: { input_tokens: 300, cache_creation_input_tokens: 0, cache_read_input_tokens: 5100, output_tokens: 40 },
+        content: [{ type: 'tool_use', id: 'c3', name: 'Read', input: { file_path: '/repo/app.js', offset: 1 } }],
+      },
+    },
+    {
+      type: 'user', timestamp: iso(18),
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c3', is_error: true, content: dupFull2 }] },
+    },
+    // Deny #2 after revert to earlier disk content (callId: c4, offset: 1, sha=11111111) -> matches Read #1 by shaId even though Read #2 was later
+    {
+      type: 'assistant', timestamp: iso(19),
+      message: {
+        id: 'm_b4',
+        usage: { input_tokens: 300, cache_creation_input_tokens: 0, cache_read_input_tokens: 5400, output_tokens: 40 },
+        content: [{ type: 'tool_use', id: 'c4', name: 'Read', input: { file_path: '/repo/app.js', offset: 1 } }],
+      },
+    },
+    {
+      type: 'user', timestamp: iso(20),
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c4', is_error: true, content: dupFull1 }] },
+    },
+    {
+      type: 'assistant', timestamp: iso(21),
+      message: {
+        id: 'm_b5',
+        usage: { input_tokens: 200, cache_creation_input_tokens: 0, cache_read_input_tokens: 5600, output_tokens: 20 },
+        content: [{ type: 'text', text: 'finished' }],
+      },
+    },
+  ];
+  const telB = [
+    { v: 1, ev: 'confirm_read', convId: 'iss12-1a-tel', callId: 'c1', shaId: '11111111aaaa', fullBytes: 10000, bin: 0, ext: '.js', bounded: 0, startLine: -1, endLine: -1, byteOff: -1 },
+    { v: 1, ev: 'confirm_read', convId: 'iss12-1a-tel', callId: 'c2', shaId: '22222222bbbb', fullBytes: 1000, bin: 0, ext: '.js', bounded: 0, startLine: -1, endLine: -1, byteOff: -1 },
+    { v: 1, ev: 'confirm_read', convId: 'iss12-1a-tel', callId: 'c2b', shaId: '22222222cccc', fullBytes: 1000, bin: 0, ext: '.js', bounded: 1, startLine: 10, endLine: 14, byteOff: -1 },
+    { v: 1, ev: 'deny_dup', convId: 'iss12-1a-tel', callId: 'c3', shaId: '22222222bbbb', fullBytes: 1000, bin: 0, ext: '.js', bounded: 0, startLine: 1, endLine: -1, byteOff: -1 },
+    { v: 1, ev: 'deny_dup', convId: 'iss12-1a-tel', callId: 'c4', shaId: '11111111aaaa', fullBytes: 10000, bin: 0, ext: '.js', bounded: 0, startLine: 1, endLine: -1, byteOff: -1 },
+  ];
+  const resTel = E.analyzeConversation(recsTel, { convId: 'iss12-1a-tel', bytesPerToken: 4, telemetry: telB });
+  const uncached1a = resTel.events.filter((e) => e.tier === '1a' && e.uncached > 0).map((e) => e.uncached);
+  const expDup2 = Math.round((1000 - Buffer.byteLength(dupFull2, 'utf8')) / 4);
+  const expDup1 = Math.round((10000 - Buffer.byteLength(dupFull1, 'utf8')) / 4);
+  assert.deepEqual(uncached1a, [expDup2, expDup1], 'c3 matches Read #2 (sha 22222222 + offset:1 equivRange) and c4 matches Read #1 after revert to sha 11111111');
+
+  // Verify offset:1 <-> omitted offset equivRange even with zero telemetry when trailing slice c2b exists.
+  const resEquivNoTel = E.analyzeConversation(recsTel.slice(0, 9).concat([recsTel[11]]), { convId: 'iss12-1a-equiv', bytesPerToken: 4 });
+  const equiv1a = resEquivNoTel.events.filter((e) => e.tier === '1a' && e.uncached > 0).map((e) => e.uncached);
+  assert.deepEqual(equiv1a, [expDup2], 'offset:1 deny_dup matches latest full-file Read({ file_path }) via equivRange rather than trailing bounded slice');
+
+  // Verify conflicting SHA telemetry never credits a provably different file generation.
+  const conflictRecs = [recsTel[0], recsTel[1], recsTel[2], recsTel[7], recsTel[8], recsTel[11]];
+  const conflictTel = [
+    { v: 1, ev: 'confirm_read', convId: 'iss12-1a-conflict', callId: 'c1', shaId: '11111111aaaa', fullBytes: 10000, bin: 0, ext: '.js', bounded: 0, startLine: -1, endLine: -1, byteOff: -1 },
+    { v: 1, ev: 'deny_dup', convId: 'iss12-1a-conflict', callId: 'c3', shaId: '22222222bbbb', fullBytes: 1000, bin: 0, ext: '.js', bounded: 0, startLine: 1, endLine: -1, byteOff: -1 },
+  ];
+  const resConflict = E.analyzeConversation(conflictRecs, { convId: 'iss12-1a-conflict', bytesPerToken: 4, telemetry: conflictTel });
+  assert.equal(resConflict.events.filter((e) => e.tier === '1a').length, 0, 'deny_dup with conflicting shaId must credit 0 tokens instead of stale 11111111 generation');
+});
+
+test('Issue #12.2: Claude 1d baselines calibrate from Explore, Plan, general-purpose, and subagent meta.json while isolating ide/cli and using zero fallback constants', async (t) => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tg-iss12-1d-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const ideBrain = path.join(tmp, 'ide-brain');
+  const cliBrain = path.join(tmp, 'cli-brain');
+  const claudeRoot = path.join(tmp, 'claude');
+
+  const writeAg = (brainDir, convId, recs) => {
+    const dir = path.join(brainDir, convId, '.system_generated', 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'transcript_full.jsonl'), recs.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+  };
+
+  // IDE root: spawns a subagent typed "Explore" (88000), a real "research" (25000), lean-auditor (14000), and lean-worker (16000).
+  // IDE "Explore" must NOT enter ide.research (so ide.research stays 25000 -> lean-auditor saves 11000), and ide.self has no baseline -> lean-worker saves 0.
+  const ideParent = '55555555-5555-4555-8555-555555555551';
+  const ideExplore = '55555555-5555-4555-8555-555555555552';
+  const ideResearch = '55555555-5555-4555-8555-555555555553';
+  const ideAud = '55555555-5555-4555-8555-555555555554';
+  const ideWrk = '55555555-5555-4555-8555-555555555555';
+  writeAg(ideBrain, ideParent, [
+    planner(1, 10, {
+      input: 140000,
+      calls: [
+        { name: 'invoke_subagent', args: { TypeName: 'Explore' } },
+        { name: 'invoke_subagent', args: { TypeName: 'research' } },
+        { name: 'invoke_subagent', args: { TypeName: 'lean-auditor' } },
+        { name: 'invoke_subagent', args: { TypeName: 'lean-worker' } },
+      ],
+    }),
+    generic(2, 11, JSON.stringify({ conversationId: ideExplore })),
+    generic(3, 12, JSON.stringify({ conversationId: ideResearch })),
+    generic(4, 13, JSON.stringify({ conversationId: ideAud })),
+    generic(5, 14, JSON.stringify({ conversationId: ideWrk })),
+  ]);
+  writeAg(ideBrain, ideExplore, [planner(1, 11, { input: 88000 })]);
+  writeAg(ideBrain, ideResearch, [planner(1, 12, { input: 25000 })]);
+  writeAg(ideBrain, ideAud, [planner(1, 13, { input: 14000 })]);
+  writeAg(ideBrain, ideWrk, [planner(1, 14, { input: 16000 })]);
+
+  // CLI root: spawns lean-auditor (14000) and lean-worker (16000) with zero cli baselines -> 0 1d savings.
+  const cliParent = '66666666-6666-4666-8666-666666666661';
+  const cliAud = '66666666-6666-4666-8666-666666666662';
+  const cliWrk = '66666666-6666-4666-8666-666666666663';
+  writeAg(cliBrain, cliParent, [
+    planner(1, 15, {
+      input: 140000,
+      calls: [
+        { name: 'invoke_subagent', args: { TypeName: 'lean-auditor' } },
+        { name: 'invoke_subagent', args: { TypeName: 'lean-worker' } },
+      ],
+    }),
+    generic(2, 16, JSON.stringify({ conversationId: cliAud })),
+    generic(3, 17, JSON.stringify({ conversationId: cliWrk })),
+  ]);
+  writeAg(cliBrain, cliAud, [planner(1, 16, { input: 14000 })]);
+  writeAg(cliBrain, cliWrk, [planner(1, 17, { input: 16000 })]);
+
+  // Claude root: parent (140000) spawns Explore (90000), Plan (100000), general-purpose (110000),
+  // an omitted-subagent_type Agent call backed by agent-gpmeta.meta.json {"agentType":"general-purpose"} (110000),
+  // token-governor:lean-auditor (15000), and token-governor:lean-worker (20000).
+  const clProj = path.join(claudeRoot, 'builtin-proj');
+  const clSess = 'sess-builtin-1d';
+  const clSubDir = path.join(clProj, clSess, 'subagents');
+  fs.mkdirSync(clSubDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(clProj, `${clSess}.jsonl`),
+    [
+      {
+        type: 'assistant',
+        timestamp: iso(20),
+        message: {
+          id: 'cl_p1',
+          usage: { input_tokens: 140000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 100 },
+          content: [
+            { type: 'tool_use', id: 'tu_exp', name: 'Agent', input: { subagent_type: 'Explore' } },
+            { type: 'tool_use', id: 'tu_pln', name: 'Agent', input: { subagent_type: 'Plan' } },
+            { type: 'tool_use', id: 'tu_gp1', name: 'Agent', input: { subagent_type: 'general-purpose' } },
+            { type: 'tool_use', id: 'tu_gpm', name: 'Agent', input: { description: 'omitted subagent_type' } },
+            { type: 'tool_use', id: 'tu_aud', name: 'Agent', input: { subagent_type: 'token-governor:lean-auditor' } },
+            { type: 'tool_use', id: 'tu_wrk', name: 'Agent', input: { subagent_type: 'token-governor:lean-worker' } },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        timestamp: iso(21),
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'tu_exp', content: 'ok', toolUseResult: { agentId: 'exp1' } },
+            { type: 'tool_result', tool_use_id: 'tu_pln', content: 'ok', toolUseResult: { agentId: 'pln1' } },
+            { type: 'tool_result', tool_use_id: 'tu_gp1', content: 'ok', toolUseResult: { agentId: 'gp1' } },
+            { type: 'tool_result', tool_use_id: 'tu_gpm', content: 'ok', toolUseResult: { agentId: 'gpmeta' } },
+            { type: 'tool_result', tool_use_id: 'tu_aud', content: 'ok', toolUseResult: { agentId: 'la1' } },
+            { type: 'tool_result', tool_use_id: 'tu_wrk', content: 'ok', toolUseResult: { agentId: 'lw1' } },
+          ],
+        },
+      },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n',
+    'utf8',
+  );
+  const writeClSub = (subDir, agentId, inputTokens, metaObj = null) => {
+    fs.writeFileSync(
+      path.join(subDir, `agent-${agentId}.jsonl`),
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: iso(22),
+        message: { id: `m_${agentId}`, usage: { input_tokens: inputTokens, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 40 }, content: [] },
+      }) + '\n',
+      'utf8',
+    );
+    if (metaObj) {
+      fs.writeFileSync(path.join(subDir, `agent-${agentId}.meta.json`), JSON.stringify(metaObj), 'utf8');
+    }
+  };
+  writeClSub(clSubDir, 'exp1', 90000);
+  writeClSub(clSubDir, 'pln1', 100000);
+  writeClSub(clSubDir, 'gp1', 110000);
+  // Start WITHOUT agent-gpmeta.meta.json on disk so we verify late meta.json discovery via pollOnce() while agent-gpmeta.jsonl is unchanged.
+  writeClSub(clSubDir, 'gpmeta', 110000, null);
+  writeClSub(clSubDir, 'la1', 15000);
+  writeClSub(clSubDir, 'lw1', 20000);
+
+  const idx = createIndexer({
+    brainRoots: [{ path: ideBrain, env: 'ide' }, { path: cliBrain, env: 'cli' }],
+    claudeProjectsRoots: [claudeRoot],
+    telemetryDir: null,
+    watchTelemetry: false,
+    now: () => Date.now(),
+  });
+  await idx.start();
+  try {
+    const trees = idx.getTrees();
+    const tCl = trees.find((tr) => tr.rootId === clSess);
+    const tIde = trees.find((tr) => tr.rootId === ideParent);
+    const tCli = trees.find((tr) => tr.rootId === cliParent);
+    assert.ok(tCl && tIde && tCli);
+
+    const clAud1d = tCl.events.filter((e) => e.tier === '1d' && e.convId === `${clSess}--agent-la1`);
+    const clWrk1d = tCl.events.filter((e) => e.tier === '1d' && e.convId === `${clSess}--agent-lw1`);
+    assert.equal(clAud1d.length, 1);
+    assert.equal(clAud1d[0].uncached, 80000, 'Claude lean-auditor saves median([90000, 100000]) - 15000 = 80000');
+    assert.equal(clWrk1d.length, 1);
+    assert.equal(clWrk1d[0].uncached, 90000, 'Claude lean-worker saves 110000 - 20000 = 90000');
+
+    // Remove gp1 while gpmeta still lacks meta.json -> lean-worker temporarily drops to 0 1d.
+    fs.rmSync(path.join(clSubDir, 'agent-gp1.jsonl'));
+    idx.sweepOnce();
+    const tClNoMeta = idx.getTrees().find((tr) => tr.rootId === clSess);
+    assert.equal(
+      tClNoMeta.events.filter((e) => e.tier === '1d' && e.convId === `${clSess}--agent-lw1`).length,
+      0,
+      'without gp1 or gpmeta.meta.json, lean-worker has 0 self baseline',
+    );
+
+    // Write agent-gpmeta.meta.json AFTER start() while agent-gpmeta.jsonl size/mtime stay untouched, then run pollOnce().
+    fs.writeFileSync(path.join(clSubDir, 'agent-gpmeta.meta.json'), JSON.stringify({ agentType: 'general-purpose' }), 'utf8');
+    await idx.pollOnce();
+    const tClAfter = idx.getTrees().find((tr) => tr.rootId === clSess);
+    const clWrkMetaOnly = tClAfter.events.filter((e) => e.tier === '1d' && e.convId === `${clSess}--agent-lw1`);
+    assert.equal(clWrkMetaOnly.length, 1);
+    assert.equal(clWrkMetaOnly[0].uncached, 90000, 'pollOnce() picks up late agent-gpmeta.meta.json agentType while .jsonl is unchanged');
+
+    // Verify ide and cli remain completely isolated from Claude built-in types and ide ignores "Explore".
+    const ide1d = tIde.events.filter((e) => e.tier === '1d');
+    assert.equal(ide1d.length, 1, 'ide lean-worker gets 0 1d because ide has no self baseline');
+    assert.equal(ide1d[0].convId, ideAud);
+    assert.equal(ide1d[0].uncached, 11000, 'ide research bucket uses only exact research (25000), ignoring ide Explore (88000) and claude Explore/Plan');
+    assert.equal(tCli.events.filter((e) => e.tier === '1d').length, 0, 'cli remains uncontaminated with 0 1d events');
+  } finally {
+    idx.stop();
+  }
+
+  // Separate Claude indexer with ONLY lean-auditor + lean-worker and zero built-in subagents -> 0 Tier-1d tokens (zero hardcoded fallbacks).
+  const leanOnlyRoot = path.join(tmp, 'claude-lean-only');
+  const loProj = path.join(leanOnlyRoot, 'lo-proj');
+  const loSess = 'sess-lean-only';
+  const loSubDir = path.join(loProj, loSess, 'subagents');
+  fs.mkdirSync(loSubDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(loProj, `${loSess}.jsonl`),
+    [
+      {
+        type: 'assistant',
+        timestamp: iso(30),
+        message: {
+          id: 'lo_p1',
+          usage: { input_tokens: 140000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 80 },
+          content: [
+            { type: 'tool_use', id: 'lo_aud', name: 'Agent', input: { subagent_type: 'token-governor:lean-auditor' } },
+            { type: 'tool_use', id: 'lo_wrk', name: 'Agent', input: { subagent_type: 'token-governor:lean-worker' } },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        timestamp: iso(31),
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'lo_aud', content: 'ok', toolUseResult: { agentId: 'laonly' } },
+            { type: 'tool_result', tool_use_id: 'lo_wrk', content: 'ok', toolUseResult: { agentId: 'lwonly' } },
+          ],
+        },
+      },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n',
+    'utf8',
+  );
+  writeClSub(loSubDir, 'laonly', 15000);
+  writeClSub(loSubDir, 'lwonly', 20000);
+
+  const loIdx = createIndexer({
+    brainRoots: [],
+    claudeProjectsRoots: [leanOnlyRoot],
+    telemetryDir: null,
+    watchTelemetry: false,
+    now: () => TS0,
+  });
+  await loIdx.start();
+  try {
+    const tLo = loIdx.getTrees().find((tr) => tr.rootId === loSess);
+    assert.ok(tLo);
+    assert.equal(tLo.events.filter((e) => e.tier === '1d').length, 0, 'Claude with zero built-in subagents reports 0 Tier-1d tokens (no hardcoded fallback)');
+  } finally {
+    loIdx.stop();
+  }
+});
+
+test('Issue #12.3: stripSystemReminders strips only unnumbered leading/trailing external wrappers and preserves literal <system-reminder> tags inside numbered file lines', () => {
+  const literalFile = '1\t<system-reminder>\n2\t' + 'x'.repeat(10000) + '\n3\t</system-reminder>';
+  assert.equal(Buffer.byteLength(literalFile, 'utf8'), 10043);
+
+  // 1. Bare 3-line file containing literal <system-reminder> ... </system-reminder> on numbered lines 1..3.
+  const rBare = E.parseClaudeRead(literalFile, null, {});
+  assert.equal(rBare.ok, true);
+  assert.equal(rBare.prefixedBodyBytes, 10043, 'numbered file lines mentioning <system-reminder> must not be stripped');
+  assert.deepEqual([rBare.X_ret, rBare.Y_ret, rBare.returnedLines], [1, 3, 3]);
+
+  // 2. Same 3-line file wrapped with external leading and trailing <system-reminder> blocks.
+  const wrapped = '<system-reminder>hook</system-reminder>\n' + literalFile + '\n<system-reminder>malware note</system-reminder>\n';
+  const rWrapped = E.parseClaudeRead(wrapped, null, {});
+  assert.equal(rWrapped.ok, true);
+  assert.equal(rWrapped.prefixedBodyBytes, 10044, 'external wrappers stripped while 3 numbered lines (10,044B with trailing LF) stay intact');
+  assert.deepEqual([rWrapped.X_ret, rWrapped.Y_ret, rWrapped.returnedLines], [1, 3, 3]);
+
+  // 3. End-to-end analyzeConversation: reading that 3-line file and hitting Claude deny_dup credits > 2,000 Tier-1a tokens.
+  const dupText = '[token-governor] Identical content for prompt.md (lines 1-3, SHA-256 deadbeef, unchanged on disk) is already in active context. Reuse it directly instead of re-reading.';
+  const recs = [
+    { type: 'user', timestamp: iso(0), message: { role: 'user', content: 'read prompt.md' } },
+    {
+      type: 'assistant', timestamp: iso(1),
+      message: {
+        id: 'sr_m1',
+        usage: { input_tokens: 1500, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 30 },
+        content: [{ type: 'tool_use', id: 'sr_r1', name: 'Read', input: { file_path: '/repo/prompt.md', offset: 1, limit: 3 } }],
+      },
+    },
+    {
+      type: 'user', timestamp: iso(2),
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'sr_r1', content: wrapped }] },
+    },
+    {
+      type: 'assistant', timestamp: iso(3),
+      message: {
+        id: 'sr_m2',
+        usage: { input_tokens: 400, cache_creation_input_tokens: 0, cache_read_input_tokens: 4000, output_tokens: 30 },
+        content: [{ type: 'tool_use', id: 'sr_d1', name: 'Read', input: { file_path: '/repo/prompt.md', offset: 1, limit: 3 } }],
+      },
+    },
+    {
+      type: 'user', timestamp: iso(4),
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'sr_d1', is_error: true, content: dupText }] },
+    },
+    {
+      type: 'assistant', timestamp: iso(5),
+      message: {
+        id: 'sr_m3',
+        usage: { input_tokens: 200, cache_creation_input_tokens: 0, cache_read_input_tokens: 4300, output_tokens: 20 },
+        content: [{ type: 'text', text: 'reused' }],
+      },
+    },
+  ];
+  const conv = E.analyzeConversation(recs, { convId: 'iss12-3-e2e', bytesPerToken: 4 });
+  const ev1a = conv.events.filter((e) => e.tier === '1a');
+  assert.equal(ev1a.length, 1);
+  assert.ok(ev1a[0].uncached > 2000, `expected > 2000 Tier-1a tokens for 10,044B file, got ${ev1a[0].uncached}`);
+
+  // 4. Linear O(N) performance check on 15,000 repeated unclosed <system-reminder> tags (zero ReDoS backtracking).
+  const unclosedFlood = '<system-reminder>\n'.repeat(15000);
+  const t0 = performance.now();
+  const floodOut = E.stripSystemReminders(unclosedFlood);
+  const elapsedMs = performance.now() - t0;
+  assert.equal(floodOut, unclosedFlood);
+  assert.ok(elapsedMs < 50, `expected stripSystemReminders O(N) scan < 50ms, took ${elapsedMs.toFixed(2)}ms`);
+});
+
+test('P50/P90 KPI split card CSS aligns columns from top and stacks pill below hero metric', () => {
+  const css = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'styles.css'), 'utf8');
+  const extractRule = (selector) => {
+    const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    const m = new RegExp(`(?:^|\\n)\\s*${esc}\\s*\\{([^}]*)\\}`).exec(css);
+    return m ? m[1] : null;
+  };
+
+  const kpiSplit = extractRule('.kpi-split');
+  assert.ok(kpiSplit, '.kpi-split rule exists');
+  assert.match(kpiSplit, /align-items\s*:\s*start\s*;/, '.kpi-split aligns columns at top');
+
+  const metricBodyRow = extractRule('.kpi-metric-col .kpi-body-row');
+  assert.ok(metricBodyRow, '.kpi-metric-col .kpi-body-row rule exists');
+  assert.match(metricBodyRow, /flex-direction\s*:\s*column\s*;/, 'stacks hero number and pill vertically');
+  assert.match(metricBodyRow, /align-items\s*:\s*flex-start\s*;/, 'left-aligns stacked hero number and pill');
+
+  const divider = extractRule('.kpi-col-divider');
+  assert.ok(divider, '.kpi-col-divider rule exists');
+  assert.match(divider, /align-self\s*:\s*stretch\s*;/, 'divider stretches vertically across split columns');
+});
