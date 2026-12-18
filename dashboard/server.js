@@ -799,31 +799,59 @@ function buildSnapshotPayload(indexer, params, nowMs) {
   };
 }
 
+function alignedBucketCount(startMs, endMs, stepMs) {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return 1;
+  const step = Math.max(1, Math.floor(Number.isFinite(stepMs) && stepMs > 0 ? stepMs : 60000));
+  const count = Math.floor(endMs / step) - Math.floor(startMs / step) + 1;
+  return Number.isFinite(count) && count > 1 ? count : 1;
+}
+
 function resolveBucketPlan(params, startMs, endMs) {
-  const span = Math.max(1, endMs - startMs + 1);
+  const p = params && typeof params === 'object' ? params : {};
+  const s = Number.isFinite(startMs) ? startMs : 0;
+  const e = Number.isFinite(endMs) ? Math.max(s, endMs) : s;
+  const rawSpan = e - s + 1;
+  const span = Number.isFinite(rawSpan) && rawSpan > 1 ? rawSpan : 1;
   const minForCap = Math.ceil(span / MAX_BUCKETS);
+  const maxPresetStep = BUCKET_STEPS[BUCKET_STEPS.length - 1];
+  const stepUpForCap = (curStep) => {
+    const nextTarget = curStep < maxPresetStep
+      ? curStep + 1
+      : Math.max(curStep + maxPresetStep, Math.ceil(span / (MAX_BUCKETS - 1)));
+    const candidate = Number.isFinite(nextTarget) ? snapBucketStep(nextTarget) : curStep * 2;
+    const grown = candidate > curStep ? candidate : curStep * 2;
+    return Number.isFinite(grown) ? grown : Number.MAX_VALUE;
+  };
 
   let explicitReq = null;
-  if (params.rawBucketMs !== null) {
-    const n = Number(params.rawBucketMs);
+  if (p.rawBucketMs !== null && p.rawBucketMs !== undefined) {
+    const n = Number(p.rawBucketMs);
     if (Number.isFinite(n) && n > 0) explicitReq = Math.floor(n);
-  } else if (params.rawBucket && Object.prototype.hasOwnProperty.call(BUCKET_PRESETS, params.rawBucket)) {
-    explicitReq = BUCKET_PRESETS[params.rawBucket];
+  } else if (p.rawBucket && Object.prototype.hasOwnProperty.call(BUCKET_PRESETS, p.rawBucket)) {
+    explicitReq = BUCKET_PRESETS[p.rawBucket];
   }
 
   if (explicitReq === null) {
     const autoTarget = Math.max(60000, Math.ceil(span / 120), minForCap);
-    const step = snapBucketStep(autoTarget);
+    let step = Number.isFinite(autoTarget) ? snapBucketStep(autoTarget) : Number.MAX_VALUE;
+    while (alignedBucketCount(s, e, step) > MAX_BUCKETS) {
+      const nextStep = stepUpForCap(step);
+      if (nextStep <= step) break;
+      step = nextStep;
+    }
     return { requestedBucketMs: step, effectiveBucketMs: step, autoCoarsened: false };
   }
 
   const requestedBucketMs = Math.max(60000, explicitReq);
-  const needsCoarsen = Math.ceil(span / requestedBucketMs) > MAX_BUCKETS;
-  let effectiveBucketMs;
-  if (needsCoarsen) {
-    effectiveBucketMs = snapBucketStep(Math.max(60000, requestedBucketMs, minForCap));
-  } else {
-    effectiveBucketMs = requestedBucketMs;
+  let effectiveBucketMs = requestedBucketMs;
+  if (alignedBucketCount(s, e, effectiveBucketMs) > MAX_BUCKETS) {
+    const baseTarget = Math.max(60000, requestedBucketMs, minForCap);
+    effectiveBucketMs = Number.isFinite(baseTarget) ? snapBucketStep(baseTarget) : Number.MAX_VALUE;
+    while (alignedBucketCount(s, e, effectiveBucketMs) > MAX_BUCKETS) {
+      const nextStep = stepUpForCap(effectiveBucketMs);
+      if (nextStep <= effectiveBucketMs) break;
+      effectiveBucketMs = nextStep;
+    }
   }
   const autoCoarsened = effectiveBucketMs > explicitReq;
   return { requestedBucketMs, effectiveBucketMs, autoCoarsened };
@@ -832,13 +860,17 @@ function resolveBucketPlan(params, startMs, endMs) {
 function buildTimeseriesPayload(indexer, params, nowMs) {
   const { convById, filtered, startMs, endMs } = filterDataset(indexer, params, nowMs);
   const { requestedBucketMs, effectiveBucketMs, autoCoarsened } = resolveBucketPlan(params, startMs, endMs);
-  const span = Math.max(1, endMs - startMs + 1);
-  const n = Math.max(1, Math.min(MAX_BUCKETS, Math.ceil(span / effectiveBucketMs)));
+  const alignedStartMs = Math.floor(startMs / effectiveBucketMs) * effectiveBucketMs;
+  const n = Math.max(1, Math.min(MAX_BUCKETS, alignedBucketCount(startMs, endMs, effectiveBucketMs)));
 
+  // Lock buckets to wall-clock multiples of effectiveBucketMs so completed
+  // historical buckets never drift or split across rolling-window refreshes.
+  // Clamp bucket 0's label to startMs so every bucket tsMs stays within
+  // [startMs, endMs] while buckets i >= 1 sit on exact wall-clock boundaries.
   const acc = new Array(n);
   for (let i = 0; i < n; i++) {
     acc[i] = {
-      tsMs: startMs + i * effectiveBucketMs,
+      tsMs: Math.max(startMs, alignedStartMs + i * effectiveBucketMs),
       posSum: 0,
       penSum: 0,
       calibratedTokens: 0,
@@ -848,7 +880,7 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
   }
 
   const idxOf = (tsMs) => {
-    const raw = Math.floor((tsMs - startMs) / effectiveBucketMs);
+    const raw = Math.floor((tsMs - alignedStartMs) / effectiveBucketMs);
     if (raw < 0) return 0;
     if (raw >= n) return n - 1;
     return raw;
@@ -1522,6 +1554,8 @@ module.exports = {
   computeLiveContextTokens,
   computeLiveContextDetails,
   snapBucketStep,
+  alignedBucketCount,
+  resolveBucketPlan,
   estimateTreeReadCount,
   treeHasReads,
   parseQueryParams,

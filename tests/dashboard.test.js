@@ -5191,3 +5191,246 @@ test('P50/P90 KPI split card CSS aligns columns from top and stacks pill below h
   assert.ok(divider, '.kpi-col-divider rule exists');
   assert.match(divider, /align-self\s*:\s*stretch\s*;/, 'divider stretches vertically across split columns');
 });
+
+test('server: /api/timeseries locks completed buckets to wall-clock boundaries across rolling refreshes and coarsens 1441-bucket spans', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-ts-align-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  const pub = path.join(tmp, 'public');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+  fs.mkdirSync(pub, { recursive: true });
+  fs.writeFileSync(path.join(pub, 'index.html'), '<!doctype html><html><body><h1>TG</h1></body></html>\n');
+  fs.writeFileSync(path.join(pub, 'styles.css'), 'body { color: #eee; }\n');
+  fs.writeFileSync(path.join(pub, 'app.js'), 'window.TGApp = true;\n');
+  fs.writeFileSync(path.join(pub, 'stage-webgl.js'), 'window.TGStage = { ok: true };\n');
+
+  const ID_DAY = 'bbbbbbbb-0000-4000-8000-000000000001';
+  const ID_EDGE = 'bbbbbbbb-0000-4000-8000-000000000002';
+  const ID_MAIN = 'bbbbbbbb-0000-4000-8000-000000000003';
+  const ID_SUB = 'bbbbbbbb-0000-4000-8000-000000000004';
+
+  const bodySmall = listing(1, 60, 60, () => 'm'.repeat(42));
+  const dupSmall = dupMsg('m.md', 'cafe1234', 2);
+  const rngLarge = rangeMsg('large.md', 64000, 1000, 600);
+  const sliceLarge = listing(1, 250, 1000, () => 'z'.repeat(56));
+
+  // Conversation ~24h before baseNow so custom 1441-minute spans have events at both ends.
+  writeTranscript(brain, ID_DAY, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(-82760), content: 'day0' },
+    planner(1, -82755, { input: 12000, output: 60, calls: [readCall('/w/m.md', 1, 60)] }),
+    generic(2, -82754, bodySmall),
+    planner(3, -82750, { input: 12200, cacheRead: 2500, output: 60, calls: [readCall('/w/m.md', 1, 60)] }),
+    denied(4, -82749, dupSmall),
+    planner(5, -82748, { input: 400, cacheRead: 14700, output: 45 }),
+  ]);
+
+  // Leading-edge tree at 02:00:40Z..02:00:47Z: inside +0s [02:00:35Z, 03:00:35Z],
+  // aged out at +17s [02:00:52Z, 03:00:52Z] and +43s [02:01:18Z, 03:01:18Z].
+  writeTranscript(brain, ID_EDGE, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(40), content: 'edge' },
+    planner(1, 41, { input: 15000, output: 50, calls: [readCall('/w/m.md', 1, 60)] }),
+    generic(2, 42, bodySmall),
+    planner(3, 45, { input: 15200, cacheRead: 2600, output: 50, calls: [readCall('/w/m.md', 1, 60)] }),
+    denied(4, 46, dupSmall),
+    planner(5, 47, { input: 350, cacheRead: 17800, output: 40 }),
+  ]);
+
+  // Interior governed tree with sub-minute events/turns straddling :18s, :35s, and :52s:
+  // - Minute +15m (02:15): turns at :05s, :25s, :45s, :55s with two 1a events (:45s, :55s)
+  // - Minute +27m (02:27): 1c retry at :32s and 1b bounded slice at :53s
+  // - Minute +42m (02:42): 1d + Tier-2 lean-worker delegation across :04s, :19s, :48s, :55s
+  writeTranscript(brain, ID_MAIN, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(904), content: 'main' },
+    planner(1, 905, { input: 95000, output: 90, calls: [readCall('/w/m.md', 1, 60)] }),
+    generic(2, 906, bodySmall),
+    planner(3, 925, {
+      input: 1200, cacheRead: 95000, output: 80,
+      calls: [readCall('/w/n.md', 1, 60), readCall('/w/m.md', 1, 60)],
+    }),
+    generic(4, 926, bodySmall),
+    denied(5, 926, dupSmall),
+    planner(6, 945, { input: 900, cacheRead: 96000, output: 70 }),
+    planner(7, 955, { input: 800, cacheRead: 96900, output: 65 }),
+    planner(8, 1632, { input: 1500, cacheRead: 97700, output: 95, calls: [readCall('/w/large.md')] }),
+    denied(9, 1633, rngLarge),
+    planner(10, 1653, { input: 600, cacheRead: 99200, output: 75, calls: [readCall('/w/large.md', 1, 250)] }),
+    generic(11, 1654, sliceLarge),
+    planner(12, 2524, {
+      input: 65000, cacheRead: 99800, output: 110,
+      calls: [{ name: 'invoke_subagent', args: { Model: 'm', Prompt: 'impl', Role: 'worker', TypeName: 'lean-worker' } }],
+    }),
+    generic(13, 2525, `Created the following subagent:\n{"conversationId": "${ID_SUB}"}`),
+    planner(14, 2575, { input: 1800, cacheRead: 88000, output: 90 }),
+  ]);
+  writeTranscript(brain, ID_SUB, [
+    planner(1, 2539, { input: 9000, output: 60 }),
+    planner(2, 2568, { input: 1400, cacheRead: 9000, output: 55 }),
+  ]);
+
+  fs.writeFileSync(path.join(tel, 'events-2026-12.jsonl'), [
+    JSON.stringify({ v: 1, ts: TS0 - 82750000, ev: 'confirm_read', convId: ID_DAY, projId: 'alpha', projName: 'Project Alpha' }),
+    JSON.stringify({ v: 1, ts: TS0 + 42000, ev: 'confirm_read', convId: ID_EDGE, projId: 'alpha', projName: 'Project Alpha' }),
+    JSON.stringify({ v: 1, ts: TS0 + 910000, ev: 'confirm_read', convId: ID_MAIN, projId: 'alpha', projName: 'Project Alpha' }),
+  ].join('\n') + '\n');
+
+  const baseNow = TS0 + 3600000 + 35000; // 2026-12-16T03:00:35Z (unaligned :35s offset)
+  let curNow = baseNow;
+
+  const idx = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    telemetryDir: tel,
+    watchTelemetry: false,
+    now: () => curNow,
+    baselines: { ide: { research: 40000, self: 40000 } },
+    tier2Calibration: { savingsRate: 0.25 },
+  });
+  const srv = S.createDashboardServer({
+    indexer: idx,
+    port: 0,
+    publicDir: pub,
+    now: () => curNow,
+    pingMs: 1000,
+    versionPollMs: 500,
+  });
+
+  try {
+    const info = await srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+
+    // 1. Rolling window=1h&bucket=1m stability across +0s (:35s), +17s (:52s), and +43s (next minute :18s).
+    const offsetsMs = [0, 17000, 43000];
+    const runsByKey = new Map();
+
+    for (const off of offsetsMs) {
+      curNow = baseNow + off;
+      for (const mode of [1, 2, 3, 4]) {
+        const tiers = mode === 4 ? ['all'] : ['verified', 'all'];
+        for (const tier of tiers) {
+          const q = `?window=1h&bucket=1m&cohort=all&mode=${mode}&tier=${tier}`;
+          const snap = (await httpReq(info.port, '/api/snapshot' + q, { headers: auth })).json;
+          const ts = (await httpReq(info.port, '/api/timeseries' + q, { headers: auth })).json;
+
+          assert.equal(ts.effectiveBucketMs, 60000);
+          assert.equal(ts.autoCoarsened, false);
+          assert.equal(ts.buckets[0].tsMs, ts.startMs, 'bucket 0 tsMs clamped to startMs');
+          for (let i = 0; i < ts.buckets.length; i++) {
+            const b = ts.buckets[i];
+            assert.ok(b.tsMs >= ts.startMs && b.tsMs <= ts.endMs, `bucket ${i} tsMs within [startMs, endMs]`);
+            if (i >= 1) {
+              assert.equal(b.tsMs % 60000, 0, `interior bucket ${i} locked to exact 1m wall-clock boundary`);
+            }
+          }
+
+          if (mode === 4) {
+            assert.ok(Math.abs(ts.summary.deltaPeakTokens - snap.kpis.peakSavedTokens) < 1e-6,
+              `off=${off} mode=4 deltaPeakTokens matches snapshot`);
+          } else {
+            const sumNet = ts.buckets.reduce((s, b) => s + b.netTokens, 0);
+            const sumCal = ts.buckets.reduce((s, b) => s + b.calibratedTokens, 0);
+            assert.ok(Math.abs(sumNet - snap.kpis.totalSavedTokens) < 1e-6,
+              `off=${off} mode=${mode} tier=${tier}: bucket sumNet=${sumNet} vs snap=${snap.kpis.totalSavedTokens}`);
+            assert.ok(Math.abs(ts.summary.netTokens - snap.kpis.totalSavedTokens) < 1e-6,
+              `off=${off} mode=${mode} tier=${tier}: summary.netTokens matches snapshot`);
+            assert.ok(Math.abs(sumCal - snap.overall.calibratedTokens) < 1e-6,
+              `off=${off} mode=${mode} tier=${tier}: bucket sumCal=${sumCal} vs snap=${snap.overall.calibratedTokens}`);
+          }
+
+          const key = `${mode}:${tier}`;
+          if (!runsByKey.has(key)) runsByKey.set(key, []);
+          runsByKey.get(key).push(ts);
+        }
+      }
+    }
+
+    // Leading-edge ID_EDGE aged out between +0s and +17s, changing total window netTokens,
+    // while every completed interior 1-minute bucket [bucketStart, bucketStart + 60000) inside
+    // the common overlap [maxStartMs, minEndMs + 1) remains bit-for-bit identical.
+    const m1AllRuns = runsByKey.get('1:all');
+    assert.ok(m1AllRuns[0].summary.netTokens > m1AllRuns[1].summary.netTokens,
+      'leading-edge event at 02:00:45Z ages out cleanly when startMs advances from :35s to :52s');
+
+    for (const [key, runs] of runsByKey.entries()) {
+      const maxStartMs = Math.max(...runs.map((r) => r.startMs));
+      const minEndMs = Math.min(...runs.map((r) => r.endMs));
+      const refInterior = runs[0].buckets.filter((b) => b.tsMs >= maxStartMs && b.tsMs + 60000 - 1 <= minEndMs);
+      assert.ok(refInterior.length >= 55, `${key}: expected >= 55 shared completed 1m buckets, got ${refInterior.length}`);
+
+      for (let rIdx = 1; rIdx < runs.length; rIdx++) {
+        const curMap = new Map(runs[rIdx].buckets.map((b) => [b.tsMs, b]));
+        for (const refB of refInterior) {
+          assert.equal(refB.tsMs % 60000, 0, `${key}: completed bucket tsMs is exact multiple of 60000`);
+          const curB = curMap.get(refB.tsMs);
+          assert.ok(curB, `${key} run ${rIdx}: missing aligned bucket ${refB.tsMs}`);
+          assert.deepEqual(curB, refB, `${key} run ${rIdx}: bucket at ${refB.tsMs} drifted across rolling refresh`);
+        }
+      }
+    }
+
+    // Confirm sub-minute events within the same UTC minute stay unified in their single aligned minute.
+    const m1Map0 = new Map(m1AllRuns[0].buckets.map((b) => [b.tsMs, b]));
+    const min15 = m1Map0.get(TS0 + 15 * 60000);
+    const min27 = m1Map0.get(TS0 + 27 * 60000);
+    const min42 = m1Map0.get(TS0 + 42 * 60000);
+    assert.equal(min15.turnCount, 4, '02:15 bucket keeps all 4 turns (:05s, :25s, :45s, :55s) unified');
+    assert.ok(min15.verifiedTokens > 0 && min15.negativeTokens === 0, '02:15 bucket holds both 1a events');
+    assert.equal(min27.turnCount, 2, '02:27 bucket keeps :32s and :53s turns unified');
+    assert.ok(min27.verifiedTokens > 0 && min27.negativeTokens < 0, '02:27 bucket holds 1b savings + 1c retry');
+    assert.equal(min42.turnCount, 4, '02:42 bucket keeps root + subagent turns (:04s, :19s, :48s, :55s) unified');
+    assert.ok(min42.calibratedTokens > 0 && min42.verifiedTokens > 0, '02:42 bucket holds 1d + Tier-2 calibrated savings');
+
+    // 2. Boundary coarsening when alignedBucketCount === 1441 > MAX_BUCKETS (1440), even when span === 86400000 ms.
+    const aligned24hStart = baseNow - 86400000 - 35000; // exact minute multiple
+    const aligned24hEnd = aligned24hStart + 86400000 - 1;
+    assert.equal(S.alignedBucketCount(aligned24hStart, aligned24hEnd, 60000), 1440);
+    const exact1440 = (await httpReq(
+      info.port,
+      `/api/timeseries?startMs=${aligned24hStart}&endMs=${aligned24hEnd}&bucket=1m&cohort=all`,
+      { headers: auth }
+    )).json;
+    assert.equal(exact1440.effectiveBucketMs, 60000);
+    assert.equal(exact1440.autoCoarsened, false);
+    assert.equal(exact1440.bucketCount, 1440);
+
+    const unaligned24hStart = aligned24hStart + 35000; // same 86400000 ms span, straddles 1441 UTC minutes
+    const unaligned24hEnd = unaligned24hStart + 86400000 - 1;
+    assert.equal(unaligned24hEnd - unaligned24hStart + 1, 86400000);
+    assert.equal(S.alignedBucketCount(unaligned24hStart, unaligned24hEnd, 60000), 1441);
+
+    const coarsened1441 = (await httpReq(
+      info.port,
+      `/api/timeseries?startMs=${unaligned24hStart}&endMs=${unaligned24hEnd}&bucket=1m&cohort=all&mode=1&tier=all`,
+      { headers: auth }
+    )).json;
+    const snap1441 = (await httpReq(
+      info.port,
+      `/api/snapshot?startMs=${unaligned24hStart}&endMs=${unaligned24hEnd}&cohort=all&mode=1&tier=all`,
+      { headers: auth }
+    )).json;
+    assert.equal(coarsened1441.requestedBucketMs, 60000);
+    assert.equal(coarsened1441.effectiveBucketMs, 300000, '1441 aligned 1m buckets coarsen cleanly to 5m');
+    assert.equal(coarsened1441.autoCoarsened, true);
+    assert.equal(coarsened1441.bucketCount, S.alignedBucketCount(unaligned24hStart, unaligned24hEnd, 300000));
+    assert.ok(coarsened1441.bucketCount <= S.MAX_BUCKETS);
+    const sum1441 = coarsened1441.buckets.reduce((s, b) => s + b.netTokens, 0);
+    assert.ok(Math.abs(sum1441 - snap1441.kpis.totalSavedTokens) < 1e-6, 'coarsened 1441-minute span matches snapshot');
+
+    // Non-finite and float64 >= 2**53 inputs to exported alignedBucketCount & resolveBucketPlan terminate cleanly.
+    assert.equal(S.alignedBucketCount(NaN, 1000, 60000), 1);
+    assert.equal(S.alignedBucketCount(0, Infinity, 60000), 1);
+    assert.deepEqual(S.resolveBucketPlan(null, 0, Infinity), {
+      requestedBucketMs: 60000,
+      effectiveBucketMs: 60000,
+      autoCoarsened: false,
+    });
+    const bigStep = (2 ** 54) * 604800000;
+    const bigStart = bigStep * (1 - (2 ** -52));
+    const bigEnd = bigStart + 1439 * bigStep + bigStep * (2 ** -51);
+    const bigPlan = S.resolveBucketPlan({ rawBucketMs: null, rawBucket: '1m' }, bigStart, bigEnd);
+    assert.ok(Number.isFinite(bigPlan.effectiveBucketMs) && bigPlan.effectiveBucketMs > bigStep);
+    assert.ok(S.alignedBucketCount(bigStart, bigEnd, bigPlan.effectiveBucketMs) <= S.MAX_BUCKETS);
+  } finally {
+    await srv.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
