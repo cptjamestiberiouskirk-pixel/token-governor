@@ -5162,6 +5162,12 @@ test('Issue #12.3: stripSystemReminders strips only unnumbered leading/trailing 
   const elapsedMs = performance.now() - t0;
   assert.equal(floodOut, unclosedFlood);
   assert.ok(elapsedMs < 50, `expected stripSystemReminders O(N) scan < 50ms, took ${elapsedMs.toFixed(2)}ms`);
+
+  // 5. Length-preserving ASCII case folding preserves UTF-16 offsets across U+0130.
+  const trTail = '1\t\u0130stanbul\n<SYSTEM-REMINDER>malware note</SYSTEM-REMINDER>\n';
+  assert.equal(E.stripSystemReminders(trTail), '1\t\u0130stanbul\n');
+  const trLead = '<System-Reminder>' + '\u0130'.repeat(6) + '</System-Reminder>\n1\tabc\n2\tdef';
+  assert.equal(E.stripSystemReminders(trLead), '1\tabc\n2\tdef');
 });
 
 test('P50/P90 KPI split card CSS aligns columns from top and stacks pill below hero metric', () => {

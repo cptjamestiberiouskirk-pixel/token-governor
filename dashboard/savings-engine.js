@@ -158,8 +158,10 @@ function parseGenericRead(content, req = {}) {
 
 function stripSystemReminders(text) {
   if (typeof text !== 'string' || !text) return '';
-  const lower = text.toLowerCase();
-  if (lower.indexOf(SYS_REMINDER_OPEN) < 0) return text;
+  if (!/<system-reminder>/i.test(text)) return text;
+  const lower = /[A-Z]/.test(text)
+    ? text.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32))
+    : text;
 
   const len = text.length;
   let start = 0;
