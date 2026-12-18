@@ -821,6 +821,49 @@ function createIndexer(options = {}) {
     }
   }
 
+  function readClaudeSubagentMetaType(entry) {
+    if (!entry || entry.kind !== 'claude' || entry.virtual || !entry.parentConvId) return null;
+    if (!Array.isArray(entry.relParts) || entry.relParts.length !== 3) return null;
+    const jsonlName = entry.relParts[2];
+    if (typeof jsonlName !== 'string' || !jsonlName.startsWith('agent-') || !jsonlName.endsWith('.jsonl')) return null;
+    const metaRel = [entry.relParts[0], entry.relParts[1], jsonlName.slice(0, -6) + '.meta.json'];
+    const m = safeClaudeTranscript(entry.claudeRoot, entry.projDirName, metaRel);
+    if (!m || !(Number(m.st.size) > 0 && Number(m.st.size) <= 4096)) return null;
+    let fd = null;
+    try {
+      fd = openReadNoFollow(m.file);
+      if (fd === null) return null;
+      const size = Math.min(4096, Number(m.st.size) || 0);
+      const buf = Buffer.allocUnsafe(size);
+      const n = fs.readSync(fd, buf, 0, size, 0);
+      if (n <= 0) return null;
+      const parsed = JSON.parse(buf.subarray(0, n).toString('utf8'));
+      if (parsed && typeof parsed === 'object' && typeof parsed.agentType === 'string') {
+        return engine.safeTypeName(parsed.agentType);
+      }
+    } catch {
+      return null;
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+      }
+    }
+    return null;
+  }
+
+  function baselineBucketFor(envKey, st) {
+    if (typeof st !== 'string' || !st) return null;
+    if (envKey === 'claude') {
+      const low = st.toLowerCase();
+      if (low === 'explore' || low === 'plan' || st === 'research') return 'research';
+      if (low === 'general-purpose' || st === 'self') return 'self';
+      return null;
+    }
+    if (st === 'research') return 'research';
+    if (st === 'self') return 'self';
+    return null;
+  }
+
   function discoverClaude(desc) {
     if (!desc || !isValidConvId(desc.convId)) return null;
     if (convs.has(desc.convId) && !convs.get(desc.convId).virtual) return convs.get(desc.convId);
@@ -836,6 +879,7 @@ function createIndexer(options = {}) {
       env: 'claude',
       file: t.file,
       parentConvId: desc.parentConvId || null,
+      metaSubType: null,
       cwdCounts: new Map(),
       claudePendingCalls: new Map(),
       // Main session transcripts only: shared subagent rows (isSidechain with
@@ -847,6 +891,7 @@ function createIndexer(options = {}) {
       size: 0,
       version: 0,
     };
+    if (entry.parentConvId) entry.metaSubType = readClaudeSubagentMetaType(entry);
     // A dedicated subagents/agent-<id>.jsonl file is authoritative over shared
     // sidechain rows for the same agent: drop the virtual conversation built
     // from the parent's shared rows so the agent's turns are counted once.
@@ -1009,6 +1054,13 @@ function createIndexer(options = {}) {
         }
       });
       n = kept > 0 ? kept : (linesRead > 0 && entry.version === 0 ? 1 : 0);
+      if (entry.parentConvId) {
+        const nextMetaType = readClaudeSubagentMetaType(entry);
+        if (nextMetaType && nextMetaType !== entry.metaSubType) {
+          entry.metaSubType = nextMetaType;
+          if (n === 0) n = 1;
+        }
+      }
       if (entry.sharedAgents && (kept > 0 || truncated)) syncSharedAgents(entry);
     } else {
       n = readLines(t.file, entry.state, size, (line) => {
@@ -1083,18 +1135,29 @@ function createIndexer(options = {}) {
         bgQueuedIds.delete(desc.convId);
         const e = discoverClaude(desc);
         if (e && ingestConv(e) > 0) changedSet.add(e.convId);
-      } else if (!activeConvSet.has(desc.convId)) {
-        const e = convs.get(desc.convId);
-        if (e && e.kind === 'claude' && e.file === desc.file) {
-          const stSize = desc.size;
-          const stMtime = desc.mtimeMs;
-          const prevCursor = e.state.cursor;
-          if (stSize !== prevCursor || stMtime > e.mtimeMs || withinWin) {
-            const n = ingestConv(e);
-            e.mtimeMs = Math.max(e.mtimeMs, stMtime);
-            if (stSize !== prevCursor || n > 0) e.reactivatedAtMs = tNow;
-            if (withinWin || stSize !== prevCursor || n > 0) activeConvSet.add(e.convId);
-            if (n > 0) changedSet.add(e.convId);
+      } else {
+        if (known.kind === 'claude' && known.file === desc.file && known.parentConvId && !known.metaSubType) {
+          const nextMetaType = readClaudeSubagentMetaType(known);
+          if (nextMetaType) {
+            known.metaSubType = nextMetaType;
+            known.version++;
+            version++;
+            changedSet.add(known.convId);
+          }
+        }
+        if (!activeConvSet.has(desc.convId)) {
+          const e = known;
+          if (e && e.kind === 'claude' && e.file === desc.file) {
+            const stSize = desc.size;
+            const stMtime = desc.mtimeMs;
+            const prevCursor = e.state.cursor;
+            if (stSize !== prevCursor || stMtime > e.mtimeMs || withinWin) {
+              const n = ingestConv(e);
+              e.mtimeMs = Math.max(e.mtimeMs, stMtime);
+              if (stSize !== prevCursor || n > 0) e.reactivatedAtMs = tNow;
+              if (withinWin || stSize !== prevCursor || n > 0) activeConvSet.add(e.convId);
+              if (n > 0) changedSet.add(e.convId);
+            }
           }
         }
       }
@@ -1217,6 +1280,16 @@ function createIndexer(options = {}) {
       polled.add(e.convId);
       const st = lstatSafe(e.file);
       if (!st || st.isSymbolicLink()) continue;
+      if (e.env === 'claude' && e.parentConvId && !e.metaSubType) {
+        const nextMetaType = readClaudeSubagentMetaType(e);
+        if (nextMetaType) {
+          e.metaSubType = nextMetaType;
+          e.version++;
+          version++;
+          e.reactivatedAtMs = tNow;
+          changedSet.add(e.convId);
+        }
+      }
       if (Number(st.size) === e.state.cursor && Number(st.mtimeMs) === e.mtimeMs) continue;
       if (ingestConv(e) > 0) {
         e.reactivatedAtMs = tNow;
@@ -1656,7 +1729,8 @@ function createIndexer(options = {}) {
       }
     }
     for (const [id, a] of analyzed) {
-      const st = childTypeMap.get(id);
+      const e = convs.get(id);
+      const st = childTypeMap.get(id) || (e && e.metaSubType) || null;
       if (st && !a.subType) analyzed.set(id, { ...a, subType: st });
     }
     let effectiveBaselines;
@@ -1672,10 +1746,11 @@ function createIndexer(options = {}) {
         const e = convs.get(id);
         const a = analyzed.get(id);
         if (!e || !a || !(a.turn1Ctx > 0)) continue;
-        const st = childTypeMap.get(id) || a.subType || null;
-        if (st !== 'research' && st !== 'self') continue;
+        const st = childTypeMap.get(id) || a.subType || (e && e.metaSubType) || null;
         const envKey = e.env === 'cli' ? 'cli' : (e.env === 'claude' ? 'claude' : 'ide');
-        buckets[envKey][st].push(a.turn1Ctx);
+        const bucketKey = baselineBucketFor(envKey, st);
+        if (!bucketKey) continue;
+        buckets[envKey][bucketKey].push(a.turn1Ctx);
       }
       effectiveBaselines = {
         ide: {

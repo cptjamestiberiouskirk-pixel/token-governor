@@ -664,7 +664,7 @@ body {
 .kpi-split {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1fr);
-  align-items: center;
+  align-items: start;
   gap: 18px;
 }
 
@@ -675,9 +675,17 @@ body {
   min-width: 0;
 }
 
+.kpi-metric-col .kpi-body-row {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 8px;
+}
+
 .kpi-col-divider {
   width: 1px;
-  height: 68px;
+  align-self: stretch;
+  min-height: 68px;
   background: var(--border-subtle);
 }
 

@@ -44,7 +44,8 @@ const CLAUDE_DENY_DUP_RE = /(?:\[token-governor\]\s*)?Identical content for ([^\
 const CLAUDE_TOOL_USE_ERROR_OPEN_RE = /^<tool_use_error>\s*/i;
 const CLAUDE_TOOL_USE_ERROR_CLOSE_RE = /\s*<\/tool_use_error>$/i;
 const CLAUDE_HOOK_ERROR_PREFIX_RE = /^PreToolUse:Read hook error:\s*/i;
-const SYSTEM_REMINDER_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/gi;
+const SYS_REMINDER_OPEN = '<system-reminder>';
+const SYS_REMINDER_CLOSE = '</system-reminder>';
 const CLAUDE_LINE_NUM_RE = /(?:^|\n)\s*(\d+)(?:\t|\u2192)/g;
 const CLAUDE_AGENT_ID_RE = /(?:\\?"?agent_?Id\\?"?\s*[:=]\s*\\?"?|agentId:\s*)([A-Za-z0-9._-]{1,64})/i;
 const CONV_ID_TOKEN_RE = /^[A-Za-z0-9._-]{1,128}$/;
@@ -158,10 +159,66 @@ function parseGenericRead(content, req = {}) {
 function stripSystemReminders(text) {
   if (typeof text !== 'string' || !text) return '';
   if (!/<system-reminder>/i.test(text)) return text;
-  return text
-    .replace(SYSTEM_REMINDER_RE, '')
-    .replace(/(?:\r?\n){2,}$/, '\n')
-    .replace(/^(?:\r?\n)+/, '');
+  const lower = /[A-Z]/.test(text)
+    ? text.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32))
+    : text;
+
+  const len = text.length;
+  let start = 0;
+  let stripped = false;
+
+  while (start < len) {
+    let p = start;
+    while (p < len && (text[p] === ' ' || text[p] === '\t' || text[p] === '\r' || text[p] === '\n')) p++;
+    if (!lower.startsWith(SYS_REMINDER_OPEN, p)) break;
+    const closeIdx = lower.indexOf(SYS_REMINDER_CLOSE, p + SYS_REMINDER_OPEN.length);
+    if (closeIdx < 0) break;
+    let afterClose = closeIdx + SYS_REMINDER_CLOSE.length;
+    while (afterClose < len && (text[afterClose] === ' ' || text[afterClose] === '\t')) afterClose++;
+    if (afterClose < len && text[afterClose] !== '\n' && text[afterClose] !== '\r') break;
+    start = afterClose;
+    stripped = true;
+  }
+
+  let end = len;
+  while (end > start) {
+    let q = end;
+    while (q > start && (text[q - 1] === ' ' || text[q - 1] === '\t' || text[q - 1] === '\r' || text[q - 1] === '\n')) q--;
+    const closePos = q - SYS_REMINDER_CLOSE.length;
+    if (closePos < start + SYS_REMINDER_OPEN.length) break;
+    if (!lower.startsWith(SYS_REMINDER_CLOSE, closePos)) break;
+    const openPos = lower.lastIndexOf(SYS_REMINDER_OPEN, closePos - 1);
+    if (openPos < start) break;
+    if (lower.indexOf(SYS_REMINDER_CLOSE, openPos + SYS_REMINDER_OPEN.length) !== closePos) break;
+    let lineStart = openPos;
+    while (lineStart > start && (text[lineStart - 1] === ' ' || text[lineStart - 1] === '\t')) lineStart--;
+    if (lineStart > start && text[lineStart - 1] !== '\n' && text[lineStart - 1] !== '\r') break;
+    end = lineStart;
+    stripped = true;
+  }
+
+  if (!stripped) return text;
+  let s = start;
+  while (s < end && (text[s] === '\r' || text[s] === '\n')) s++;
+  let e = end;
+  let nlCount = 0;
+  let firstTrailingNl = end;
+  while (e > s) {
+    if (text[e - 1] === '\n') {
+      nlCount++;
+      e--;
+      if (e > s && text[e - 1] === '\r') e--;
+      firstTrailingNl = e;
+    } else {
+      break;
+    }
+  }
+  const out = nlCount >= 2 ? text.slice(s, firstTrailingNl) + '\n' : text.slice(s, end);
+  for (let i = 0; i < out.length; i++) {
+    const ch = out[i];
+    if (ch !== ' ' && ch !== '\t' && ch !== '\r' && ch !== '\n') return out;
+  }
+  return '';
 }
 
 function extractToolResultText(content) {
@@ -1132,6 +1189,24 @@ function isBinaryReadWithTelemetry(read, telemetryLookup) {
   return IMAGE_EXTS.has(read.ext) || MEDIA_EXTS.has(read.ext);
 }
 
+function isHexSha(s) {
+  return typeof s === 'string' && /^[0-9a-f]{8,}$/i.test(s);
+}
+
+function shaPrefixMatches(a, b) {
+  if (!isHexSha(a) || !isHexSha(b)) return false;
+  const la = a.toLowerCase();
+  const lb = b.toLowerCase();
+  return la.slice(0, 8) === lb.slice(0, 8) && (la.startsWith(lb) || lb.startsWith(la));
+}
+
+function findLatest(arr, pred) {
+  for (let i = arr.length - 1; i >= 0; i--) {
+    if (pred(arr[i])) return arr[i];
+  }
+  return null;
+}
+
 // Tier 1a for one deny_dup read; returns per-token delta T (before compounding).
 function duplicateDeltaTokens(conv, read, bpt, telemetryLookup) {
   const d = read.denial;
@@ -1158,8 +1233,35 @@ function duplicateDeltaTokens(conv, read, bpt, telemetryLookup) {
     // everything else) can be the prior copy of the denied content.
     const same = conv.reads.filter((r) => (r.outcome === 'read' || r.outcome === 'read_raw') && r.recIdx < read.recIdx &&
       r.epoch === read.epoch && r.fileKey === read.fileKey && readPages(r) === readPages(read));
-    prev = same.find((r) => r.X_req === read.X_req && r.Y_req === read.Y_req && readByteOff(r) === readByteOff(read)) ||
-      same[same.length - 1] || null;
+    const exactRange = (r) => r.X_req === read.X_req && r.Y_req === read.Y_req && readByteOff(r) === readByteOff(read);
+    const equivRange = (r) => exactRange(r) || (
+      r.Y_req == null && read.Y_req == null &&
+      (r.X_req == null || r.X_req === 1) &&
+      (read.X_req == null || read.X_req === 1) &&
+      readByteOff(r) === readByteOff(read)
+    );
+    const targetSha = (readTel && isHexSha(readTel.shaId))
+      ? readTel.shaId.toLowerCase()
+      : ((d && isHexSha(d.sha8)) ? d.sha8.toLowerCase() : '');
+    if (targetSha) {
+      const shaMatched = same.filter((r) => {
+        const t = resolveReadTelemetry(telemetryLookup, r);
+        return Boolean(t && isHexSha(t.shaId) && shaPrefixMatches(t.shaId, targetSha));
+      });
+      if (shaMatched.length > 0) {
+        prev = findLatest(shaMatched, exactRange) || findLatest(shaMatched, equivRange) || shaMatched[shaMatched.length - 1];
+      } else {
+        const nonConflicting = same.filter((r) => {
+          const t = resolveReadTelemetry(telemetryLookup, r);
+          return !(t && isHexSha(t.shaId) && !shaPrefixMatches(t.shaId, targetSha));
+        });
+        if (nonConflicting.length > 0) {
+          prev = findLatest(nonConflicting, exactRange) || findLatest(nonConflicting, equivRange) || nonConflicting[nonConflicting.length - 1];
+        }
+      }
+    } else {
+      prev = findLatest(same, exactRange) || findLatest(same, equivRange) || same[same.length - 1] || null;
+    }
   }
   const isBin = (readTel && (readTel.bin === 0 || readTel.bin === 1))
     ? readTel.bin === 1
@@ -1845,6 +1947,7 @@ module.exports = {
   UNASSIGNED,
   parseTsMs,
   stripTimestampHeaders,
+  stripSystemReminders,
   totalLinePrefixBytes,
   parseGenericRead,
   parseClaudeRead,
@@ -1857,6 +1960,7 @@ module.exports = {
   estimateBytesPerToken,
   normalizeTargetPath,
   baseNameOf,
+  safeTypeName,
   uuidsIn,
   conversationIdFields,
   makeClaudeSubagentConvId,
