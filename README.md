@@ -181,15 +181,16 @@ pwsh -NoProfile -File ./dashboard.ps1 -Once
 pwsh -NoProfile -File ./dashboard.ps1 -Check
 ```
 
-On macOS or Linux without `pwsh` (or when pointing at custom transcript folders on any OS), you can start the same server directly with `node ./dashboard/server.js` (tries port `47821` and automatically falls back to an available local port if `47821` is unavailable; pass `--port 47900` without `--port-fallback` to require an exact port, `--brain-root <dir>` and/or `--claude-root <dir>` to override Antigravity or Claude Code transcript roots, `--telemetry-dir <dir>` for a custom telemetry folder, or `--once` for a single JSON snapshot). In live server mode, Claude Code transcripts use compact streaming ingest and progressive background backfill so active sessions appear immediately while older archives drain asynchronously.
+On macOS or Linux without `pwsh` (or when pointing at custom transcript folders on any OS), you can start the same server directly with `node ./dashboard/server.js` (tries port `47821` and automatically falls back to an available local port if `47821` is unavailable; pass `--port 47900` without `--port-fallback` to require an exact port, `--brain-root <dir>` and/or `--claude-root <dir>` to override Antigravity or Claude Code transcript roots, `--telemetry-dir <dir>` for a custom telemetry folder, or `--once` for a single JSON snapshot on `stdout` with indexing progress printed to `stderr` on runs lasting `>= 1000` ms). In live server mode, Claude Code transcripts use compact streaming ingest and progressive background backfill so active sessions appear immediately while older archives drain asynchronously.
 
 ### Metric modes and controls
 
-- **Four metric modes:** Switch live between **Cost-Weighted Tokens** (Mode 1: weights uncached input at `1.0x`, cached replay at `0.10x` or `0.25x`, and retry output at `3.0x`), **Uncached Input Tokens** (Mode 2: new uncached tokens avoided), **Total Context Replay** (Mode 3: full uncached plus cached tokens across turns), and **Peak Context Headroom** (Mode 4: peak per-turn context tokens saved below the `135,000`-token ceiling).
-- **Strict empirical defaults (`Verified Direct Only` + `>= 1 read`):** Defaults the attribution tier to **`Verified Direct Only`** and the **Cohort** bar (`>= 1 read`, `Governed`, `All`, `Cold <= 5 turns`, `Deep >= 6 turns`) to **`>= 1 read`**, hiding zero read sessions on startup and using zero published benchmark constants. The headline pill shows total vs governed coverage (`N active convs / M trees (G governed)`).
-- **Transparent pre-plugin, range-read, and local A/B attribution:** Ungoverned pre-plugin sessions (trees with zero hook telemetry, zero `lean-worker`/`lean-auditor` helpers, zero hook denials, and zero `[token-governor]` reminders) remain in the `>= 1 read` and `All` denominators with `0` saved tokens (`0.0%`). In governed sessions, **Mechanism Attribution** separates **`Range slicing (hook-enforced)`** (where `deny_range` blocked an unbounded read on that file) from **`Bounded range reads (rule / voluntary)`** (proactive `StartLine`/`EndLine` or `offset`/`limit` reads). Tier-2 **`Calibrated routing (local A/B)`** stays at `0` tokens unless physical local A/B benchmark summaries (`scratch/ab-results/*/ab-summary.json`) exist on disk and `Verified + Calibrated Routing` is selected.
-- **Real-time updates via SSE:** The browser receives live updates over local Server-Sent Events on `127.0.0.1` as new turns and hook events are written to disk.
-- **Theme toggle & Streamer Mode:** Switch between the **Astral Teal** and **Obsidian Razor** themes, or turn on **Streamer Mode** to mask project names (`Project #1..N`) before taking screenshots or sharing your screen (conversation IDs are never displayed in the UI).
+- **Four metric modes:** Switch live between **Cost-Weighted Tokens** (Mode 1: weights uncached input at `1.0x`, cached replay at `0.10x` or `0.25x`, and retry output at `3.0x`), **Uncached Input Tokens** (Mode 2: new uncached tokens avoided), **Total Context Replay** (Mode 3: full uncached plus cached tokens across turns), and **Peak Context Headroom** (Mode 4: peak per-turn context tokens saved below the `135,000`-token ceiling, with reconciled bucket and summary peak-saved deltas across distinct and shared buckets).
+- **Host filter (`All`, `Antigravity`, `Claude Code`) and three attribution tiers:** Filter all KPIs, charts, and scoped `liveContext` / governed `P50`/`P90` metadata across both hosts or isolate a single host. Switch across **`Causal Enforced Only`** (duplicate-read blocks `1a`, post-denial slicing `1b`, and lean subagent header shedding `1d` minus retry/over-delegation penalties, excluding voluntary bounded reads), **`Direct (Enforced + Guided)`** (the default tier; adds rule-guided bounded range reads while keeping zero benchmark estimates), and **`Verified + Calibrated Routing`** (adds Tier-2 calibrated routing only when physical local A/B benchmark summaries exist on disk in `scratch/ab-results/*/ab-summary.json`, remaining `0` when absent).
+- **Strict empirical defaults (`Direct (Enforced + Guided)` + `>= 1 read`):** Defaults the **Cohort** bar (`>= 1 read`, `Governed`, `All`, `Cold <= 5 turns`, `Deep >= 6 turns`) to **`>= 1 read`**, hiding zero-read sessions on startup and using zero published benchmark constants. The headline pill shows filtered/total active coverage (`N active convs / M trees (G governed)`), the Context Firewall pill tracks scoped `liveContext` across the active filters, and the distribution KPI displays a governed `P50` / `P90` note when ungoverned sessions in the active denominator keep overall median/P90 at `0`.
+- **Transparent pre-plugin, range-read, and zero-savings project visibility:** Ungoverned pre-plugin sessions (trees with zero hook telemetry, zero `lean-worker`/`lean-auditor` helpers, zero hook denials, and zero `[token-governor]` reminders) remain in the `>= 1 read` and `All` denominators with `0` saved tokens (`0.0%`). Chart 1 keeps zero-savings projects visible by default and provides an opt-in **Hide Zero-Savings Projects** toggle, while projects sharing the same folder basename are disambiguated automatically via parent-hinted labels (`projLabel`). In governed sessions, **Mechanism Attribution** separates **`Range slicing (hook-enforced)`** from **`Bounded range reads (rule / voluntary)`**.
+- **Real-time updates via SSE & keyboard-accessible Chart 2:** The browser receives live updates over local Server-Sent Events on `127.0.0.1` as new turns and hook events are written to disk, and the Chart 2 timeseries canvas (`role="img"`, `tabindex="0"`) supports `ArrowLeft`, `ArrowRight`, `Home`, `End`, and `Escape` to inspect bucket tooltips via keyboard.
+- **Theme toggle & Streamer Mode:** Switch between the **Astral Teal** and **Obsidian Razor** themes, or turn on **Streamer Mode** to mask distinct and disambiguated projects cleanly (`Project #1..N`) before taking screenshots or sharing your screen (conversation IDs are never displayed in the UI).
 
 ### Fail-open local telemetry & opt-out
 
@@ -213,7 +214,7 @@ Both Google Antigravity (`plugins/token-governor/scripts/token-governor.js`) and
 | **How permission prompts are preserved** | Returns `"allow"` only for plain single-link files inside `workspacePaths` with zero shortcut links in any parent folder; returns `"ask"` everywhere else; never hooks `run_command`. | Never returns `"permissionDecision": "allow"`; allowed reads exit `0` with `{}` so Claude Code's built-in `allow`, `ask`, and `deny` rules always decide. |
 | **How hooks start Node.js** | Antigravity runs `node` directly on `scripts/token-governor.js`, which sets `NoDefaultCurrentDirectoryInExePath=1` on startup. | Runs `scripts/run-hook.sh` via `"shell": "bash"`, which resolves a trusted `node` / `node.exe` outside the open project folder before starting `scripts/token-governor-claude.js`. |
 | **Helper built-in tool lists** | `lean-worker` (6 tools): `read_file, edit_file, write_file, run_command, manage_task, send_message`. `lean-auditor` (3 tools): `read_file, run_command, send_message`. | `lean-worker` (8 tools): `Read, Edit, Write, MultiEdit, Grep, Glob, Bash, PowerShell`. `lean-auditor` (5 tools): `Read, Grep, Glob, Bash, PowerShell`. Both exclude `mcp__*` and `ToolSearch`. |
-| **Local telemetry & live dashboard** | Emits `v: 1` events to `~/.gemini/token-governor-telemetry/events-YYYY-MM.jsonl` (opt-out `TOKEN_GOVERNOR_TELEMETRY=0`). Dashboard indexes `~/.gemini/antigravity/brain` (`ide`) and `~/.gemini/antigravity-cli/brain` (`cli`) with separate `ide` and `cli` step-1 helper baselines. | Emits matching `v: 1` events to `~/.gemini/token-governor-telemetry/events-YYYY-MM.jsonl` (opt-out `TOKEN_GOVERNOR_TELEMETRY=0`). Dashboard indexes `~/.claude/projects/<project>/<sessionId>.jsonl` plus subagents (override with `--claude-root`), normalizes `.claude/worktrees/*` to the parent repo to merge shared projects, and keeps `claude` step-1 helper baselines isolated from `ide`/`cli`. |
+| **Local telemetry & live dashboard** | Emits `v: 1` events to `~/.gemini/token-governor-telemetry/events-YYYY-MM.jsonl` (opt-out `TOKEN_GOVERNOR_TELEMETRY=0`). Dashboard indexes `~/.gemini/antigravity/brain` (`ide`) and `~/.gemini/antigravity-cli/brain` (`cli`) with separate `ide` and `cli` step-1 helper baselines, supports the `Antigravity` host filter, and disambiguates duplicate folder names while preserving Streamer Mode `Project #N` masking. | Emits matching `v: 1` events to `~/.gemini/token-governor-telemetry/events-YYYY-MM.jsonl` (opt-out `TOKEN_GOVERNOR_TELEMETRY=0`). Dashboard indexes `~/.claude/projects/<project>/<sessionId>.jsonl` plus subagents (override with `--claude-root`), supports the `Claude Code` host filter, normalizes `.claude/worktrees/*` to the parent repo to merge shared projects, and keeps `claude` step-1 helper baselines isolated from `ide`/`cli`. |
 
 ## What you need before you start
 
@@ -307,7 +308,7 @@ Choose any one of the three methods below:
 
 ### 3. Cross-Platform PowerShell 7 (`install.ps1`)
 
-With PowerShell 7 (`pwsh`) on Windows, macOS, or Linux, `install.ps1` runs every verification check (pure ASCII bytes, strict `CRLF` line endings on all repo `*.ps1` scripts including `install.ps1` and `dashboard.ps1`, all `126` automated tests across Antigravity, Claude Code, and the local dashboard, and strict CLI validation) before installing, updating, or uninstalling either host bundle:
+With PowerShell 7 (`pwsh`) on Windows, macOS, or Linux, `install.ps1` runs every verification check (pure ASCII bytes, strict `CRLF` line endings on all repo `*.ps1` scripts including `install.ps1` and `dashboard.ps1`, all `133` automated tests across Antigravity, Claude Code, and the local dashboard, and strict CLI validation) before installing, updating, or uninstalling either host bundle:
 
 ```powershell
 # Install or update the Antigravity bundle (works even while Antigravity is open on Windows)
@@ -415,7 +416,7 @@ token-governor/
 |-- tests/
 |   |-- token-governor.test.js               # 23 Antigravity hook, telemetry & concurrency tests
 |   |-- token-governor-claude.test.js        # 35 Claude Code hook, telemetry, CLI & concurrency tests
-|   +-- dashboard.test.js                    # 68 dashboard engine, dual-host indexer, SSE & UI tests
+|   +-- dashboard.test.js                    # 75 dashboard engine, dual-host indexer, SSE & UI tests
 +-- plugins/
     |-- token-governor/                      # Runtime bundle installed into Google Antigravity
     |   |-- plugin.json                      # Antigravity plugin manifest (v0.3.1)
@@ -446,7 +447,7 @@ token-governor/
 
 ## Working on this repository
 
-Run all `126` automated tests (`23` Antigravity tests + `35` Claude Code tests + `68` dashboard tests) on Windows, macOS, or Linux using Node.js 22 or newer:
+Run all `133` automated tests (`23` Antigravity tests + `35` Claude Code tests + `75` dashboard tests) on Windows, macOS, or Linux using Node.js 22 or newer:
 
 ```sh
 node --test ./tests/token-governor.test.js ./tests/token-governor-claude.test.js ./tests/dashboard.test.js
@@ -465,7 +466,7 @@ pwsh -NoProfile -File ./install.ps1 -Check -SkipAgy
 pwsh -NoProfile -File ./dashboard.ps1 -Check
 ```
 
-On GitHub, `.github/workflows/tests.yml` runs on every pull request and push to `main` across **Ubuntu Linux** and **Windows** on **Node.js 22, 24, and 26**, verifying pure ASCII bytes, strict `CRLF` on all `*.ps1` files and `LF` on `*.sh` files, all `126` automated tests (including `tests/token-governor.test.js`, which checks zero personal machine paths across non-ignored repository files), `dashboard.ps1 -Check` (dashboard ASCII, `dashboard.ps1` strict `CRLF`, JS syntax, and CSP checks), and `install.ps1 -Check -SkipAgy`.
+On GitHub, `.github/workflows/tests.yml` runs on every pull request and push to `main` across **Ubuntu Linux** and **Windows** on **Node.js 22, 24, and 26**, verifying pure ASCII bytes, strict `CRLF` on all `*.ps1` files and `LF` on `*.sh` files, all `133` automated tests (including `tests/token-governor.test.js`, which checks zero personal machine paths across non-ignored repository files), `dashboard.ps1 -Check` (dashboard ASCII, `dashboard.ps1` strict `CRLF`, JS syntax, and CSP checks), and `install.ps1 -Check -SkipAgy`.
 
 ## Troubleshooting
 
