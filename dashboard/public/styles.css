@@ -15,6 +15,7 @@
   --text-muted: #557282;
   --accent-cyan: #2be3c6;
   --accent-emerald: #34e89e;
+  --accent-guided: #4ea8f5;
   --accent-calibrated: #38a8b8;
   --accent-amber: #f0b44c;
   --accent-crimson: #e84b5f;
@@ -49,6 +50,7 @@
   --text-muted: #64748b;
   --accent-cyan: #38f2d4;
   --accent-emerald: #2ee58d;
+  --accent-guided: #60b6ff;
   --accent-calibrated: #48b8d0;
   --accent-amber: #fbbf24;
   --accent-crimson: #f43f5e;
@@ -101,6 +103,20 @@ body {
   z-index: 0;
   pointer-events: none;
   display: block;
+}
+
+.stage-canvas.stage-webgl-fallback {
+  background:
+    radial-gradient(ellipse 90% 55% at 50% 18%, rgba(43, 227, 198, 0.14), transparent 70%),
+    radial-gradient(circle at 8% 7%, rgba(43, 227, 198, 0.10), transparent 36%),
+    linear-gradient(180deg, #07131d 0%, #050c12 100%);
+}
+
+[data-theme="obsidian-razor"] .stage-canvas.stage-webgl-fallback {
+  background:
+    radial-gradient(ellipse 90% 55% at 50% 18%, rgba(56, 242, 212, 0.13), transparent 70%),
+    radial-gradient(circle at 8% 7%, rgba(56, 242, 212, 0.09), transparent 36%),
+    linear-gradient(180deg, #06090e 0%, #040609 100%);
 }
 
 .app-shell {
@@ -375,6 +391,43 @@ body {
   border-color: var(--accent-crimson);
   background: rgba(232, 75, 95, 0.2);
   box-shadow: 0 0 14px var(--glow-crimson);
+}
+
+.host-group {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.host-btn {
+  appearance: none;
+  border: 1px solid var(--border-subtle);
+  background: rgba(9, 20, 30, 0.72);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.14s ease, border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.host-btn:hover {
+  color: var(--text-primary);
+  border-color: rgba(43, 227, 198, 0.42);
+}
+
+.host-btn.active {
+  color: var(--text-primary);
+  font-weight: 600;
+  border-color: var(--border-accent);
+  background: rgba(43, 227, 198, 0.16);
+  box-shadow: 0 0 10px rgba(43, 227, 198, 0.14);
 }
 
 /* Control Toolbar */
@@ -687,6 +740,14 @@ body {
   align-self: stretch;
   min-height: 68px;
   background: var(--border-subtle);
+}
+
+.kpi-dist-sub {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid rgba(139, 169, 184, 0.14);
+  color: var(--text-secondary);
+  font-size: 11px;
 }
 
 .ceiling-strip {
@@ -1048,10 +1109,21 @@ body {
 }
 
 /* Chart 1: Live Savings by Project */
+.proj-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
 .proj-table-wrap {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  max-width: 100%;
 }
 
 .proj-grid {
@@ -1159,6 +1231,11 @@ body {
   background: linear-gradient(90deg, var(--accent-emerald) 0%, var(--accent-cyan) 100%);
   color: #041319;
   box-shadow: 0 0 10px rgba(43, 227, 198, 0.2);
+}
+
+.bar-seg-guided {
+  background: linear-gradient(90deg, rgba(78, 168, 245, 0.78), var(--accent-guided));
+  color: #04131c;
 }
 
 .bar-seg-calibrated {
@@ -1347,6 +1424,10 @@ body {
   background: linear-gradient(90deg, var(--accent-emerald), var(--accent-cyan));
 }
 
+.swatch-guided {
+  background: var(--accent-guided);
+}
+
 .swatch-calibrated {
   background-color: var(--accent-calibrated);
   background-image: repeating-linear-gradient(
@@ -1421,6 +1502,11 @@ body {
   font-size: 14px;
   font-weight: 700;
   color: var(--accent-emerald);
+}
+
+.total-num.is-neg,
+.total-pct.is-neg {
+  color: var(--accent-crimson);
 }
 
 /* Chart 2: Token Savings Over Time */
@@ -1501,6 +1587,12 @@ body {
   cursor: crosshair;
 }
 
+.ts-canvas:focus-visible {
+  outline: 2px solid var(--accent-cyan);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
 .ts-tooltip {
   position: absolute;
   top: 12px;
@@ -1550,6 +1642,10 @@ body {
 
 .tt-dot-saved {
   background: var(--accent-emerald);
+}
+
+.tt-dot-guided {
+  background: var(--accent-guided);
 }
 
 .tt-dot-neg {
@@ -1795,8 +1891,8 @@ body {
 }
 
 .mech-seg-1b_guided {
-  background: var(--accent-calibrated);
-  color: var(--text-primary);
+  background: var(--accent-guided);
+  color: #04131c;
 }
 
 .mech-seg-1d {
@@ -1873,7 +1969,8 @@ body {
   font-weight: 600;
 }
 
-.mech-tokens.is-neg {
+.mech-tokens.is-neg,
+.mech-pct.is-neg {
   color: var(--accent-crimson);
 }
 
@@ -2128,14 +2225,16 @@ body {
   }
 }
 
-/* Responsive Breakpoints (1280px and <1024px) */
-@media (max-width: 1280px) {
-  .app-shell {
-    padding: 14px 16px 24px;
-  }
-
+/* Responsive Breakpoints (<= 1359px, < 1024px, < 768px) */
+@media (max-width: 1460px) {
   .toolbar-sep {
     display: none;
+  }
+}
+
+@media (max-width: 1359px) {
+  .app-shell {
+    padding: 14px 16px 24px;
   }
 
   .hero-band {
@@ -2177,6 +2276,7 @@ body {
   .proj-grid {
     grid-template-columns: minmax(104px, 140px) minmax(140px, 1fr) 64px 64px 66px;
     gap: 8px;
+    min-width: 480px;
   }
 
   .col-whiskers,
@@ -2200,6 +2300,12 @@ body {
   .health-row {
     grid-template-columns: 10px 88px minmax(0, 1fr);
     gap: 8px;
+  }
+}
+
+@media (max-width: 767px) {
+  .host-group {
+    margin-left: 0;
   }
 }
 

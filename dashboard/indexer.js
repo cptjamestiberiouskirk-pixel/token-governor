@@ -213,6 +213,26 @@ function normRoots(roots) {
     : { path: String(r.path), env: r.env === 'cli' ? 'cli' : 'ide' }));
 }
 
+const GENERIC_PARENT_HINTS = new Set([
+  'users', 'home', 'tmp', 'temp', 'appdata', 'local', 'roaming',
+  'windows', 'program files', 'program files (x86)',
+  'var', 'opt', 'etc', 'usr', 'private', 'volumes', 'mnt', 'media',
+]);
+
+function safeParentHintForWorkspace(wsPath) {
+  if (typeof wsPath !== 'string' || !wsPath) return null;
+  const parent = path.basename(path.dirname(wsPath)).trim();
+  if (!parent || parent.startsWith('.') || /^[A-Za-z]:/.test(parent)) return null;
+  if (!/^[A-Za-z0-9._ -]{1,24}$/.test(parent)) return null;
+  const lower = parent.toLowerCase();
+  if (GENERIC_PARENT_HINTS.has(lower)) return null;
+  try {
+    const uname = os.userInfo().username;
+    if (typeof uname === 'string' && uname && lower === uname.toLowerCase()) return null;
+  } catch { /* ignore */ }
+  return parent;
+}
+
 function isValidConvId(id) {
   return typeof id === 'string' && CONV_ID_RE.test(id) && id !== '.' && id !== '..';
 }
@@ -244,6 +264,7 @@ function createIndexer(options = {}) {
     ? options.initialBackfillBytes
     : INITIAL_BACKFILL_BYTES;
   const onChange = typeof options.onChange === 'function' ? options.onChange : null;
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
   const customResolveIdentity = typeof options.resolveIdentity === 'function' ? options.resolveIdentity : null;
   const resolveIdentity = (ws) => {
     if (customResolveIdentity) return customResolveIdentity(ws);
@@ -1452,6 +1473,11 @@ function createIndexer(options = {}) {
     bgTimer = setImmediate(step);
   }
 
+  function safeProgress(info) {
+    if (!onProgress) return;
+    try { onProgress(info); } catch { /* ignore */ }
+  }
+
   async function backfill() {
     let i = 0;
     const agItems = [];
@@ -1468,21 +1494,33 @@ function createIndexer(options = {}) {
       }
     }
     agItems.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const claudeItems = scanClaudeEntries();
+    claudeItems.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const total = agItems.length + claudeItems.length;
+    let done = 0;
+    if (total > 0) safeProgress({ phase: 'indexing', done: 0, total });
     for (const item of agItems) {
       if (stopped) return;
       const e = discover(item.root, item.convId);
       if (e) ingestConv(e);
+      done += 1;
+      if (done % BACKFILL_YIELD_EVERY === 0) safeProgress({ phase: 'indexing', done, total });
       if (++i % BACKFILL_YIELD_EVERY === 0) await new Promise((r) => setImmediate(r));
     }
 
-    const claudeItems = scanClaudeEntries();
-    claudeItems.sort((a, b) => b.mtimeMs - a.mtimeMs);
     if (!backgroundBackfill) {
       for (const desc of claudeItems) {
         if (stopped) return;
         const e = discoverClaude(desc);
         if (e) ingestConv(e);
+        done += 1;
+        if (done % BACKFILL_YIELD_EVERY === 0) safeProgress({ phase: 'indexing', done, total });
         if (++i % BACKFILL_YIELD_EVERY === 0) await new Promise((r) => setImmediate(r));
+      }
+      if (stopped) return;
+      if (onProgress) {
+        const trees = getTrees();
+        safeProgress({ phase: 'done', done: total, total, trees: trees.length });
       }
       return;
     }
@@ -1505,11 +1543,20 @@ function createIndexer(options = {}) {
           ingestConv(e);
           syncedBytes += e.size;
         }
+        done += 1;
+        if (done % BACKFILL_YIELD_EVERY === 0) safeProgress({ phase: 'indexing', done, total });
         if (++i % BACKFILL_YIELD_EVERY === 0) await new Promise((r) => setImmediate(r));
       } else {
         bgQueue.push(desc);
         bgQueuedIds.add(desc.convId);
+        done += 1;
+        if (done % BACKFILL_YIELD_EVERY === 0) safeProgress({ phase: 'indexing', done, total });
       }
+    }
+    if (stopped) return;
+    if (onProgress) {
+      const trees = getTrees();
+      safeProgress({ phase: 'done', done: total, total, trees: trees.length });
     }
   }
 
@@ -1620,14 +1667,7 @@ function createIndexer(options = {}) {
     return best;
   }
 
-  function projectFor(convId) {
-    const evs = telemetry.get(convId) || [];
-    for (let i = evs.length - 1; i >= 0; i--) {
-      const ev = evs[i];
-      if (typeof ev.projId === 'string' && ev.projId && ev.projId !== 'unassigned' && typeof ev.projName === 'string') {
-        return { projId: ev.projId, projName: ev.projName, source: 'telemetry' };
-      }
-    }
+  function inferredProjectFor(convId) {
     const e = convs.get(convId);
     if (!e) return null;
     if (e.inferredProjVersion === e.version) return e.inferredProj;
@@ -1639,7 +1679,7 @@ function createIndexer(options = {}) {
         if (ws && isSafeLocalPath(ws)) {
           const id = resolveIdentity(ws);
           if (id && id.projId && id.projId !== 'unassigned') {
-            inferred = { projId: id.projId, projName: id.projName, source: 'cwd' };
+            inferred = { projId: id.projId, projName: id.projName, source: 'cwd', parentHint: safeParentHintForWorkspace(ws) };
             break;
           }
         }
@@ -1670,7 +1710,7 @@ function createIndexer(options = {}) {
         if (ws && isSafeLocalPath(ws)) {
           const id = resolveIdentity(ws);
           if (id && id.projId && id.projId !== 'unassigned') {
-            inferred = { projId: id.projId, projName: id.projName, source: 'inferred' };
+            inferred = { projId: id.projId, projName: id.projName, source: 'inferred', parentHint: safeParentHintForWorkspace(ws) };
           }
         }
       }
@@ -1678,6 +1718,19 @@ function createIndexer(options = {}) {
     e.inferredProj = inferred;
     e.inferredProjVersion = e.version;
     return inferred;
+  }
+
+  function projectFor(convId) {
+    const evs = telemetry.get(convId) || [];
+    for (let i = evs.length - 1; i >= 0; i--) {
+      const ev = evs[i];
+      if (typeof ev.projId === 'string' && ev.projId && ev.projId !== 'unassigned' && typeof ev.projName === 'string') {
+        const inf = inferredProjectFor(convId);
+        const parentHint = (inf && inf.projId === ev.projId) ? inf.parentHint : null;
+        return { projId: ev.projId, projName: ev.projName, source: 'telemetry', parentHint };
+      }
+    }
+    return inferredProjectFor(convId);
   }
 
   function analyzeAll() {
@@ -1781,12 +1834,33 @@ function createIndexer(options = {}) {
         for (const id of tree.members) { project = projectFor(id); if (project) break; }
       }
       tree.project = project ? { projId: project.projId, projName: project.projName } : { ...engine.UNASSIGNED };
-      out.push(engine.analyzeTree(tree, analyzed, {
+      let rawEnv = (convs.get(tree.rootId) || {}).env;
+      if (!rawEnv) {
+        for (const id of tree.members) {
+          const mEnv = (convs.get(id) || {}).env;
+          if (mEnv) { rawEnv = mEnv; break; }
+        }
+      }
+      const rootEnv = rawEnv === 'claude' ? 'claude' : 'antigravity';
+      let parentHint = (project && project.parentHint) || null;
+      if (!parentHint && tree.project.projId !== engine.UNASSIGNED.projId) {
+        for (const id of tree.members) {
+          const mp = projectFor(id);
+          if (mp && mp.projId === tree.project.projId && mp.parentHint) {
+            parentHint = mp.parentHint;
+            break;
+          }
+        }
+      }
+      const analyzedTree = engine.analyzeTree(tree, analyzed, {
         baselines: effectiveBaselines,
         childTypeMap,
         envOf: (id) => (convs.get(id) || {}).env || 'ide',
         tier2Calibration: effectiveTier2Calibration,
-      }));
+      });
+      analyzedTree.source = rootEnv;
+      analyzedTree.projParentHint = parentHint;
+      out.push(analyzedTree);
     }
     cache = { version, trees: out, analyzed };
     return cache;
@@ -1816,9 +1890,15 @@ function createIndexer(options = {}) {
     return [...convs.values()].map((e) => {
       const telList = telemetry.get(e.convId) || [];
       let readTelemetryEvents = 0;
+      const readTelemetryTsMs = [];
       for (const item of telList) {
-        if (isReadTelemetryEvent(item)) readTelemetryEvents += 1;
+        if (!isReadTelemetryEvent(item)) continue;
+        readTelemetryEvents += 1;
+        const ts = engine.parseTsMs(item && item.ts);
+        const finiteTs = Number.isFinite(ts) ? ts : engine.parseTsMs(item && item.tsMs);
+        if (Number.isFinite(finiteTs)) readTelemetryTsMs.push(finiteTs);
       }
+      readTelemetryTsMs.sort((a, b) => a - b);
       return {
         convId: e.convId,
         env: e.env,
@@ -1827,6 +1907,7 @@ function createIndexer(options = {}) {
         active: activeConvSet.has(e.convId),
         telemetryEvents: telList.length,
         readTelemetryEvents,
+        readTelemetryTsMs,
       };
     });
   }

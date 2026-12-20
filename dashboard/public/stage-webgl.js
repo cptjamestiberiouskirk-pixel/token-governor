@@ -48,6 +48,7 @@
     lowGpu: prefersReduced,
     hidden: !!document.hidden,
     useWebGL2: false,
+    contextLost: false,
     rafId: 0,
     timeSec: 0,
     lastFrameMs: 0,
@@ -152,6 +153,7 @@
   }
 
   function initWebGL2() {
+    state.useWebGL2 = false;
     try {
       var context = canvas.getContext('webgl2', {
         alpha: false,
@@ -320,6 +322,7 @@
   }
 
   function drawFrame() {
+    if (state.contextLost) return;
     if (state.useWebGL2) renderWebGL2();
     else render2D();
   }
@@ -346,7 +349,7 @@
 
   function tick(nowMs) {
     state.rafId = 0;
-    if (state.hidden || state.lowGpu) return;
+    if (state.hidden || state.lowGpu || state.contextLost) return;
     var dt = state.lastFrameMs ? Math.min(0.1, (nowMs - state.lastFrameMs) / 1000) : 0.016;
     state.lastFrameMs = nowMs;
     state.timeSec += dt;
@@ -356,6 +359,7 @@
   }
 
   function syncLoop() {
+    if (state.contextLost) return;
     if (state.hidden || state.lowGpu) {
       stopLoop();
       snapColorsToTarget();
@@ -372,10 +376,22 @@
     ev.preventDefault();
     stopLoop();
     state.useWebGL2 = false;
+    state.contextLost = true;
     gl = null;
-    init2D();
-    snapColorsToTarget();
-    drawFrame();
+    program = null;
+    vao = null;
+    uniforms = {};
+    canvas.classList.add('stage-webgl-fallback');
+  });
+
+  canvas.addEventListener('webglcontextrestored', function () {
+    state.contextLost = false;
+    if (initWebGL2()) {
+      canvas.classList.remove('stage-webgl-fallback');
+      snapColorsToTarget();
+      resize();
+      syncLoop();
+    }
   });
 
   document.addEventListener('visibilitychange', function () {
@@ -387,6 +403,9 @@
 
   if (!initWebGL2()) {
     init2D();
+    if (!ctx2d) {
+      canvas.classList.add('stage-webgl-fallback');
+    }
   }
   snapColorsToTarget();
   resize();
