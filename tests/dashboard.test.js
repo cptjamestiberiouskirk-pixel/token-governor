@@ -6711,3 +6711,189 @@ test('Step 8 F2-F4 & D1-D5: app.js VM behavior and index.html/styles.css accessi
   assert.equal(getEl('sse-pill').classList.contains('state-live'), true, 'SSE pill recovers to state-live when readyState === 1 on refreshAll()');
   assert.equal(getEl('sse-label').textContent, 'LIVE');
 });
+
+test('PR #15 P2-1: clipped multi-agent peak cache key includes exact window bounds', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-pr15-p2-1-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const CONV_ROOT = 'e1500001-0000-4000-8000-000000000001';
+  const CONV_C1 = 'e1500001-0000-4000-8000-000000000002';
+  const CONV_C2 = 'e1500001-0000-4000-8000-000000000003';
+
+  const slice1 = listing(1, 300, 1000, () => 'x'.repeat(55));
+  const slice2 = listing(301, 700, 1000, () => 'y'.repeat(55));
+  const tiny = listing(1, 5, 5, () => 'z'.repeat(10));
+
+  writeTranscript(brain, CONV_ROOT, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(99), content: 'delegate' },
+    planner(1, 100, {
+      input: 65000,
+      output: 100,
+      calls: [
+        { id: 'c1', name: 'invoke_subagent', args: { Model: 'm', Prompt: 'child 1' } },
+        { id: 'c2', name: 'invoke_subagent', args: { Model: 'm', Prompt: 'child 2' } },
+      ],
+    }),
+    generic(2, 101, `Created the following subagent:\n{"conversationId": "${CONV_C1}"}`, { call_id: 'c1' }),
+    generic(3, 102, `Created the following subagent:\n{"conversationId": "${CONV_C2}"}`, { call_id: 'c2' }),
+  ]);
+
+  // child1 has an enforced 1b chain: high saving at t=50s, smaller positive saving at t=250s,
+  // with prior setup turns at t=-20s and t=-10s (outside both Window A and Window B).
+  writeTranscript(brain, CONV_C1, [
+    planner(1, -20, { input: 1000, output: 30, calls: [readCall('/w/big.md')] }),
+    denied(2, -19, rangeMsg('big.md', 58000, 1000, 800)),
+    planner(3, -10, { input: 1000, output: 30, calls: [readCall('/w/big.md', 1, 300)] }),
+    generic(4, -9, slice1),
+    planner(5, 50, { input: 2500, cacheRead: 62000, output: 30, calls: [readCall('/w/big.md', 301, 700)] }),
+    generic(6, 51, slice2),
+    planner(7, 250, { input: 2500, cacheRead: 62000, output: 30 }),
+  ]);
+
+  writeTranscript(brain, CONV_C2, [
+    planner(1, 150, { input: 5000, output: 30, calls: [readCall('/w/tiny.txt', 1, 5)] }),
+    generic(2, 151, tiny),
+  ]);
+
+  fs.writeFileSync(
+    path.join(tel, 'events-2026-12.jsonl'),
+    JSON.stringify({ v: 1, ts: TS0 + 105000, ev: 'noop', convId: CONV_ROOT, projId: 'clip-proj', projName: 'Clip Proj' }) + '\n',
+  );
+
+  const wAStart = TS0;
+  const wAEnd = TS0 + 200000;
+  const wBStart = TS0 + 80000;
+  const wBEnd = TS0 + 300000;
+
+  const idx1 = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    telemetryDir: tel,
+    watchTelemetry: false,
+    now: () => TS0 + 400000,
+  });
+  const srv1 = S.createDashboardServer({ indexer: idx1, port: 0, now: () => TS0 + 400000 });
+
+  const idx2 = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    telemetryDir: tel,
+    watchTelemetry: false,
+    now: () => TS0 + 400000,
+  });
+  const srv2 = S.createDashboardServer({ indexer: idx2, port: 0, now: () => TS0 + 400000 });
+
+  try {
+    const info1 = await srv1.start();
+    const auth1 = { Authorization: 'Bearer ' + info1.launchToken };
+    const info2 = await srv2.start();
+    const auth2 = { Authorization: 'Bearer ' + info2.launchToken };
+
+    // Confirm both clipped windows share identical turns.length, turns[0], turns[last], and events.length.
+    const fA = E.filterTrees(idx1.getTrees(), { windowStartMs: wAStart, windowEndMs: wAEnd })[0];
+    const fB = E.filterTrees(idx1.getTrees(), { windowStartMs: wBStart, windowEndMs: wBEnd })[0];
+    assert.equal(fA.turns.length, 3);
+    assert.equal(fB.turns.length, 3);
+    assert.equal(fA.turns[0].tsMs, TS0 + 100000);
+    assert.equal(fB.turns[0].tsMs, TS0 + 100000);
+    assert.equal(fA.turns[2].tsMs, TS0 + 150000);
+    assert.equal(fB.turns[2].tsMs, TS0 + 150000);
+    assert.equal(fA.events.length, 1);
+    assert.equal(fB.events.length, 1);
+
+    const qA = `mode=4&tier=verified&cohort=has_reads&startMs=${wAStart}&endMs=${wAEnd}`;
+    const qB = `mode=4&tier=verified&cohort=has_reads&startMs=${wBStart}&endMs=${wBEnd}`;
+
+    const snapA = (await httpReq(info1.port, `/api/snapshot?${qA}`, { headers: auth1 })).json;
+    await httpReq(info1.port, `/api/timeseries?${qA}&bucket=1m`, { headers: auth1 });
+
+    const snapB1 = (await httpReq(info1.port, `/api/snapshot?${qB}`, { headers: auth1 })).json;
+    const tsB1 = (await httpReq(info1.port, `/api/timeseries?${qB}&bucket=1m`, { headers: auth1 })).json;
+
+    const snapB2 = (await httpReq(info2.port, `/api/snapshot?${qB}`, { headers: auth2 })).json;
+    const tsB2 = (await httpReq(info2.port, `/api/timeseries?${qB}&bucket=1m`, { headers: auth2 })).json;
+
+    assert.ok(snapA.kpis.peakSavedTokens > snapB1.kpis.peakSavedTokens, 'Window A peak exceeds Window B peak');
+    assert.ok(snapB1.kpis.peakSavedTokens > 0, 'Window B retains positive deltaPeak');
+    assert.equal(snapB1.kpis.peakSavedTokens, snapB2.kpis.peakSavedTokens, 'Window B snapshot avoids stale Window A cache');
+    assert.equal(tsB1.summary.deltaPeakTokens, tsB2.summary.deltaPeakTokens, 'Window B timeseries avoids stale Window A cache');
+    assert.equal(snapB1.kpis.peakSavedTokens, tsB1.summary.deltaPeakTokens);
+  } finally {
+    await srv1.stop();
+    await srv2.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('PR #15 P2-2: replay-only cached 1a savings excluded from bounded-window read detection', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-pr15-p2-2-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const CONV_R = 'e1500002-0000-4000-8000-000000000001';
+  const docBody = listing(1, 50, 50, () => 'r'.repeat(40));
+
+  writeTranscript(brain, CONV_R, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'start' },
+    planner(1, 1, { input: 20000, output: 50, calls: [readCall('/r/doc.md', 1, 50)] }),
+    generic(2, 2, docBody),
+    planner(3, 10, { input: 2000, cacheRead: 20000, output: 50, calls: [readCall('/r/doc.md', 1, 50)] }),
+    denied(4, 11, dupMsg('doc.md', 'deadbeef', 2)),
+    planner(5, 20, { input: 1000, cacheRead: 21000, output: 50 }),
+    planner(6, 620, { input: 1000, cacheRead: 22000, output: 50 }),
+    planner(7, 640, { input: 1000, cacheRead: 23000, output: 50 }),
+  ]);
+
+  fs.writeFileSync(
+    path.join(tel, 'events-2026-12.jsonl'),
+    JSON.stringify({ v: 1, ts: TS0 + 11000, ev: 'deny_dup', convId: CONV_R, projId: 'replay-p', projName: 'Replay Proj' }) + '\n',
+  );
+
+  const idx = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    telemetryDir: tel,
+    watchTelemetry: false,
+    now: () => TS0 + 900000,
+  });
+  const srv = S.createDashboardServer({ indexer: idx, port: 0, now: () => TS0 + 900000 });
+
+  try {
+    const info = await srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+
+    const winStart = TS0 + 600000;
+    const winEnd = TS0 + 900000;
+    const inWin = E.filterTrees(idx.getTrees(), { windowStartMs: winStart, windowEndMs: winEnd });
+    assert.equal(inWin.length, 1);
+    assert.equal(inWin[0].events.length, 2);
+    assert.ok(inWin[0].events.every((e) => e.tier === '1a' && e.uncached === 0 && e.cached > 0), 'window carries replay-only 1a events');
+
+    const wq = `startMs=${winStart}&endMs=${winEnd}`;
+    const bReads = (await httpReq(info.port, `/api/snapshot?cohort=has_reads&${wq}`, { headers: auth })).json;
+    assert.equal(bReads.overall.treeCount, 0, 'bounded cohort=has_reads excludes replay-only turns');
+    assert.equal(bReads.projects.length, 0);
+
+    const bAll = (await httpReq(info.port, `/api/snapshot?cohort=all&${wq}`, { headers: auth })).json;
+    assert.equal(bAll.overall.treeCount, 1, 'bounded cohort=all retains the session');
+    assert.equal(bAll.overall.readCount, 0, 'bounded cohort=all reports readCount === 0');
+    assert.equal(bAll.projects[0].readCount, 0);
+
+    const fullReads = (await httpReq(info.port, '/api/snapshot?cohort=has_reads&window=all', { headers: auth })).json;
+    assert.equal(fullReads.overall.treeCount, 1, 'window=all + cohort=has_reads still includes the session');
+    assert.ok(fullReads.overall.readCount >= 2, 'window=all preserves full readCount >= 2');
+
+    // Synthetic mock tree lacking timestamp arrays must not count replay-only 1a events.
+    const mockFiltered = {
+      tree: { rootId: 'mock', members: [], turns: [{ tsMs: TS0 + 1000 }, { tsMs: TS0 + 620000 }] },
+      turns: [{ tsMs: TS0 + 620000 }],
+      events: [{ tier: '1a', tsMs: TS0 + 620000, uncached: 0, cached: 500 }],
+    };
+    assert.equal(S.estimateFilteredReadCount(mockFiltered, new Map(), winStart, winEnd, true), 0);
+  } finally {
+    await srv.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

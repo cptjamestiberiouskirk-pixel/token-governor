@@ -422,9 +422,7 @@ function buildPeakBaseKey(f, turns, events, startMs, endMs, isBoundedWindow) {
     (Number.isFinite(tree.startMs) && Number.isFinite(tree.endMs) && tree.startMs >= startMs && tree.endMs <= endMs)
   );
   if (whollyInWindow) return 'full|' + rootId;
-  const firstTs = turns.length && Number.isFinite(turns[0].tsMs) ? turns[0].tsMs : startMs;
-  const lastTs = turns.length && Number.isFinite(turns[turns.length - 1].tsMs) ? turns[turns.length - 1].tsMs : endMs;
-  return 'clip|' + rootId + '|' + firstTs + '|' + lastTs + '|' + turns.length + '|' + events.length;
+  return 'clip|' + rootId + '|' + startMs + '|' + endMs + '|' + turns.length + '|' + events.length;
 }
 
 function getPeakDetails(indexer, f, startMs, endMs, excludeGuided, isBoundedWindow, bucketArg, baseKeyArg) {
@@ -482,8 +480,9 @@ function estimateFilteredReadCount(f, convById, startMs, endMs, isBoundedWindow)
     Array.isArray(tree && tree.turns) &&
     f.turns.length === tree.turns.length;
 
+  const hasTxTs = Array.isArray(tree && tree.transcriptReadTsMs);
   let txInWin = 0;
-  if (Array.isArray(tree && tree.transcriptReadTsMs)) {
+  if (hasTxTs) {
     for (const ts of tree.transcriptReadTsMs) {
       if (Number.isFinite(ts) && ts >= startMs && ts <= endMs) txInWin += 1;
     }
@@ -491,11 +490,13 @@ function estimateFilteredReadCount(f, convById, startMs, endMs, isBoundedWindow)
     txInWin = Math.max(0, Math.floor(tree.transcriptReadCount));
   }
 
+  let hasTelTs = false;
   let telInWin = 0;
   for (const id of Array.isArray(tree && tree.members) ? tree.members : []) {
     const c = convById && convById.get(id);
     if (!c) continue;
     if (Array.isArray(c.readTelemetryTsMs)) {
+      hasTelTs = true;
       for (const ts of c.readTelemetryTsMs) {
         if (Number.isFinite(ts) && ts >= startMs && ts <= endMs) telInWin += 1;
       }
@@ -507,15 +508,16 @@ function estimateFilteredReadCount(f, convById, startMs, endMs, isBoundedWindow)
     }
   }
 
+  if (hasTxTs || hasTelTs) {
+    return Math.max(txInWin, telInWin);
+  }
+
   let evInWin = 0;
-  let anyReadTier = false;
   for (const e of Array.isArray(f && f.events) ? f.events : []) {
-    if (isReadTierEvent(e)) {
-      anyReadTier = true;
-      if (e.tier === '1c' || e.uncached > 0) evInWin += 1;
+    if (isReadTierEvent(e) && (e.tier === '1c' || e.uncached > 0)) {
+      evInWin += 1;
     }
   }
-  if (anyReadTier && evInWin === 0) evInWin = 1;
   return Math.max(txInWin, telInWin, evInWin);
 }
 
@@ -681,10 +683,7 @@ function filterDataset(indexer, params, nowMs) {
   if (isBoundedWindow) {
     filtered = filtered.filter((f) => {
       if (params.cohort === 'has_reads') {
-        const hasInWinReads =
-          estimateFilteredReadCount(f, convById, startMs, endMs, true) >= 1 ||
-          (Array.isArray(f.events) && f.events.some(isReadTierEvent));
-        if (!hasInWinReads) return false;
+        if (estimateFilteredReadCount(f, convById, startMs, endMs, true) < 1) return false;
       } else if (params.cohort === 'cold') {
         if (!(f.turns.length <= 5)) return false;
       } else if (params.cohort === 'deep') {
