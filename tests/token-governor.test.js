@@ -1896,17 +1896,17 @@ test('19. Post-read fallback key promotion/rollback, post-compaction PreInvocati
   assert.deepEqual(oversizedOut, {});
 });
 
-test('20. Plugin v0.3.1 metadata, docs SVG pure-ASCII version sync, AGENTS.md < 3 KB routing invariants, and exact 32000/32001 Coordinator byte boundary', t => {
+test('20. Plugin v0.3.2 metadata, docs SVG pure-ASCII version sync, AGENTS.md < 3 KB routing invariants, and exact 32000/32001 Coordinator byte boundary', t => {
   const pluginManifest = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_DIR, 'plugin.json'), 'utf8')
   );
-  assert.equal(pluginManifest.version, '0.3.1');
+  assert.equal(pluginManifest.version, '0.3.2');
   assert.equal(
-    fs.existsSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.3.1.svg')),
+    fs.existsSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.3.2.svg')),
     true,
-    'docs/badges/release-v0.3.1.svg must exist'
+    'docs/badges/release-v0.3.2.svg must exist'
   );
-  for (const staleBadge of ['release-v0.1.2.svg', 'release-v0.2.0.svg', 'release-v0.3.0.svg']) {
+  for (const staleBadge of ['release-v0.1.2.svg', 'release-v0.2.0.svg', 'release-v0.3.0.svg', 'release-v0.3.1.svg']) {
     assert.equal(
       fs.existsSync(path.join(REPO_ROOT, 'docs', 'badges', staleBadge)),
       false,
@@ -1936,22 +1936,23 @@ test('20. Plugin v0.3.1 metadata, docs SVG pure-ASCII version sync, AGENTS.md < 
     assert.equal(text.includes('0.1.2'), false, `${rel} must not contain stale 0.1.2`);
     assert.equal(text.includes('0.2.0'), false, `${rel} must not contain stale 0.2.0`);
     assert.equal(text.includes('0.3.0'), false, `${rel} must not contain stale 0.3.0`);
+    assert.equal(text.includes('0.3.1'), false, `${rel} must not contain stale 0.3.1`);
   }
   assert.match(
-    fs.readFileSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.3.1.svg'), 'utf8'),
-    /v0\.3\.1/
+    fs.readFileSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.3.2.svg'), 'utf8'),
+    /v0\.3\.2/
   );
   assert.match(
     fs.readFileSync(path.join(REPO_ROOT, 'docs', 'hero-demo.svg'), 'utf8'),
-    /Token Governor 0\.3\.1/
+    /Token Governor 0\.3\.2/
   );
   assert.match(
     fs.readFileSync(path.join(REPO_ROOT, 'docs', 'architecture-flow.svg'), 'utf8'),
-    /v0\.3\.1/
+    /v0\.3\.2/
   );
   assert.match(
     fs.readFileSync(path.join(REPO_ROOT, 'docs', 'screen-4-small-helper-agents.svg'), 'utf8'),
-    /v0\.3\.1/
+    /v0\.3\.2/
   );
   assert.equal(
     pluginManifest.repository,

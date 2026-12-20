@@ -27,8 +27,9 @@ const BACKFILL_YIELD_EVERY = 25;
 const INITIAL_BACKFILL_BYTES = 64 * 1024 * 1024;
 const BG_BATCH_BYTES = 8 * 1024 * 1024;
 const BG_BATCH_FILES = 10;
-const BG_NOTIFY_MS = 500;
-const BG_NOTIFY_FILES = 20;
+const BG_YIELD_MS = 15;
+const BG_NOTIFY_MS = 1500;
+const BG_NOTIFY_FILES = 40;
 const MAX_PENDING_CLAUDE_CALLS = 1024;
 const MAX_TELEMETRY_PER_CONV = 5000;
 const MAX_DIR_CACHE = 4096;
@@ -263,6 +264,9 @@ function createIndexer(options = {}) {
   const initialBackfillBytes = (typeof options.initialBackfillBytes === 'number' && Number.isFinite(options.initialBackfillBytes) && options.initialBackfillBytes > 0)
     ? options.initialBackfillBytes
     : INITIAL_BACKFILL_BYTES;
+  const bgYieldMs = (typeof options.bgYieldMs === 'number' && Number.isFinite(options.bgYieldMs) && options.bgYieldMs >= 0)
+    ? Math.floor(options.bgYieldMs)
+    : BG_YIELD_MS;
   const onChange = typeof options.onChange === 'function' ? options.onChange : null;
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
   const customResolveIdentity = typeof options.resolveIdentity === 'function' ? options.resolveIdentity : null;
@@ -1467,10 +1471,12 @@ function createIndexer(options = {}) {
         notify(toSend);
       }
       if (!stopped && bgQueue.length > 0) {
-        bgTimer = setImmediate(step);
+        bgTimer = setTimeout(step, bgYieldMs);
+        if (bgTimer.unref) bgTimer.unref();
       }
     };
-    bgTimer = setImmediate(step);
+    bgTimer = setTimeout(step, bgYieldMs);
+    if (bgTimer.unref) bgTimer.unref();
   }
 
   function safeProgress(info) {
@@ -1578,7 +1584,7 @@ function createIndexer(options = {}) {
 
   function stop() {
     stopped = true;
-    if (bgTimer) { clearImmediate(bgTimer); bgTimer = null; }
+    if (bgTimer) { clearTimeout(bgTimer); bgTimer = null; }
     bgQueue = [];
     bgQueuedIds.clear();
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }

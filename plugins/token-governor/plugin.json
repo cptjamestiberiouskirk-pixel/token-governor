@@ -1,7 +1,7 @@
 {
   "name": "token-governor",
   "displayName": "Token Governor",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Reduces input token use in Google Antigravity by reading large text files in line ranges, skipping repeat reads of unchanged files by SHA-256 hash, showing one-time chat size reminders, and using helper subagents without extra MCP tool lists.",
   "logo": "assets/logo.svg",
   "author": {

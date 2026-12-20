@@ -2051,7 +2051,7 @@ test('19. 512-entry cap, corrupt state JSON recovery, > 5 MB text/binary handlin
   assert.deepEqual(runCliSync('--pre-read', over2Mb), {});
 });
 
-test('20. Lockstep v0.3.1 marketplace, Claude plugin manifest, hooks.json, and agent frontmatter invariants', () => {
+test('20. Lockstep v0.3.2 marketplace, Claude plugin manifest, hooks.json, and agent frontmatter invariants', () => {
   const marketplace = JSON.parse(
     fs.readFileSync(path.join(REPO_ROOT, '.claude-plugin', 'marketplace.json'), 'utf8')
   );
@@ -2068,10 +2068,10 @@ test('20. Lockstep v0.3.1 marketplace, Claude plugin manifest, hooks.json, and a
   assert.equal(marketplace.plugins.length, 1);
   assert.equal(marketplace.plugins[0].name, 'token-governor');
   assert.equal(marketplace.plugins[0].source, './plugins/token-governor-claude');
-  assert.equal(marketplace.plugins[0].version, '0.3.1');
+  assert.equal(marketplace.plugins[0].version, '0.3.2');
   assert.equal(claudePlugin.name, 'token-governor');
-  assert.equal(claudePlugin.version, '0.3.1');
-  assert.equal(agyPlugin.version, '0.3.1');
+  assert.equal(claudePlugin.version, '0.3.2');
+  assert.equal(agyPlugin.version, '0.3.2');
 
   const hooksObj = JSON.parse(
     fs.readFileSync(path.join(CLAUDE_PLUGIN_DIR, 'hooks', 'hooks.json'), 'utf8')
@@ -2435,8 +2435,8 @@ test('22. PreCompact -> compact_boundary single-reset adoption (D1) and 256 KB b
   assert.equal(d2State.lastCompactMarker, 'uuid:cb-split-uuid-777');
 });
 
-test('23. install.ps1 Claude CLI stderr separation and SVG / badge v0.3.1 synchronization', t => {
-  // Verify obsolete release-v0.1.2.svg, release-v0.2.0.svg, and release-v0.3.0.svg are removed and hero-demo.svg + screen-4-small-helper-agents.svg use 0.3.1
+test('23. install.ps1 Claude CLI stderr separation and SVG / badge v0.3.2 synchronization', t => {
+  // Verify obsolete release-v0.1.2.svg, release-v0.2.0.svg, release-v0.3.0.svg, and release-v0.3.1.svg are removed and hero-demo.svg + screen-4-small-helper-agents.svg use 0.3.2
   assert.equal(
     fs.existsSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.1.2.svg')),
     false,
@@ -2454,16 +2454,22 @@ test('23. install.ps1 Claude CLI stderr separation and SVG / badge v0.3.1 synchr
   );
   assert.equal(
     fs.existsSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.3.1.svg')),
+    false,
+    'Obsolete docs/badges/release-v0.3.1.svg must be removed'
+  );
+  assert.equal(
+    fs.existsSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.3.2.svg')),
     true,
-    'docs/badges/release-v0.3.1.svg must exist'
+    'docs/badges/release-v0.3.2.svg must exist'
   );
 
   const heroSvg = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'hero-demo.svg'), 'utf8');
   assert.equal(heroSvg.includes('0.1.2'), false, 'hero-demo.svg must not reference 0.1.2');
   assert.equal(heroSvg.includes('0.2.0'), false, 'hero-demo.svg must not reference 0.2.0');
   assert.equal(heroSvg.includes('0.3.0'), false, 'hero-demo.svg must not reference 0.3.0');
-  assert.match(heroSvg, /token-governor 0\.3\.1/);
-  assert.match(heroSvg, /Token Governor 0\.3\.1/);
+  assert.equal(heroSvg.includes('0.3.1'), false, 'hero-demo.svg must not reference 0.3.1');
+  assert.match(heroSvg, /token-governor 0\.3\.2/);
+  assert.match(heroSvg, /Token Governor 0\.3\.2/);
 
   const pwshCheck = spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], {
     encoding: 'utf8',

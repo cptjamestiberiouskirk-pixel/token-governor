@@ -337,7 +337,7 @@
         </div>
       </section>
 
-      <section class="glass-card panel-card chart2-card" aria-label="Token Savings Over Time">
+      <section id="chart2-card" class="glass-card panel-card chart2-card" aria-label="Token Savings Over Time">
         <div class="panel-header chart2-header">
           <div class="panel-title-group" data-tip-title="Token Savings Over Time" data-tip-body="Time-bucketed positive savings bars, negative retry/over-delegation bars below zero, and net savings trend spline across the selected window.">
             <svg class="panel-icon" viewBox="0 0 20 20" aria-hidden="true">
@@ -371,6 +371,14 @@
               <span id="coarsen-badge" class="coarsen-pill hidden" tabindex="0" data-tip-title="Bucket Auto-Coarsened" data-tip-body="Requested bucket width exceeded the 1,440-bucket cap for this time span, so step size was snapped up automatically to keep rendering instant.">Auto-coarsened</span>
             </div>
 
+            <span class="v-sep" aria-hidden="true"></span>
+
+            <div class="preset-group" role="group" aria-label="Timeseries Color Grouping" data-tip-title="Timeseries Color Grouping" data-tip-body="Switch Chart 2 bars between per-project colors (matching Chart 1 dots and the project filter) and attribution type (Enforced, Guided, Calibrated).">
+              <span class="control-label">Color:</span>
+              <button type="button" class="pill-btn pill-sm active" data-ts-color="project" aria-pressed="true">By Project</button>
+              <button type="button" class="pill-btn pill-sm" data-ts-color="type" aria-pressed="false">By Type</button>
+            </div>
+
             <div class="date-range-group" data-tip-title="Custom Date &amp; Time Range" data-tip-body="Pick explicit local Start and/or End timestamps to inspect a specific benchmark run or coding session.">
               <label class="date-field">
                 <span class="date-tag">Start</span>
@@ -384,13 +392,26 @@
           </div>
         </div>
 
+        <div id="ts-scope-bar" class="ts-scope-bar" aria-live="polite">
+          <span id="ts-scope-summary" class="ts-scope-summary">Showing: All projects</span>
+          <div id="ts-filter-chips" class="ts-filter-chips"></div>
+          <div class="ts-scope-actions">
+            <span id="ts-loading-pill" class="ts-status-pill hidden" role="status">Updating...</span>
+            <button type="button" id="ts-reset-filters" class="pill-btn pill-sm hidden" data-tip-title="Reset Active Filters" data-tip-body="Clears active Project, Session Duration, Turn-Depth, Host, and Custom Date filters back to the default view.">Reset filters</button>
+          </div>
+        </div>
+
         <div class="chart2-body">
-          <div id="ts-canvas-wrap" class="ts-canvas-wrap">
-            <canvas id="timeseries-canvas" class="ts-canvas" role="img" tabindex="0" aria-label="Token savings over time chart"></canvas>
-            <div id="timeseries-tooltip" class="ts-tooltip hidden" role="status" aria-live="polite"></div>
+          <div class="ts-plot-col">
+            <div id="ts-canvas-wrap" class="ts-canvas-wrap">
+              <canvas id="timeseries-canvas" class="ts-canvas" role="img" tabindex="0" aria-label="Token savings over time chart"></canvas>
+              <div id="timeseries-tooltip" class="ts-tooltip hidden" role="status" aria-live="polite"></div>
+            </div>
+            <div id="ts-project-legend" class="ts-legend" role="group" aria-label="Timeseries Legend"></div>
           </div>
 
-          <aside class="ts-filters-rail" aria-label="Timeseries Filters">
+          <aside class="ts-filters-rail" aria-label="Dashboard Filters">
+            <div class="rail-heading" data-tip-title="Global Dashboard Filters" data-tip-body="Session Duration, Turn-Depth, and Project filter the entire dashboard (KPIs, Donut, Live Savings by Project, Token Savings Over Time, Mechanisms, and Gate Health).">GLOBAL FILTERS</div>
             <div class="rail-control" data-tip-title="Session Duration Filter" data-tip-body="Filters conversation trees by wall-clock elapsed time from first turn to last turn (&lt; 1m quick checks up to &gt; 20m deep builds).">
               <label class="rail-label" for="filter-duration">
                 <svg class="rail-icon" viewBox="0 0 18 18" aria-hidden="true">
@@ -425,15 +446,15 @@
               </select>
             </div>
 
-            <div class="rail-control rail-project-wrap" data-tip-title="Workspace Multi-Select Filter" data-tip-body="Filter the entire dashboard to one or more specific projects, or click Clear to view all indexed workspaces.">
-              <span class="rail-label">
+            <div class="rail-control rail-project-wrap">
+              <span class="rail-label" data-tip-title="Workspace Multi-Select Filter" data-tip-body="Filter the entire dashboard to one or more specific projects, or click Clear to view all indexed workspaces.">
                 <svg class="rail-icon" viewBox="0 0 18 18" aria-hidden="true">
                   <path d="M9 2.5L15.5 6L9 9.5L2.5 6Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"></path>
                   <path d="M2.5 9.5L9 13L15.5 9.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"></path>
                 </svg>
                 <span>Project</span>
               </span>
-              <button type="button" id="project-filter-btn" class="rail-select rail-popover-btn" aria-haspopup="true" aria-expanded="false">
+              <button type="button" id="project-filter-btn" class="rail-select rail-popover-btn" aria-haspopup="true" aria-expanded="false" data-tip-title="Workspace Multi-Select Filter" data-tip-body="Filter the entire dashboard to one or more specific projects, or click Clear to view all indexed workspaces.">
                 <span id="project-filter-label" class="rail-popover-label">All projects</span>
                 <svg class="rail-caret" viewBox="0 0 12 12" aria-hidden="true">
                   <path d="M2.5 4.2L6 7.8L9.5 4.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path>
@@ -441,8 +462,8 @@
               </button>
               <div id="project-popover" class="project-popover hidden" role="dialog" aria-label="Filter by Project">
                 <div class="popover-actions">
-                  <button type="button" id="proj-select-all" class="popover-action-btn">All</button>
-                  <button type="button" id="proj-select-none" class="popover-action-btn">Clear</button>
+                  <button type="button" id="proj-select-all" class="popover-action-btn active">All projects</button>
+                  <button type="button" id="proj-select-none" class="popover-action-btn" disabled>Clear</button>
                 </div>
                 <div id="project-checklist" class="project-checklist"></div>
               </div>
