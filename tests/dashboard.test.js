@@ -8357,3 +8357,174 @@ test('PR #17 Codex P2 regressions: Mode 2 multi-project negative 1b bucket recon
   for (const fn of winListeners.scroll) fn();
   assert.equal(tsTip.classList.contains('hidden'), true, 'window scroll hides #timeseries-tooltip');
 });
+
+test('PR #17 Codex P2-3: Mode 2 positive-bucket project with 0 window-wide savedTokens stays in legend and stack palette', async () => {
+  const vm = require('node:vm');
+  const appCode = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'app.js'), 'utf8');
+  const byId = new Map();
+  const fillRectCalls = [];
+  const mockCtx2d = {
+    setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, quadraticCurveTo() {},
+    closePath() {}, stroke() {}, fill() {}, save() {}, restore() {}, setLineDash() {}, arc() {}, fillText() {},
+    fillRect(x, y, w, h) { fillRectCalls.push({ x, y, w, h, fillStyle: this.fillStyle }); },
+    createLinearGradient() { return { addColorStop() {} }; },
+    fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: 'left', textBaseline: 'alphabetic',
+    shadowColor: '', shadowBlur: 0, globalAlpha: 1,
+  };
+  const queryInside = (root, sel) => {
+    const out = [];
+    const walk = (n) => {
+      if (!n || typeof n !== 'object') return;
+      for (const c of n.children || []) {
+        const cls = (c.className || '').split(/\s+/);
+        if (sel === '.ts-legend-item' && cls.includes('ts-legend-item')) out.push(c);
+        else if (sel === '.ts-legend-name' && cls.includes('ts-legend-name')) out.push(c);
+        else if (sel === '.ts-legend-swatch' && cls.includes('ts-legend-swatch')) out.push(c);
+        else if (sel === '[data-ts-color]' && c.getAttribute && c.getAttribute('data-ts-color')) out.push(c);
+        else if (sel === '[data-mode]' && c.getAttribute && c.getAttribute('data-mode')) out.push(c);
+        walk(c);
+      }
+    };
+    walk(root);
+    return out;
+  };
+  const makeEl = (tag = 'div', id = '', initAttrs = {}, initClasses = []) => {
+    const attrs = new Map();
+    const classes = new Set(initClasses);
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      id,
+      style: {},
+      textContent: '',
+      children: [],
+      firstChild: null,
+      get className() { return [...classes].join(' '); },
+      set className(v) { classes.clear(); for (const c of String(v || '').trim().split(/\s+/)) if (c) classes.add(c); },
+      classList: {
+        add(...n) { for (const x of n) if (x) classes.add(x); },
+        remove(...n) { for (const x of n) classes.delete(x); },
+        toggle(x, force) { const nx = force === undefined ? !classes.has(x) : !!force; if (nx) classes.add(x); else classes.delete(x); return nx; },
+        contains(x) { return classes.has(x); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : ''; },
+      addEventListener() {},
+      appendChild(c) { if (c && typeof c === 'object') { c.parentNode = el; c.parentElement = el; el.children.push(c); el.firstChild = el.children[0] || null; } return c; },
+      removeChild(c) { const i = el.children.indexOf(c); if (i >= 0) el.children.splice(i, 1); el.firstChild = el.children[0] || null; },
+      getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 240 }; },
+      getContext(k) { return id === 'timeseries-canvas' && k === '2d' ? mockCtx2d : null; },
+    };
+    for (const [k, v] of Object.entries(initAttrs)) el.setAttribute(k, v);
+    if (id) byId.set(id, el);
+    return el;
+  };
+  const bodyEl = makeEl('body', 'doc-body');
+  const htmlEl = makeEl('html', 'doc-html', { 'data-theme': 'astral-teal' });
+  htmlEl.appendChild(bodyEl);
+  const getEl = (id) => {
+    if (!byId.has(id)) bodyEl.appendChild(makeEl(id === 'timeseries-canvas' ? 'canvas' : 'div', id));
+    return byId.get(id);
+  };
+  for (const cm of ['project', 'type']) {
+    bodyEl.appendChild(makeEl('button', `btn-tscolor-${cm}`, { 'data-ts-color': cm, 'aria-pressed': cm === 'project' ? 'true' : 'false' }, cm === 'project' ? ['pill-btn', 'active'] : ['pill-btn']));
+  }
+  for (const m of ['1', '2', '3', '4']) {
+    bodyEl.appendChild(makeEl('button', `btn-mode-${m}`, { 'data-mode': m, 'aria-pressed': m === '2' ? 'true' : 'false' }, m === '2' ? ['mode-btn', 'active'] : ['mode-btn']));
+  }
+  for (const id of [
+    'ts-canvas-wrap', 'timeseries-canvas', 'timeseries-tooltip', 'ts-project-legend',
+    'ts-scope-bar', 'ts-scope-summary', 'ts-filter-chips', 'ts-loading-pill', 'ts-reset-filters',
+    'proj-rows', 'proj-total-label', 'proj-total-saved', 'proj-total-pct',
+    'mech-bar', 'mech-list', 'health-list', 'health-count', 'filter-start', 'filter-end',
+    'filter-duration', 'filter-depth', 'project-filter-btn', 'project-filter-label',
+    'project-popover', 'project-checklist', 'proj-select-all', 'proj-select-none',
+    'toggle-streamer', 'toggle-gpu', 'gpu-label-cinema', 'gpu-label-low',
+    'zone-pill-cold', 'zone-pill-warm', 'zone-pill-delegate', 'zone-pill-firewall',
+    'kpi-saved-card', 'kpi-saved-label', 'kpi-saved-value', 'kpi-saved-pill', 'kpi-saved-sub',
+    'kpi-p50-col', 'kpi-p50-value', 'kpi-p90-col', 'kpi-p90-value', 'kpi-dist-sub', 'kpi-ceiling-strip',
+    'reactor-donut-wrap', 'reactor-svg', 'savings-donut-track', 'savings-donut-fill',
+    'reactor-ticks', 'reactor-donut-tip', 'reactor-title', 'reactor-pct', 'reactor-sub',
+    'live-ctx-dock', 'reactor-badge', 'reactor-ctx-val',
+    'ctx-seg-cold', 'ctx-seg-warm', 'ctx-seg-delegate', 'ctx-seg-firewall', 'ctx-bar-marker',
+    'sse-pill', 'sse-label', 'last-sync', 'auth-banner', 'coarsen-badge', 'cached-weight-group',
+  ]) {
+    getEl(id);
+  }
+  const mockSnap = {
+    generatedAtMs: TS0 + 180000,
+    meta: { mode: 2, tier: 'verified', cachedWeight: 0.1, firewallZone: 'COLD', liveContextTokens: 0, mostRecentContextTokens: 0, mostRecentFirewallZone: 'COLD', maxActiveContextTokens: 0 },
+    overall: { treeCount: 2, netSavedTokens: 4500, verifiedTokens: 4500, enforcedDirectTokens: 4500, guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 10000, savingsPct: 31.0, p50Tokens: 2250, p90Tokens: 4500 },
+    kpis: { totalSavedTokens: 4500, totalActualTokens: 10000, savingsPct: 31.0, p50Tokens: 2250, p90Tokens: 4500, enforcedDirectTokens: 4500, guidedDirectTokens: 0, calibratedTokens: 0, peakSavedTokens: 0, ceilingMarginTokens: 135000 },
+    projects: [
+      { projId: 'projA', projName: 'projA', projLabel: 'projA', treeCount: 1, netSavedTokens: 5000, verifiedTokens: 5000, enforcedDirectTokens: 5000, guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 6000, savingsPct: 45.5, p50Tokens: 5000, p90Tokens: 5000 },
+      { projId: 'projB', projName: 'projB', projLabel: 'projB', treeCount: 1, netSavedTokens: -500, verifiedTokens: 0, enforcedDirectTokens: 0, guidedDirectTokens: 0, negativeTokens: -500, calibratedTokens: 0, actualTokens: 4000, savingsPct: 0, p50Tokens: -500, p90Tokens: -500 },
+    ],
+    mechanisms: [], mechanismsDetailed: [], gateHealth: [],
+  };
+  const mockTs = {
+    startMs: TS0, endMs: TS0 + 120000, effectiveBucketMs: 60000, autoCoarsened: false,
+    summary: { savedTokens: 4500, verifiedTokens: 4500, enforcedDirectTokens: 4500, guidedDirectTokens: 0, calibratedTokens: 0, negativeTokens: 0, netTokens: 4500, peakSavedTokens: 5000, deltaPeakTokens: 0 },
+    // Window-wide projects has projB savedTokens: 0 (net -500 after telescoping in bucket 1),
+    // yet bucket 0 has a +3672 positive bar for projB!
+    projects: [
+      { projId: 'projA', projName: 'projA', projLabel: 'projA', treeCount: 1, savedTokens: 5000, negativeTokens: 0, netTokens: 5000 },
+      { projId: 'projB', projName: 'projB', projLabel: 'projB', treeCount: 1, savedTokens: 0, negativeTokens: -500, netTokens: -500 },
+    ],
+    buckets: [
+      {
+        tsMs: TS0, savedTokens: 3672, verifiedTokens: 3672, enforcedDirectTokens: 3672, guidedDirectTokens: 0,
+        calibratedTokens: 0, negativeTokens: 0, netTokens: 3672, peakSavedTokens: 0, turnCount: 1,
+        byProject: [{ projId: 'projB', projName: 'projB', projLabel: 'projB', savedTokens: 3672, negativeTokens: 0, netTokens: 3672 }],
+      },
+      {
+        tsMs: TS0 + 60000, savedTokens: 5000, verifiedTokens: 5000, enforcedDirectTokens: 5000, guidedDirectTokens: 0,
+        calibratedTokens: 0, negativeTokens: -4172, netTokens: 828, peakSavedTokens: 0, turnCount: 2,
+        byProject: [
+          { projId: 'projA', projName: 'projA', projLabel: 'projA', savedTokens: 5000, negativeTokens: 0, netTokens: 5000 },
+          { projId: 'projB', projName: 'projB', projLabel: 'projB', savedTokens: 0, negativeTokens: -4172, netTokens: -4172 },
+        ],
+      },
+    ],
+  };
+  function MockES() { this.readyState = 1; }
+  MockES.prototype.addEventListener = function () {};
+  MockES.prototype.close = function () {};
+  const vmTimers = [];
+  const sandbox = {
+    window: { localStorage: { getItem() { return null; }, setItem() {} }, matchMedia() { return { matches: false }; }, EventSource: MockES, devicePixelRatio: 1, addEventListener() {}, removeEventListener() {} },
+    location: { search: '', pathname: '/' },
+    history: { replaceState() {} },
+    document: { hidden: false, activeElement: null, documentElement: htmlEl, body: bodyEl, getElementById: getEl, querySelectorAll(sel) { return queryInside(htmlEl, sel); }, createElement(t) { return makeEl(t); }, createElementNS(_ns, t) { return makeEl(t); }, createTextNode(s) { return { textContent: s }; }, addEventListener() {} },
+    getComputedStyle() { return { getPropertyValue() { return ''; } }; },
+    EventSource: MockES,
+    URLSearchParams,
+    setTimeout(fn) { vmTimers.push(fn); return vmTimers.length; },
+    clearTimeout() {},
+    setInterval() { return 1; },
+    clearInterval() {},
+    fetch(url) {
+      const u = String(url);
+      if (u.startsWith('/api/snapshot')) return Promise.resolve({ status: 200, ok: true, json: async () => mockSnap });
+      if (u.startsWith('/api/timeseries')) return Promise.resolve({ status: 200, ok: true, json: async () => mockTs });
+      return Promise.resolve({ status: 200, ok: true, json: async () => ({ projects: [{ projId: 'projA', projName: 'projA', projLabel: 'projA', sources: ['antigravity'], treeCount: 1, matchingTreeCount: 1 }, { projId: 'projB', projName: 'projB', projLabel: 'projB', sources: ['antigravity'], treeCount: 1, matchingTreeCount: 1 }] }) });
+    },
+  };
+  vm.runInNewContext(appCode, sandbox);
+  for (let i = 0; i < 4; i++) {
+    while (vmTimers.length > 0) vmTimers.shift()();
+    await new Promise((r) => setImmediate(r));
+  }
+
+  const legendEl = getEl('ts-project-legend');
+  const legendItems = queryInside(legendEl, '.ts-legend-item');
+  const legendNames = queryInside(legendEl, '.ts-legend-name').map((el) => el.textContent);
+  assert.equal(legendItems.length, 2, 'both projA and positive-bucket projB appear as interactive legend pills');
+  assert.deepEqual(new Set(legendNames), new Set(['projA', 'projB']), 'no missing projB and no Other pill');
+
+  const projBItem = legendItems.find((item) => queryInside(item, '.ts-legend-name')[0]?.textContent === 'projB');
+  const projBSwatch = queryInside(projBItem, '.ts-legend-swatch')[0]?.style?.background;
+  assert.ok(projBSwatch && projBSwatch !== '#7c95a6', `projB swatch uses palette color, got ${projBSwatch}`);
+  const projAFills = fillRectCalls.filter((c) => typeof c.fillStyle === 'string');
+  assert.equal(projAFills.some((c) => c.fillStyle === '#7c95a6'), false, 'positive buckets never fall back to gray OTHER_PROJ_COLOR');
+  assert.equal(projAFills.some((c) => c.fillStyle === projBSwatch), true, 'drawTimeseries paints projB positive bucket with its exact legend swatch color');
+});

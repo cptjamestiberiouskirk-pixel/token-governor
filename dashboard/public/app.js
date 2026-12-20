@@ -1887,6 +1887,74 @@ if (location.search) history.replaceState(null, '', location.pathname);
     return state.snapshot && Array.isArray(state.snapshot.projects) ? state.snapshot.projects : [];
   }
 
+  function derivePositiveBarProjects(ts) {
+    var allProjList = deriveTsProjectList(ts);
+    var metaById = new Map();
+    for (var mi = 0; mi < allProjList.length; mi++) {
+      var mp = allProjList[mi];
+      if (mp && mp.projId && !metaById.has(mp.projId)) {
+        metaById.set(mp.projId, mp);
+      }
+    }
+
+    var buckets = ts && Array.isArray(ts.buckets) ? ts.buckets : [];
+    var bucketPosById = new Map();
+    for (var bi = 0; bi < buckets.length; bi++) {
+      var bpList = buckets[bi] && Array.isArray(buckets[bi].byProject) ? buckets[bi].byProject : [];
+      for (var bj = 0; bj < bpList.length; bj++) {
+        var bp = bpList[bj];
+        if (!bp || !bp.projId) continue;
+        var bpSaved = Math.max(0, Number(bp.savedTokens) || 0);
+        if (bpSaved <= 0) continue;
+        var prev = bucketPosById.get(bp.projId);
+        if (!prev) {
+          var meta = metaById.get(bp.projId);
+          var entry = {
+            projId: bp.projId,
+            projName: (meta && meta.projName) || bp.projName,
+            projLabel: (meta && meta.projLabel) || bp.projLabel,
+            bucketSavedTokens: bpSaved,
+            bucketNetTokens: Number(bp.netTokens) || 0,
+            savedTokens: meta && Number.isFinite(meta.savedTokens) ? meta.savedTokens : bpSaved,
+          };
+          if (meta && Number.isFinite(meta.netTokens)) entry.netTokens = meta.netTokens;
+          if (meta && Number.isFinite(meta.netSavedTokens)) entry.netSavedTokens = meta.netSavedTokens;
+          if (meta && Number.isFinite(meta.peakSavedTokens)) entry.peakSavedTokens = meta.peakSavedTokens;
+          if (meta && Number.isFinite(meta.negativeTokens)) entry.negativeTokens = meta.negativeTokens;
+          bucketPosById.set(bp.projId, entry);
+        } else {
+          prev.bucketSavedTokens += bpSaved;
+          prev.bucketNetTokens += Number(bp.netTokens) || 0;
+        }
+      }
+    }
+
+    if (bucketPosById.size > 0) {
+      return Array.from(bucketPosById.values()).sort(function (a, b) {
+        var aNet = Number.isFinite(a.netTokens) ? a.netTokens : a.bucketNetTokens;
+        var bNet = Number.isFinite(b.netTokens) ? b.netTokens : b.bucketNetTokens;
+        return (
+          (b.bucketSavedTokens - a.bucketSavedTokens) ||
+          (Math.abs(bNet) - Math.abs(aNet)) ||
+          String(a.projName || '').localeCompare(String(b.projName || ''))
+        );
+      });
+    }
+
+    var fallback = [];
+    for (var fi = 0; fi < allProjList.length; fi++) {
+      var fp = allProjList[fi];
+      if (!fp || !fp.projId) continue;
+      var fpSaved = Number.isFinite(fp.savedTokens)
+        ? fp.savedTokens
+        : (Number(fp.verifiedTokens || 0) + Number(fp.calibratedTokens || 0));
+      if (fpSaved > 0) {
+        fallback.push(fp);
+      }
+    }
+    return fallback;
+  }
+
   function computeTopProjectIds(projList) {
     var list = Array.isArray(projList) ? projList : [];
     var limit = list.length > 8 ? 7 : 8;
@@ -1942,17 +2010,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     }
 
     var allProjList = deriveTsProjectList(state.timeseries);
-    var positiveBarProjects = [];
-    for (var pbi = 0; pbi < allProjList.length; pbi++) {
-      var pb = allProjList[pbi];
-      if (!pb || !pb.projId) continue;
-      var pbSaved = Number.isFinite(pb.savedTokens)
-        ? pb.savedTokens
-        : (Number(pb.verifiedTokens || 0) + Number(pb.calibratedTokens || 0));
-      if (pbSaved > 0) {
-        positiveBarProjects.push(pb);
-      }
-    }
+    var positiveBarProjects = derivePositiveBarProjects(state.timeseries);
     var topSet = computeTopProjectIds(positiveBarProjects);
     var visibleProjs = positiveBarProjects;
     if (visibleProjs.length === 0) {
@@ -2140,18 +2198,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     negGrad.addColorStop(0, 'rgba(232, 75, 95, 0.45)');
     negGrad.addColorStop(1, colCrimson);
 
-    var tsProjList = deriveTsProjectList(ts);
-    var positiveTsProjs = [];
-    for (var tpIdx = 0; tpIdx < tsProjList.length; tpIdx++) {
-      var tsProj = tsProjList[tpIdx];
-      if (!tsProj || !tsProj.projId) continue;
-      var tsProjSaved = Number.isFinite(tsProj.savedTokens)
-        ? tsProj.savedTokens
-        : (Number(tsProj.verifiedTokens || 0) + Number(tsProj.calibratedTokens || 0));
-      if (tsProjSaved > 0) {
-        positiveTsProjs.push(tsProj);
-      }
-    }
+    var positiveTsProjs = derivePositiveBarProjects(ts);
     var topProjSet = computeTopProjectIds(positiveTsProjs);
     var projOrderIdx = new Map();
     for (var po = 0; po < positiveTsProjs.length; po++) {
