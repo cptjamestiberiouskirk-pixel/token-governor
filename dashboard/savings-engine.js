@@ -1645,17 +1645,44 @@ function tier2ForFiltered(f, mode = 3, cachedWeight = MODE1_WEIGHTS.cached) {
   return Math.max(0, num(t.tier2, 0));
 }
 
-// Calibrate Tier 2 from ab-summary objects { baselineTokens, governedTokens }.
-// INFERRED field names; any summary missing both fields is ignored.
-function calibrateTier2(summaries) {
+// Calibrate Tier 2 from ab-summary objects. Each summary gives baseline/governed tokens as
+// { baselineTokens, governedTokens } when present, otherwise as the run trees that
+// scratch/run-ab-benchmark.ps1 writes: tgOff.combinedTotal.cumCtx / tgOn.combinedTotal.cumCtx
+// (cumulative input context, coordinator plus subagents). A summary with neither is ignored.
+function abSummaryTokens(s, flatKey, legacyKey, treeKey) {
+  if (!s || typeof s !== 'object') return NaN;
+  const flat = s[flatKey] ?? s[legacyKey];
+  if (flat !== undefined && flat !== null) return num(flat, NaN);
+  const tree = s[treeKey];
+  const total = tree && typeof tree === 'object' ? tree.combinedTotal : null;
+  return total && typeof total === 'object' ? num(total.cumCtx ?? NaN, NaN) : NaN;
+}
+
+// Pooled Tier 2 calibration with its measured inputs, so a clamped 0 can be labeled.
+// rawRate is null when no summary carries token data; clamped is true only when the
+// measured pooled rate was negative (TG=ON used more context) and savingsRate was set to 0.
+function tier2CalibrationStatus(summaries) {
   let base = 0;
   let gov = 0;
+  let summaryCount = 0;
   for (const s of Array.isArray(summaries) ? summaries : []) {
-    const b = num(s && (s.baselineTokens ?? s.baseline), NaN);
-    const g = num(s && (s.governedTokens ?? s.governed), NaN);
-    if (Number.isFinite(b) && Number.isFinite(g) && b > 0) { base += b; gov += g; }
+    const b = abSummaryTokens(s, 'baselineTokens', 'baseline', 'tgOff');
+    const g = abSummaryTokens(s, 'governedTokens', 'governed', 'tgOn');
+    if (Number.isFinite(b) && Number.isFinite(g) && b > 0) { base += b; gov += g; summaryCount++; }
   }
-  return base > 0 ? { savingsRate: Math.max(0, (base - gov) / base) } : { savingsRate: 0 };
+  const rawRate = base > 0 ? (base - gov) / base : null;
+  return {
+    summaryCount,
+    baselineTokens: base,
+    governedTokens: gov,
+    rawRate,
+    savingsRate: rawRate === null ? 0 : Math.max(0, rawRate),
+    clamped: rawRate !== null && rawRate < 0,
+  };
+}
+
+function calibrateTier2(summaries) {
+  return { savingsRate: tier2CalibrationStatus(summaries).savingsRate };
 }
 
 // Assemble a tree analysis from analyzed conversations.
@@ -2035,6 +2062,7 @@ module.exports = {
   tier2Estimate,
   tier2ForFiltered,
   calibrateTier2,
+  tier2CalibrationStatus,
   analyzeTree,
   filterTrees,
   savedValue,

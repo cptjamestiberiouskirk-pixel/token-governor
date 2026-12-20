@@ -1054,6 +1054,26 @@ function buildMechanismsDetailed(filtered, params) {
   }));
 }
 
+function fmtTokensPlain(n) {
+  return String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+// Label the Tier 2 row when it shows 0 only because the measured pooled local A/B rate was
+// negative and calibration clamped it to 0. Uses the measured values; nothing is substituted.
+function tier2ClampNote(status, params) {
+  if (!status || !status.clamped || !params.includeTier2 || params.mode === 4) return null;
+  if (!Number.isFinite(status.rawRate)) return null;
+  const n = status.summaryCount;
+  return 'Clamped to 0: pooled local A/B raw rate ' + (status.rawRate * 100).toFixed(2) + '% (' +
+    n + ' ' + (n === 1 ? 'summary' : 'summaries') + ', TG=OFF ' + fmtTokensPlain(status.baselineTokens) +
+    ' vs TG=ON ' + fmtTokensPlain(status.governedTokens) + ' cumulative input tokens)';
+}
+
+function withTier2Note(rows, note) {
+  if (!note) return rows;
+  return rows.map((r) => (r.key === '2' ? { ...r, note } : r));
+}
+
 function buildGateHealth(filtered, params, projMetaMap) {
   const evalMode = params.mode === 4 ? 3 : params.mode;
   const cw = params.cachedWeight;
@@ -1230,6 +1250,11 @@ function buildSnapshotPayload(indexer, params, nowMs) {
     (b.actualTokens - a.actualTokens) ||
     a.projName.localeCompare(b.projName));
 
+  const tier2Status = typeof indexer.getTier2CalibrationStatus === 'function'
+    ? indexer.getTier2CalibrationStatus()
+    : null;
+  const tier2Note = tier2ClampNote(tier2Status, params);
+
   const generatedAtMs = Math.floor(Number.isFinite(nowMs) ? nowMs : Date.now());
   return {
     generatedAt: new Date(generatedAtMs).toISOString(),
@@ -1264,6 +1289,7 @@ function buildSnapshotPayload(indexer, params, nowMs) {
       peakCoordSource,
       totalTrees: allTrees.length,
       totalConversations: convList.length,
+      tier2Calibration: tier2Status,
     },
     kpis: {
       savingsPct: overall.savingsPct,
@@ -1278,8 +1304,8 @@ function buildSnapshotPayload(indexer, params, nowMs) {
     },
     overall,
     projects,
-    mechanisms: buildMechanisms(evalFiltered, params),
-    mechanismsDetailed: buildMechanismsDetailed(evalFiltered, params),
+    mechanisms: withTier2Note(buildMechanisms(evalFiltered, params), tier2Note),
+    mechanismsDetailed: withTier2Note(buildMechanismsDetailed(evalFiltered, params), tier2Note),
     gateHealth: buildGateHealth(evalFiltered, params, projMetaMap),
   };
 }

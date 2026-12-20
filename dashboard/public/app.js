@@ -1187,7 +1187,8 @@ if (location.search) history.replaceState(null, '', location.pathname);
       var mechTipTitle = label + ' (' + fmtPct(signedShare) + ' share)';
       var mechTipBody =
         (MECH_TIPS[item.key] || 'Measured mechanism attribution share.') +
-        '\nImpact: ' + fmtInt(tokVal) + ' tokens.';
+        '\nImpact: ' + fmtInt(tokVal) + ' tokens.' +
+        (typeof item.note === 'string' && item.note ? '\n' + item.note + '.' : '');
 
       if (absShare > 0.2) {
         var seg = document.createElement('div');
@@ -1220,6 +1221,12 @@ if (location.search) history.replaceState(null, '', location.pathname);
       line.appendChild(lbl);
       line.appendChild(pct);
       line.appendChild(tok);
+      if (typeof item.note === 'string' && item.note) {
+        var note = document.createElement('span');
+        note.className = 'mech-note';
+        note.textContent = item.note;
+        line.appendChild(note);
+      }
       els.mechList.appendChild(line);
     }
   }

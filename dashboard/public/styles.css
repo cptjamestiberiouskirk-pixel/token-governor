@@ -1946,6 +1946,13 @@ body {
   white-space: nowrap;
 }
 
+.mech-note {
+  grid-column: 2 / -1;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  white-space: normal;
+}
+
 .mech-pct,
 .mech-tokens {
   font-family: var(--font-mono);
