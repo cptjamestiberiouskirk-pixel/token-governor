@@ -7081,3 +7081,1450 @@ test('Tier 2 row is labeled when a negative pooled local A/B rate is clamped to 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('server: /api/timeseries per-project breakdown and /api/projects matchingTreeCount across filters', async (t) => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tg-tsproj-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const brain = path.join(tmp, 'brain');
+  const claude = path.join(tmp, 'claude');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(claude, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const CONV_ALPHA = 'a1111111-0000-4000-8000-000000000001';
+  const CONV_BETA = 'sess-beta-001';
+  const CONV_GAMMA = 'c3333333-0000-4000-8000-000000000003';
+  const nowMs = TS0 + 3600000;
+  const wsFile = (name, file) => (process.platform === 'win32' ? `C:\\ws\\${name}\\${file}` : `/ws/${name}/${file}`);
+  const wsDir = (name) => (process.platform === 'win32' ? `C:\\ws\\${name}` : `/ws/${name}`);
+
+  // alpha: Antigravity, governed, 6 turns (deep), 310s (5to20m), events in buckets 3000s & 3300s
+  const alphaSlice = listing(1, 100, 1200, () => 'a'.repeat(55));
+  writeTranscript(brain, CONV_ALPHA, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(2999), content: 'alpha' },
+    planner(1, 3000, { input: 30000, output: 100, calls: [readCall(wsFile('alpha', 'a.js'), 1, 100)] }),
+    generic(2, 3001, alphaSlice),
+    planner(3, 3060, { input: 5000, cacheRead: 30000, output: 100 }),
+    planner(4, 3120, { input: 4000, cacheRead: 34000, output: 100 }),
+    planner(5, 3180, { input: 3000, cacheRead: 37000, output: 100 }),
+    planner(6, 3304, { input: 3000, cacheRead: 39000, output: 100, calls: [readCall(wsFile('alpha', 'a.js'), 1, 100)] }),
+    denied(7, 3305, dupMsg('a.js', 'aa11bb22', 2)),
+    planner(8, 3310, { input: 2000, cacheRead: 40000, output: 100 }),
+  ]);
+
+  // beta: Claude Code, governed, 3 turns (cold), 30s (lt1m), events in bucket 3300s
+  const betaDir = path.join(claude, 'beta-proj');
+  fs.mkdirSync(betaDir, { recursive: true });
+  const betaLines = Array.from({ length: 80 }, (_, i) => `${i + 1}\t${'b'.repeat(55)}`).join('\n');
+  fs.writeFileSync(
+    path.join(betaDir, `${CONV_BETA}.jsonl`),
+    [
+      { type: 'attachment', timestamp: iso(3299), attachment: { type: 'hook_additional_context', content: '[token-governor] SessionStart' } },
+      {
+        type: 'assistant',
+        timestamp: iso(3300),
+        cwd: wsDir('beta'),
+        message: {
+          id: 'cb_1',
+          usage: { input_tokens: 18000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 80 },
+          content: [{ type: 'tool_use', id: 'tu_b1', name: 'Read', input: { file_path: wsFile('beta', 'b.js'), offset: 1, limit: 80 } }],
+        },
+      },
+      {
+        type: 'user',
+        timestamp: iso(3301),
+        cwd: wsDir('beta'),
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_b1', content: betaLines }] },
+        toolUseResult: { file: { startLine: 1, numLines: 80, totalLines: 1000 } },
+      },
+      {
+        type: 'assistant',
+        timestamp: iso(3315),
+        cwd: wsDir('beta'),
+        message: {
+          id: 'cb_2',
+          usage: { input_tokens: 4000, cache_creation_input_tokens: 0, cache_read_input_tokens: 18000, output_tokens: 60 },
+          content: [{ type: 'tool_use', id: 'tu_b2', name: 'Read', input: { file_path: wsFile('beta', 'b.js'), offset: 1, limit: 80 } }],
+        },
+      },
+      {
+        type: 'user',
+        timestamp: iso(3316),
+        cwd: wsDir('beta'),
+        message: {
+          role: 'user',
+          content: [{
+            type: 'tool_result',
+            tool_use_id: 'tu_b2',
+            is_error: true,
+            content: `<tool_use_error>PreToolUse:Read hook error: ${claudeHookDupMsg('b.js', 'lines 1-80 (offset: 1, limit: 80)', 'bb22cc33', false)}</tool_use_error>`,
+          }],
+        },
+      },
+      {
+        type: 'assistant',
+        timestamp: iso(3330),
+        cwd: wsDir('beta'),
+        message: { id: 'cb_3', usage: { input_tokens: 2000, cache_creation_input_tokens: 0, cache_read_input_tokens: 20000, output_tokens: 50 }, content: [{ type: 'text', text: 'done' }] },
+      },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n',
+    'utf8',
+  );
+
+  // gamma: Antigravity, ungoverned, zero savings, 2 turns (cold), 20s (lt1m), outside 15m window
+  writeTranscript(brain, CONV_GAMMA, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(59), content: 'gamma' },
+    planner(1, 60, { input: 5000, output: 50, calls: [readCall(wsFile('gamma', 'g.txt'), 1, 20)] }),
+    generic(2, 61, listing(1, 20, 20, () => 'g'.repeat(30))),
+    planner(3, 80, { input: 1000, cacheRead: 5000, output: 40 }),
+  ]);
+
+  fs.writeFileSync(
+    path.join(tel, 'events-2026-12.jsonl'),
+    [
+      { v: 1, ts: TS0 + 3001000, ev: 'confirm_read', convId: CONV_ALPHA, projId: 'alpha', projName: 'alpha' },
+      { v: 1, ts: TS0 + 3305000, ev: 'deny_dup', convId: CONV_ALPHA, projId: 'alpha', projName: 'alpha' },
+      { v: 1, ts: TS0 + 3316000, ev: 'deny_dup', convId: CONV_BETA, projId: 'beta', projName: 'beta' },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n',
+    'utf8',
+  );
+
+  const idx = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    claudeProjectsRoots: [claude],
+    telemetryDir: tel,
+    watchTelemetry: false,
+    now: () => nowMs,
+    inferWorkspace: (paths) => (Array.isArray(paths) && paths[0]) ? String(paths[0]) : '',
+    resolveIdentity: (ws) => {
+      const s = String(ws || '').replace(/\\/g, '/');
+      if (s.includes('/alpha')) return { projId: 'alpha', projName: 'alpha' };
+      if (s.includes('/beta')) return { projId: 'beta', projName: 'beta' };
+      if (s.includes('/gamma')) return { projId: 'gamma', projName: 'gamma' };
+      return { ...E.UNASSIGNED };
+    },
+  });
+
+  const srv = S.createDashboardServer({ indexer: idx, port: 0, now: () => nowMs });
+  try {
+    const info = await srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+
+    // Verify /api/timeseries across Modes 1, 3, and 4
+    for (const mode of [1, 3, 4]) {
+      const ts = (await httpReq(info.port, `/api/timeseries?mode=${mode}&tier=verified&cohort=has_reads&window=15m&bucket=1m`, { headers: auth })).json;
+      assert.equal(ts.projects.length, 2, `mode ${mode} 15m window includes alpha & beta`);
+      assert.deepEqual(ts.projects.map((p) => p.projId).sort(), ['alpha', 'beta']);
+
+      const emptyBuckets = ts.buckets.filter((b) => b.savedTokens === 0 && b.negativeTokens === 0);
+      assert.ok(emptyBuckets.length > 0, `mode ${mode} includes empty buckets`);
+      for (const eb of emptyBuckets) {
+        assert.deepEqual(eb.byProject, [], `mode ${mode} empty bucket has byProject: []`);
+      }
+
+      for (const b of ts.buckets) {
+        const sumSaved = b.byProject.reduce((s, p) => s + p.savedTokens, 0);
+        const sumNet = b.byProject.reduce((s, p) => s + p.netTokens, 0);
+        assert.ok(Math.abs(sumSaved - b.savedTokens) < 1e-6, `mode ${mode} bucket savedTokens conserved`);
+        assert.ok(Math.abs(sumNet - b.netTokens) < 1e-6, `mode ${mode} bucket netTokens conserved`);
+      }
+
+      if (mode === 4) {
+        const sumProjPeak = ts.projects.reduce((s, p) => s + p.savedTokens, 0);
+        assert.ok(sumProjPeak > 0, 'mode 4 projects hold positive deltaPeak');
+        assert.ok(Math.abs(sumProjPeak - ts.summary.deltaPeakTokens) < 1e-6, 'mode 4 ts.projects sums to deltaPeakTokens');
+        const byProjTotal = ts.buckets.reduce((s, b) => s + b.byProject.reduce((x, p) => x + p.savedTokens, 0), 0);
+        assert.ok(Math.abs(byProjTotal - ts.summary.deltaPeakTokens) < 1e-6, 'mode 4 buckets[].byProject sums to deltaPeakTokens');
+      } else {
+        const sharedBucket = ts.buckets.find((b) => b.tsMs === TS0 + 3300000);
+        assert.ok(sharedBucket, 'shared bucket at TS0+3300s exists');
+        assert.deepEqual(sharedBucket.byProject.map((p) => p.projId).sort(), ['alpha', 'beta'], `mode ${mode} shared bucket stacks alpha & beta`);
+      }
+    }
+
+    // window=all includes zero-savings gamma in top-level projects
+    const tsAll = (await httpReq(info.port, '/api/timeseries?mode=1&tier=verified&cohort=has_reads&window=all&bucket=1m', { headers: auth })).json;
+    assert.deepEqual(tsAll.projects.map((p) => p.projId).sort(), ['alpha', 'beta', 'gamma']);
+    const gammaEntry = tsAll.projects.find((p) => p.projId === 'gamma');
+    assert.deepEqual([gammaEntry.treeCount, gammaEntry.savedTokens, gammaEntry.negativeTokens, gammaEntry.netTokens], [1, 0, 0, 0]);
+
+    // ?projects=alpha scopes both buckets[].byProject and top-level projects strictly to alpha; clearing restores all
+    const tsAlpha = (await httpReq(info.port, '/api/timeseries?mode=1&tier=verified&cohort=has_reads&window=all&bucket=1m&projects=alpha', { headers: auth })).json;
+    assert.deepEqual(tsAlpha.projects.map((p) => p.projId), ['alpha']);
+    for (const b of tsAlpha.buckets) {
+      for (const bp of b.byProject) {
+        assert.equal(bp.projId, 'alpha');
+      }
+    }
+    const tsCleared = (await httpReq(info.port, '/api/timeseries?mode=1&tier=verified&cohort=has_reads&window=all&bucket=1m', { headers: auth })).json;
+    assert.deepEqual(tsCleared.projects.map((p) => p.projId).sort(), ['alpha', 'beta', 'gamma']);
+
+    // /api/projects keeps all-time treeCount intact while matchingTreeCount reflects window/cohort/depth/duration/source, ignoring ?projects=
+    const byId = (res) => new Map(res.json.projects.map((p) => [p.projId, p]));
+
+    const pWin15 = byId(await httpReq(info.port, '/api/projects?cohort=has_reads&window=15m&projects=alpha', { headers: auth }));
+    assert.equal(pWin15.get('alpha').treeCount, 1);
+    assert.equal(pWin15.get('alpha').matchingTreeCount, 1);
+    assert.equal(pWin15.get('beta').treeCount, 1);
+    assert.equal(pWin15.get('beta').matchingTreeCount, 1, 'ignores ?projects=alpha so sibling in-view count stays visible');
+    assert.equal(pWin15.get('gamma').treeCount, 1);
+    assert.equal(pWin15.get('gamma').matchingTreeCount, 0, 'gamma outside 15m window');
+
+    const pGov = byId(await httpReq(info.port, '/api/projects?cohort=governed&window=all', { headers: auth }));
+    assert.deepEqual([pGov.get('alpha').matchingTreeCount, pGov.get('beta').matchingTreeCount, pGov.get('gamma').matchingTreeCount], [1, 1, 0]);
+
+    const pDeep = byId(await httpReq(info.port, '/api/projects?cohort=has_reads&window=all&depth=deep', { headers: auth }));
+    assert.deepEqual([pDeep.get('alpha').matchingTreeCount, pDeep.get('beta').matchingTreeCount, pDeep.get('gamma').matchingTreeCount], [1, 0, 0]);
+
+    const pDur = byId(await httpReq(info.port, '/api/projects?cohort=has_reads&window=all&duration=lt1m', { headers: auth }));
+    assert.deepEqual([pDur.get('alpha').matchingTreeCount, pDur.get('beta').matchingTreeCount, pDur.get('gamma').matchingTreeCount], [0, 1, 1]);
+
+    const pClaude = byId(await httpReq(info.port, '/api/projects?cohort=has_reads&window=all&source=claude', { headers: auth }));
+    assert.deepEqual([...pClaude.keys()], ['beta']);
+    assert.equal(pClaude.get('beta').treeCount, 1);
+    assert.equal(pClaude.get('beta').matchingTreeCount, 1);
+
+    // Backward compatibility of buildProjectsPayload signatures
+    const p2Arg = S.buildProjectsPayload(idx, nowMs);
+    assert.equal(p2Arg.projects.length, 3);
+    for (const p of p2Arg.projects) assert.equal(p.matchingTreeCount, p.treeCount);
+
+    const p3ArgStr = S.buildProjectsPayload(idx, nowMs, 'claude');
+    assert.equal(p3ArgStr.projects.length, 1);
+    assert.equal(p3ArgStr.projects[0].projId, 'beta');
+    assert.equal(p3ArgStr.projects[0].matchingTreeCount, p3ArgStr.projects[0].treeCount);
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('frontend regressions: non-starving refresh, in-place checklist, popover isolation, date guard, cohort/depth conflict, and By Project Chart 2', async () => {
+  const vm = require('node:vm');
+  const pubDir = path.join(__dirname, '..', 'dashboard', 'public');
+  const appCode = fs.readFileSync(path.join(pubDir, 'app.js'), 'utf8');
+
+  const pad2 = (n) => (n < 10 ? '0' + n : String(n));
+  const fmtLocal = (ms) => {
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  };
+
+  const byId = new Map();
+  const docListeners = {};
+  const allEls = [];
+
+  function parseSelector(sel) {
+    return sel.trim().split(/\s+/).map((part) => {
+      const mId = part.match(/#([A-Za-z0-9_-]+)/);
+      const mTag = part.match(/^([A-Za-z0-9_-]+)/);
+      const classes = [...part.matchAll(/\.([A-Za-z0-9_-]+)/g)].map((m) => m[1]);
+      const attrs = [...part.matchAll(/\[([A-Za-z0-9_-]+)(?:="([^"]*)")?\]/g)].map((m) => [m[1], m[2]]);
+      return { id: mId ? mId[1] : null, tag: mTag ? mTag[1].toUpperCase() : null, classes, attrs };
+    });
+  }
+  function matchSimple(el, spec) {
+    if (!el || typeof el !== 'object') return false;
+    if (spec.id && el.id !== spec.id) return false;
+    if (spec.tag && el.tagName !== spec.tag) return false;
+    for (const c of spec.classes) if (!el.classList || !el.classList.contains(c)) return false;
+    for (const [k, v] of spec.attrs) {
+      const got = el.getAttribute(k);
+      if ((got === null || got === '') && (!el._hasAttr || !el._hasAttr(k))) return false;
+      if (v !== undefined && got !== v) return false;
+    }
+    return true;
+  }
+  function matchComplex(el, parts) {
+    if (!matchSimple(el, parts[parts.length - 1])) return false;
+    let cur = el.parentElement;
+    for (let i = parts.length - 2; i >= 0; i--) {
+      while (cur && !matchSimple(cur, parts[i])) cur = cur.parentElement;
+      if (!cur) return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  }
+  function queryInside(root, sel) {
+    const out = [];
+    const groups = sel.split(',').map(parseSelector);
+    const seen = new Set();
+    const visit = (node) => {
+      for (const parts of groups) {
+        if (matchComplex(node, parts) && !seen.has(node)) {
+          seen.add(node);
+          out.push(node);
+        }
+      }
+      for (const ch of node.children || []) visit(ch);
+    };
+    for (const ch of root.children || []) visit(ch);
+    return out;
+  }
+
+  const fillRectCalls = [];
+  const mockCtx2d = {
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    font: '',
+    textAlign: 'left',
+    textBaseline: 'alphabetic',
+    globalAlpha: 1,
+    shadowColor: '',
+    shadowBlur: 0,
+    save() {},
+    restore() {},
+    scale() {},
+    setTransform() {},
+    clearRect() {},
+    fillRect(x, y, w, h) {
+      const fsVal = this.fillStyle && this.fillStyle._gradCols
+        ? { grad: this.fillStyle._gradCols.slice() }
+        : this.fillStyle;
+      fillRectCalls.push({ fillStyle: fsVal, x, y, w, h });
+    },
+    strokeRect() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    bezierCurveTo() {},
+    quadraticCurveTo() {},
+    arc() {},
+    closePath() {},
+    fill() {},
+    stroke() {},
+    setLineDash() {},
+    fillText() {},
+    measureText(t) { return { width: String(t || '').length * 7 }; },
+    createLinearGradient() {
+      const g = { _gradCols: [], addColorStop(_off, col) { g._gradCols.push(col); } };
+      return g;
+    },
+  };
+
+  function makeEl(tag = 'div', id = '', initAttrs = {}, initClasses = []) {
+    const attrs = new Map();
+    const classes = new Set(initClasses);
+    const listeners = {};
+    const dataset = {};
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      id,
+      style: {},
+      textContent: '',
+      value: id === 'filter-duration' || id === 'filter-depth' ? 'all' : '',
+      type: '',
+      checked: false,
+      disabled: false,
+      scrollTop: 0,
+      width: 640,
+      height: 240,
+      tabIndex: 0,
+      focusCount: 0,
+      parentNode: null,
+      parentElement: null,
+      firstChild: null,
+      children: [],
+      dataset,
+      _hasAttr(k) { return attrs.has(k); },
+      get className() { return [...classes].join(' '); },
+      set className(v) {
+        classes.clear();
+        for (const c of String(v || '').trim().split(/\s+/)) if (c) classes.add(c);
+      },
+      classList: {
+        add(...names) { for (const n of names) if (n) classes.add(n); },
+        remove(...names) { for (const n of names) classes.delete(n); },
+        toggle(name, force) {
+          const next = force === undefined ? !classes.has(name) : !!force;
+          if (next) classes.add(name);
+          else classes.delete(name);
+          return next;
+        },
+        contains(name) { return classes.has(name); },
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k.startsWith('data-')) {
+          const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+          dataset[camel] = String(v);
+        }
+      },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : ''; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(n, fn) { (listeners[n] ||= []).push(fn); },
+      removeEventListener(n, fn) {
+        if (listeners[n]) listeners[n] = listeners[n].filter((f) => f !== fn);
+      },
+      trigger(n, ev = {}) {
+        const evt = {
+          target: el,
+          currentTarget: el,
+          preventDefault() {},
+          stopPropagation() {},
+          ...ev,
+        };
+        for (const fn of listeners[n] || []) fn(evt);
+        return evt;
+      },
+      focus() { el.focusCount++; },
+      appendChild(child) {
+        if (child && typeof child === 'object') {
+          child.parentNode = el;
+          child.parentElement = el;
+          el.children.push(child);
+          el.firstChild = el.children[0] || null;
+        }
+        return child;
+      },
+      removeChild(child) {
+        const i = el.children.indexOf(child);
+        if (i >= 0) el.children.splice(i, 1);
+        el.firstChild = el.children[0] || null;
+      },
+      replaceChildren(...nodes) {
+        el.children.length = 0;
+        el.firstChild = null;
+        for (const n of nodes) el.appendChild(n);
+      },
+      querySelectorAll(sel) { return queryInside(el, sel); },
+      querySelector(sel) { return queryInside(el, sel)[0] || null; },
+      closest(sel) {
+        const groups = sel.split(',').map(parseSelector);
+        let cur = el;
+        while (cur) {
+          for (const parts of groups) if (matchComplex(cur, parts)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      getBoundingClientRect() { return { width: 640, height: 240, left: 0, top: 0 }; },
+      getContext(kind) { return id === 'timeseries-canvas' && kind === '2d' ? mockCtx2d : null; },
+    };
+    for (const [k, v] of Object.entries(initAttrs)) el.setAttribute(k, v);
+    if (id) byId.set(id, el);
+    allEls.push(el);
+    return el;
+  }
+
+  const bodyEl = makeEl('body', 'doc-body');
+  const htmlEl = makeEl('html', 'doc-html', { 'data-theme': 'astral-teal' });
+  htmlEl.appendChild(bodyEl);
+
+  const HIDDEN_IDS = new Set([
+    'hud-tooltip', 'project-popover', 'timeseries-tooltip', 'kpi-dist-sub',
+    'kpi-ceiling-strip', 'auth-banner', 'coarsen-badge', 'ts-loading-pill', 'ts-reset-filters',
+  ]);
+  function getEl(id) {
+    if (!byId.has(id)) {
+      const el = makeEl(id === 'timeseries-canvas' ? 'canvas' : 'div', id, {}, HIDDEN_IDS.has(id) ? ['hidden'] : []);
+      bodyEl.appendChild(el);
+    }
+    return byId.get(id);
+  }
+
+  for (const w of ['15m', '1h', '6h', '24h', '7d', '30d', 'all']) {
+    bodyEl.appendChild(makeEl('button', `btn-win-${w}`, { 'data-window': w, 'aria-pressed': w === 'all' ? 'true' : 'false' }, w === 'all' ? ['pill-btn', 'active'] : ['pill-btn']));
+  }
+  for (const bkt of ['auto', '1m', '5m', '1h', '1d']) {
+    bodyEl.appendChild(makeEl('button', `btn-bkt-${bkt}`, { 'data-bucket': bkt, 'aria-pressed': bkt === 'auto' ? 'true' : 'false' }, bkt === 'auto' ? ['pill-btn', 'active'] : ['pill-btn']));
+  }
+  for (const m of ['1', '2', '3', '4']) {
+    bodyEl.appendChild(makeEl('button', `btn-mode-${m}`, { 'data-mode': m, 'aria-pressed': m === '1' ? 'true' : 'false' }, m === '1' ? ['mode-btn', 'active'] : ['mode-btn']));
+  }
+  for (const t of ['causal', 'verified', 'all']) {
+    bodyEl.appendChild(makeEl('button', `btn-tier-${t}`, { 'data-tier': t, 'aria-pressed': t === 'verified' ? 'true' : 'false' }, t === 'verified' ? ['tier-btn', 'active'] : ['tier-btn']));
+  }
+  for (const c of ['has_reads', 'governed', 'all', 'cold', 'deep']) {
+    bodyEl.appendChild(makeEl('button', `btn-cohort-${c}`, { 'data-cohort': c, 'aria-pressed': c === 'has_reads' ? 'true' : 'false' }, c === 'has_reads' ? ['pill-btn', 'active'] : ['pill-btn']));
+  }
+  for (const s of ['all', 'antigravity', 'claude']) {
+    bodyEl.appendChild(makeEl('button', `btn-src-${s}`, { 'data-source': s, 'aria-pressed': s === 'all' ? 'true' : 'false' }, s === 'all' ? ['pill-btn', 'active'] : ['pill-btn']));
+  }
+  for (const cm of ['project', 'type']) {
+    bodyEl.appendChild(makeEl('button', `btn-tscolor-${cm}`, { 'data-ts-color': cm, 'aria-pressed': cm === 'project' ? 'true' : 'false' }, cm === 'project' ? ['pill-btn', 'active'] : ['pill-btn']));
+  }
+  for (const cw of ['0.1', '0.25']) {
+    bodyEl.appendChild(makeEl('button', `btn-cw-${cw}`, { 'data-cw': cw, 'aria-pressed': cw === '0.1' ? 'true' : 'false' }, cw === '0.1' ? ['cw-btn', 'active'] : ['cw-btn']));
+  }
+  for (const th of ['astral-teal', 'obsidian-razor']) {
+    bodyEl.appendChild(makeEl('button', `btn-th-${th}`, { 'data-theme-choice': th, 'aria-pressed': th === 'astral-teal' ? 'true' : 'false' }, th === 'astral-teal' ? ['theme-btn', 'active'] : ['theme-btn']));
+  }
+
+  // Nest popover inside .rail-project-wrap[data-tip-title] to test HUD tooltip isolation
+  const railProjWrap = makeEl('div', 'rail-project-wrap', { 'data-tip-title': 'Workspace Multi-Select Filter', 'data-tip-body': 'Filter projects.' }, ['rail-control', 'rail-project-wrap']);
+  const projBtn = makeEl('button', 'project-filter-btn', { 'data-tip-title': 'Workspace Multi-Select Filter', 'data-tip-body': 'Filter projects.' });
+  const projPopover = makeEl('div', 'project-popover', {}, ['project-popover', 'hidden']);
+  const projChecklist = makeEl('div', 'project-checklist', {}, ['project-checklist']);
+  const projSelectAll = makeEl('button', 'proj-select-all');
+  const projSelectNone = makeEl('button', 'proj-select-none');
+  projSelectNone.disabled = true;
+  projPopover.appendChild(projSelectAll);
+  projPopover.appendChild(projSelectNone);
+  projPopover.appendChild(projChecklist);
+  railProjWrap.appendChild(projBtn);
+  railProjWrap.appendChild(projPopover);
+  bodyEl.appendChild(railProjWrap);
+
+  for (const id of [
+    'zone-pill-cold', 'zone-pill-warm', 'zone-pill-delegate', 'zone-pill-firewall',
+    'kpi-saved-pill', 'kpi-dist-sub', 'chart1-hide-zero', 'proj-rows', 'proj-total-label',
+    'proj-total-saved', 'proj-total-pct', 'mech-bar', 'mech-list', 'health-list', 'health-count',
+    'chart2-card', 'ts-scope-bar', 'ts-scope-summary', 'ts-filter-chips', 'ts-loading-pill',
+    'ts-reset-filters', 'ts-project-legend', 'ts-canvas-wrap', 'timeseries-canvas',
+    'timeseries-tooltip', 'filter-start', 'filter-end', 'filter-duration', 'filter-depth',
+    'project-filter-label', 'toggle-streamer', 'sse-pill', 'sse-label',
+    'hud-tooltip', 'hud-tooltip-title', 'hud-tooltip-body',
+  ]) {
+    getEl(id);
+  }
+
+  let currentSnap = {
+    generatedAtMs: TS0 + 180000,
+    meta: {
+      mode: 1, tier: 'verified', cachedWeight: 0.1, firewallZone: 'COLD',
+      liveContextTokens: 12000, mostRecentContextTokens: 12000, mostRecentFirewallZone: 'COLD',
+      maxActiveContextTokens: 12000, liveContextProjName: 'alpha',
+      activeConversations: 2, filteredActiveConversations: 2,
+      totalTrees: 3, governedTrees: 2, filteredGovernedTrees: 2,
+      governedP50Tokens: 6000, governedP90Tokens: 10000,
+    },
+    overall: {
+      treeCount: 3, netSavedTokens: 16000, verifiedTokens: 16000,
+      enforcedDirectTokens: 11000, guidedDirectTokens: 5000, negativeTokens: 0, calibratedTokens: 0,
+      actualTokens: 80000, savingsPct: 16.7, p50Tokens: 6000, p90Tokens: 10000,
+    },
+    kpis: {
+      totalSavedTokens: 16000, totalActualTokens: 80000, savingsPct: 16.7,
+      p50Tokens: 6000, p90Tokens: 10000, enforcedDirectTokens: 11000, guidedDirectTokens: 5000,
+      calibratedTokens: 0, peakSavedTokens: 7000, ceilingMarginTokens: 120000,
+    },
+    projects: [
+      { projId: 'alpha', projName: 'alpha', projLabel: 'alpha', treeCount: 1, netSavedTokens: 10000, verifiedTokens: 10000, enforcedDirectTokens: 7000, guidedDirectTokens: 3000, negativeTokens: 0, calibratedTokens: 0, actualTokens: 50000, savingsPct: 16.7, p50Tokens: 10000, p90Tokens: 10000 },
+      { projId: 'beta', projName: 'beta', projLabel: 'beta', treeCount: 1, netSavedTokens: 6000, verifiedTokens: 6000, enforcedDirectTokens: 4000, guidedDirectTokens: 2000, negativeTokens: 0, calibratedTokens: 0, actualTokens: 30000, savingsPct: 16.7, p50Tokens: 6000, p90Tokens: 6000 },
+      { projId: 'gamma', projName: 'gamma', projLabel: 'gamma', treeCount: 1, netSavedTokens: 0, verifiedTokens: 0, enforcedDirectTokens: 0, guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 5000, savingsPct: 0, p50Tokens: 0, p90Tokens: 0 },
+    ],
+    mechanisms: [],
+    mechanismsDetailed: [],
+    gateHealth: [],
+  };
+
+  let currentTs = {
+    startMs: TS0,
+    endMs: TS0 + 180000,
+    effectiveBucketMs: 60000,
+    autoCoarsened: false,
+    summary: { savedTokens: 16000, verifiedTokens: 16000, enforcedDirectTokens: 11000, guidedDirectTokens: 5000, calibratedTokens: 0, negativeTokens: 0, netTokens: 16000, peakSavedTokens: 16000, deltaPeakTokens: 7000 },
+    projects: [
+      { projId: 'alpha', projName: 'alpha', projLabel: 'alpha', treeCount: 1, savedTokens: 10000, negativeTokens: 0, netTokens: 10000 },
+      { projId: 'beta', projName: 'beta', projLabel: 'beta', treeCount: 1, savedTokens: 6000, negativeTokens: 0, netTokens: 6000 },
+      { projId: 'gamma', projName: 'gamma', projLabel: 'gamma', treeCount: 1, savedTokens: 0, negativeTokens: 0, netTokens: 0 },
+    ],
+    buckets: [
+      {
+        tsMs: TS0, savedTokens: 10000, verifiedTokens: 10000, enforcedDirectTokens: 7000, guidedDirectTokens: 3000,
+        calibratedTokens: 0, negativeTokens: 0, netTokens: 10000, peakSavedTokens: 5000, turnCount: 2,
+        byProject: [
+          { projId: 'alpha', projName: 'alpha', projLabel: 'alpha', savedTokens: 7000, negativeTokens: 0, netTokens: 7000 },
+          { projId: 'beta', projName: 'beta', projLabel: 'beta', savedTokens: 3000, negativeTokens: 0, netTokens: 3000 },
+        ],
+      },
+      {
+        tsMs: TS0 + 60000, savedTokens: 6000, verifiedTokens: 6000, enforcedDirectTokens: 4000, guidedDirectTokens: 2000,
+        calibratedTokens: 0, negativeTokens: 0, netTokens: 6000, peakSavedTokens: 2000, turnCount: 2,
+        byProject: [
+          { projId: 'alpha', projName: 'alpha', projLabel: 'alpha', savedTokens: 3000, negativeTokens: 0, netTokens: 3000 },
+          { projId: 'beta', projName: 'beta', projLabel: 'beta', savedTokens: 3000, negativeTokens: 0, netTokens: 3000 },
+        ],
+      },
+    ],
+  };
+
+  let projectsCatalog = [
+    { projId: 'alpha', projName: 'alpha', projLabel: 'alpha', sources: ['antigravity'], treeCount: 1, matchingTreeCount: 1 },
+    { projId: 'beta', projName: 'beta', projLabel: 'beta', sources: ['claude'], treeCount: 1, matchingTreeCount: 1 },
+    { projId: 'gamma', projName: 'gamma', projLabel: 'gamma', sources: ['antigravity'], treeCount: 1, matchingTreeCount: 0 },
+  ];
+
+  let openEs = null;
+  function CapturingES() {
+    this.readyState = 1;
+    this.listeners = {};
+    openEs = this;
+  }
+  CapturingES.prototype.addEventListener = function (n, fn) { this.listeners[n] = fn; };
+  CapturingES.prototype.close = function () { this.readyState = 2; };
+
+  let abortCount = 0;
+  class MockAbortController {
+    constructor() { this.signal = { aborted: false }; }
+    abort() { abortCount += 1; this.signal.aborted = true; }
+  }
+
+  const storageMap = new Map();
+  const timers = [];
+  const intervals = [];
+  const fetchUrls = [];
+  let holdFetches = false;
+  let heldFetches = [];
+  let returnEmptyProjectsOnClaude = false;
+
+  const makePayloadForUrl = (u) => {
+    if (u.startsWith('/api/snapshot')) return { status: 200, ok: true, json: async () => currentSnap };
+    if (u.startsWith('/api/timeseries')) return { status: 200, ok: true, json: async () => currentTs };
+    const sp = new URLSearchParams(u.split('?')[1] || '');
+    const src = sp.get('source') || 'all';
+    if (src === 'claude') {
+      return {
+        status: 200,
+        ok: true,
+        json: async () => ({ projects: returnEmptyProjectsOnClaude ? [] : projectsCatalog.filter((p) => p.sources.includes('claude')) }),
+      };
+    }
+    return { status: 200, ok: true, json: async () => ({ projects: projectsCatalog }) };
+  };
+
+  const sandbox = {
+    window: {
+      localStorage: {
+        getItem(k) { return storageMap.has(k) ? storageMap.get(k) : null; },
+        setItem(k, v) { storageMap.set(String(k), String(v)); },
+      },
+      matchMedia() { return { matches: false }; },
+      EventSource: CapturingES,
+      devicePixelRatio: 1,
+      innerWidth: 1440,
+      innerHeight: 900,
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    location: { search: '', pathname: '/' },
+    history: { replaceState() {} },
+    document: {
+      hidden: false,
+      activeElement: null,
+      documentElement: htmlEl,
+      body: bodyEl,
+      getElementById: getEl,
+      querySelectorAll(sel) { return queryInside(htmlEl, sel); },
+      querySelector(sel) { return queryInside(htmlEl, sel)[0] || null; },
+      createElement(tag) { return makeEl(tag); },
+      createElementNS(_ns, tag) { return makeEl(tag); },
+      createTextNode(s) { return { textContent: s }; },
+      addEventListener(n, fn) { (docListeners[n] ||= []).push(fn); },
+    },
+    getComputedStyle() { return { getPropertyValue() { return ''; } }; },
+    EventSource: CapturingES,
+    AbortController: MockAbortController,
+    URLSearchParams,
+    setTimeout(fn) { timers.push(fn); return timers.length; },
+    clearTimeout() {},
+    setInterval(fn) { intervals.push(fn); return intervals.length; },
+    clearInterval() {},
+    fetch(url) {
+      const u = String(url);
+      fetchUrls.push(u);
+      if (holdFetches) {
+        return new Promise((resolve) => {
+          heldFetches.push(() => resolve(makePayloadForUrl(u)));
+        });
+      }
+      return Promise.resolve(makePayloadForUrl(u));
+    },
+  };
+
+  vm.runInNewContext(appCode, sandbox);
+  await new Promise((r) => setImmediate(r));
+
+  const flush = async () => {
+    for (let guard = 0; guard < 20; guard++) {
+      let ran = false;
+      while (timers.length > 0) {
+        const fn = timers.shift();
+        fn();
+        ran = true;
+        await new Promise((r) => setImmediate(r));
+      }
+      await new Promise((r) => setImmediate(r));
+      if (!ran && timers.length === 0) break;
+    }
+  };
+
+  // 1. Non-starving background refresh & stale-timer cancellation under no-op clearTimeout
+  await flush();
+  const baseFetchCount = fetchUrls.length;
+  holdFetches = true;
+  byId.get('btn-win-24h').trigger('click');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(heldFetches.length, 3, 'user filter fetch started 3 parallel calls');
+
+  openEs.listeners.update();
+  assert.ok(timers.length >= 1, 'SSE update scheduled debounce timer');
+  // Execute fallback interval while inFlight & refreshTimer pending -> ignored
+  for (const iv of intervals) iv();
+  // Execute scheduled timer while user fetch is still inFlight -> queues 1 coalesced background refresh without aborting
+  while (timers.length > 0) timers.shift()();
+  assert.equal(abortCount, 0, 'background SSE/fallback must NOT abort slow user fetch');
+  assert.equal(fetchUrls.length, baseFetchCount + 3, 'no overlapping background fetch while user fetch is inFlight');
+
+  holdFetches = false;
+  while (heldFetches.length > 0) heldFetches.shift()();
+  await flush();
+  assert.equal(fetchUrls.length, baseFetchCount + 6, 'exactly 1 coalesced background refresh ran after user fetch resolved');
+
+  // Direct filter click cancels pending scheduleRefresh() timer even when clearTimeout is a no-op
+  openEs.listeners.update();
+  const staleTimer = timers.pop();
+  assert.equal(typeof staleTimer, 'function');
+  const beforeDirectCount = fetchUrls.length;
+  byId.get('btn-win-all').trigger('click');
+  await flush();
+  assert.equal(fetchUrls.length, beforeDirectCount + 3);
+  staleTimer();
+  await flush();
+  assert.equal(fetchUrls.length, beforeDirectCount + 3, 'stale scheduleRefresh timer is a no-op after direct filter click');
+
+  // 2. In-place checklist DOM preservation + Clear button + Popover HUD tooltip isolation + Host switch pruning
+  assert.equal(projSelectNone.disabled, true, '#proj-select-none starts disabled');
+  assert.equal(projSelectNone.textContent, 'Clear');
+  projChecklist.scrollTop = 42;
+  const cbBefore = queryInside(projChecklist, 'input')[0];
+  assert.ok(cbBefore);
+
+  // Popover HUD tooltip isolation while open
+  projBtn.trigger('click');
+  assert.equal(projPopover.classList.contains('hidden'), false);
+  for (const fn of docListeners.mouseover || []) fn({ target: cbBefore, clientX: 20, clientY: 20 });
+  assert.equal(getEl('hud-tooltip').classList.contains('hidden'), true, 'mouseover inside #project-popover does not trigger HUD tooltip');
+  for (const fn of docListeners.mouseover || []) fn({ target: projBtn, clientX: 20, clientY: 20 });
+  assert.equal(getEl('hud-tooltip').classList.contains('hidden'), false, 'mouseover on #project-filter-btn outside popover still opens HUD tooltip');
+
+  // Checkbox toggle preserves DOM node identity & scrollTop and enables Clear (1) immediately
+  cbBefore.checked = true;
+  cbBefore.trigger('change');
+  assert.equal(projSelectNone.disabled, false, '#proj-select-none enabled immediately on checkbox toggle');
+  assert.equal(projSelectNone.textContent, 'Clear (1)');
+  await flush();
+  assert.equal(queryInside(projChecklist, 'input')[0], cbBefore, 'checkbox DOM node preserved across toggle refresh');
+  assert.equal(projChecklist.scrollTop, 42, 'checklist scrollTop preserved across toggle refresh');
+
+  openEs.listeners.update();
+  await flush();
+  assert.equal(queryInside(projChecklist, 'input')[0], cbBefore, 'checkbox DOM node preserved across SSE refresh');
+  assert.equal(projChecklist.scrollTop, 42, 'checklist scrollTop preserved across SSE refresh');
+
+  // Clear button resets selection
+  projSelectNone.trigger('click');
+  await flush();
+  assert.equal(getEl('project-filter-label').textContent, 'All projects');
+  assert.equal(projSelectNone.disabled, true);
+  assert.equal(fetchUrls[fetchUrls.length - 3].includes('projects='), false, 'Clear removes projects= param');
+
+  // Host switch from all to claude prunes Antigravity-only selected project
+  const cbAlpha = queryInside(projChecklist, 'input[data-proj-id="alpha"]')[0];
+  cbAlpha.checked = true;
+  cbAlpha.trigger('change');
+  await flush();
+  assert.ok(fetchUrls.slice(-3).some((u) => u.includes('projects=alpha')));
+  byId.get('btn-src-claude').trigger('click');
+  await flush();
+  assert.equal(getEl('project-filter-label').textContent, 'All projects', 'switching to Claude prunes Antigravity-only project');
+  const lastSnapAfterClaude = fetchUrls.filter((u) => u.startsWith('/api/snapshot')).pop();
+  assert.ok(lastSnapAfterClaude.includes('source=claude'));
+  assert.equal(lastSnapAfterClaude.includes('projects='), false);
+
+  // Also test host switch when backend returns empty projects list for that host
+  byId.get('btn-src-all').trigger('click');
+  await flush();
+  queryInside(projChecklist, 'input[data-proj-id="alpha"]')[0].checked = true;
+  queryInside(projChecklist, 'input[data-proj-id="alpha"]')[0].trigger('change');
+  await flush();
+  returnEmptyProjectsOnClaude = true;
+  projectsCatalog = projectsCatalog.map((p) => ({ projId: p.projId, projName: p.projName, projLabel: p.projLabel, treeCount: p.treeCount, matchingTreeCount: p.matchingTreeCount }));
+  byId.get('btn-src-claude').trigger('click');
+  await flush();
+  assert.equal(getEl('project-filter-label').textContent, 'All projects', 'empty host project list also prunes stale selection cleanly');
+  returnEmptyProjectsOnClaude = false;
+  projectsCatalog = [
+    { projId: 'alpha', projName: 'alpha', projLabel: 'alpha', sources: ['antigravity'], treeCount: 1, matchingTreeCount: 1 },
+    { projId: 'beta', projName: 'beta', projLabel: 'beta', sources: ['claude'], treeCount: 1, matchingTreeCount: 1 },
+    { projId: 'gamma', projName: 'gamma', projLabel: 'gamma', sources: ['antigravity'], treeCount: 1, matchingTreeCount: 0 },
+  ];
+  byId.get('btn-src-all').trigger('click');
+  await flush();
+
+  // 3. Date guard & Cohort/Depth conflict
+  const fStart = getEl('filter-start');
+  const fEnd = getEl('filter-end');
+  const expectedAutoEnd = fmtLocal(currentTs.endMs);
+  assert.equal(fEnd.value, expectedAutoEnd, 'autoEndStr populated on filterEnd');
+  fStart.value = fmtLocal(currentTs.startMs + 60000);
+  fStart.trigger('change', { currentTarget: fStart });
+  await flush();
+  const snapDateStart = fetchUrls.filter((u) => u.startsWith('/api/snapshot')).pop();
+  assert.ok(snapDateStart.includes('startMs='), 'startMs sent when editing filter-start');
+  assert.equal(snapDateStart.includes('endMs='), false, 'autoEndStr does NOT pin endMs when editing filter-start');
+  assert.equal(fEnd.value, '', 'autoEndStr cleared from filter-end');
+
+  // Inverted start > end swaps cleanly
+  const laterStr = fmtLocal(TS0 + 180000);
+  const earlierStr = fmtLocal(TS0 + 60000);
+  fStart.value = laterStr;
+  fEnd.value = earlierStr;
+  fEnd.trigger('change', { currentTarget: fEnd });
+  await flush();
+  assert.equal(fStart.value, earlierStr, 'inverted start > end swaps filter-start to earlier');
+  assert.equal(fEnd.value, laterStr, 'inverted start > end swaps filter-end to later');
+  fStart.value = '';
+  fEnd.value = '';
+  fStart.trigger('change', { currentTarget: fStart });
+  await flush();
+
+  // Cohort cold <-> depth deep mutual reset
+  const fDepth = getEl('filter-depth');
+  byId.get('btn-cohort-cold').trigger('click');
+  await flush();
+  assert.equal(byId.get('btn-cohort-cold').classList.contains('active'), true);
+  fDepth.value = 'deep';
+  fDepth.trigger('change');
+  await flush();
+  assert.equal(byId.get('btn-cohort-cold').classList.contains('active'), false, 'depth=deep resets cohort=cold');
+  assert.equal(byId.get('btn-cohort-has_reads').classList.contains('active'), true);
+  byId.get('btn-cohort-cold').trigger('click');
+  await flush();
+  assert.equal(fDepth.value, 'all', 'cohort=cold resets depth=deep back to all');
+
+  // 4. By Project Chart 2 (including top-8 zero-saved threshold), Mode 4 By Type, Tooltip, Scope Bar, Click-to-Filter, Streamer Mode
+  // Top-8 threshold: 8 positive-saved projects + 2 zero-saved projects must NOT produce "Other (N)"
+  const savedTsProjs = currentTs.projects;
+  const savedTsBuckets = currentTs.buckets;
+  currentTs = {
+    ...currentTs,
+    projects: Array.from({ length: 8 }, (_, i) => ({
+      projId: `p${i}`, projName: `p${i}`, projLabel: `p${i}`, treeCount: 1, savedTokens: 1000 - i * 50, negativeTokens: 0, netTokens: 1000 - i * 50,
+    })).concat([
+      { projId: 'z1', projName: 'z1', projLabel: 'z1', treeCount: 1, savedTokens: 0, negativeTokens: 0, netTokens: 0 },
+      { projId: 'z2', projName: 'z2', projLabel: 'z2', treeCount: 1, savedTokens: 0, negativeTokens: 0, netTokens: 0 },
+    ]),
+    buckets: [{
+      tsMs: TS0, savedTokens: 6600, verifiedTokens: 6600, enforcedDirectTokens: 4000, guidedDirectTokens: 2600,
+      calibratedTokens: 0, negativeTokens: 0, netTokens: 6600, peakSavedTokens: 6600, turnCount: 8,
+      byProject: Array.from({ length: 8 }, (_, i) => ({
+        projId: `p${i}`, projName: `p${i}`, projLabel: `p${i}`, savedTokens: 1000 - i * 50, negativeTokens: 0, netTokens: 1000 - i * 50,
+      })),
+    }],
+  };
+  openEs.listeners.update();
+  await flush();
+  const legendTexts8 = queryInside(getEl('ts-project-legend'), '.ts-legend-name').map((el) => el.textContent);
+  assert.equal(getEl('ts-project-legend').children.length, 8, '8 positive projects render 8 pills without Other');
+  assert.equal(legendTexts8.length, 8);
+  assert.equal(legendTexts8.some((t) => t.includes('Other (')), false, 'zero-saved projects never push 8th project into Other');
+
+  // Restore 2-project fixture and assert By Project canvas colors & Mode 4 By Type split
+  currentTs = { ...currentTs, projects: savedTsProjs, buckets: savedTsBuckets };
+  fillRectCalls.length = 0;
+  openEs.listeners.update();
+  await flush();
+  assert.ok(fillRectCalls.some((c) => c.fillStyle === '#2be3c6' || c.fillStyle === '#4ea8f5'), 'By Project draws PROJ_PALETTE bar segments');
+
+  // Mode 4 + By Type draws enforced + guided segments
+  byId.get('btn-tscolor-type').trigger('click');
+  fillRectCalls.length = 0;
+  byId.get('btn-mode-4').trigger('click');
+  await flush();
+  assert.ok(fillRectCalls.some((c) => Array.isArray(c.fillStyle && c.fillStyle.grad) && c.fillStyle.grad.includes('#34e89e')), 'Mode 4 By Type draws enforced segment');
+  assert.ok(fillRectCalls.some((c) => Array.isArray(c.fillStyle && c.fillStyle.grad) && c.fillStyle.grad.includes('#4ea8f5')), 'Mode 4 By Type draws guided segment');
+  byId.get('btn-mode-1').trigger('click');
+  byId.get('btn-tscolor-project').trigger('click');
+  await flush();
+
+  // Streamer Mode masks .tt-proj-row names in tooltip as Project #N
+  getEl('toggle-streamer').trigger('click');
+  getEl('timeseries-canvas').trigger('keydown', { key: 'ArrowRight' });
+  const ttProjNames = queryInside(getEl('timeseries-tooltip'), '.tt-proj-row .tt-proj-name').map((el) => el.textContent);
+  assert.ok(ttProjNames.length >= 2, 'tooltip renders .tt-proj-row entries');
+  assert.ok(ttProjNames.every((t) => /^Project #\d+$/.test(t)), 'tooltip masks project names under Streamer Mode');
+  getEl('toggle-streamer').trigger('click');
+
+  // Chart 1 .proj-name-cell click-to-filter + #ts-filter-chips + #ts-reset-filters
+  const chart1NameCell = queryInside(getEl('proj-rows'), '.proj-name-cell')[0];
+  assert.ok(chart1NameCell);
+  chart1NameCell.trigger('click');
+  await flush();
+  assert.ok(fetchUrls.filter((u) => u.startsWith('/api/snapshot')).pop().includes('projects=alpha'), 'Chart 1 click filters to alpha');
+  assert.ok(queryInside(getEl('ts-filter-chips'), '.ts-chip').length >= 1, '#ts-filter-chips renders active chip');
+  assert.equal(getEl('ts-reset-filters').classList.contains('hidden'), false, '#ts-reset-filters becomes visible');
+
+  getEl('ts-reset-filters').trigger('click');
+  await flush();
+  assert.equal(queryInside(getEl('ts-filter-chips'), '.ts-chip').length, 0, '#ts-reset-filters clears chips');
+  assert.equal(getEl('ts-reset-filters').classList.contains('hidden'), true, '#ts-reset-filters hides again');
+  assert.equal(fetchUrls.filter((u) => u.startsWith('/api/snapshot')).pop().includes('projects='), false);
+
+  // Chart 2 #ts-project-legend pill click toggles projects= filter on and off
+  const firstLegendPill = queryInside(getEl('ts-project-legend'), '.ts-legend-item')[0];
+  assert.ok(firstLegendPill);
+  firstLegendPill.trigger('click');
+  await flush();
+  assert.ok(fetchUrls.filter((u) => u.startsWith('/api/snapshot')).pop().includes('projects=alpha'), 'Legend pill click sets projects=alpha');
+  queryInside(getEl('ts-project-legend'), '.ts-legend-item')[0].trigger('click');
+  await flush();
+  assert.equal(fetchUrls.filter((u) => u.startsWith('/api/snapshot')).pop().includes('projects='), false, 'Legend pill re-click clears projects=');
+});
+
+test('PR #17 Codex P2 regressions: Mode 2 multi-project negative 1b bucket reconciliation and unclipped viewport-clamped timeseries tooltip', async (t) => {
+  // Part (a): Mode 2 multi-project bucket mixing positive 1b savings (projA) and negative 1b telescoping completion (projB)
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tg-pr17-p2-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const CONV_A = 'e1000001-0000-4000-8000-000000000001';
+  const CONV_B = 'e1000001-0000-4000-8000-000000000002';
+  const wsFile = (name, file) => (process.platform === 'win32' ? `C:\\ws\\${name}\\${file}` : `/ws/${name}/${file}`);
+  const nowMs = TS0 + 240000;
+
+  const sliceA = listing(1, 200, 2000, () => 'a'.repeat(55));
+  writeTranscript(brain, CONV_A, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(120), content: 'start a' },
+    { step_index: 1, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(121), content: '[token-governor] bounded reads enabled' },
+    planner(2, 125, { input: 20000, output: 80, calls: [readCall(wsFile('projA', 'a.md'), 1, 200)] }),
+    generic(3, 126, sliceA),
+    planner(4, 150, { input: 2000, cacheRead: 22000, output: 60 }),
+  ]);
+
+  const tele1 = listing(1, 500, 1000, () => 'x'.repeat(57));
+  const tele2 = listing(501, 1000, 1000, () => 'x'.repeat(57));
+  const rngTele = rangeMsg('b.md', 58000, 1000, 600);
+  writeTranscript(brain, CONV_B, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'start b' },
+    planner(1, 10, { input: 20000, output: 80, calls: [readCall(wsFile('projB', 'b.md'))] }),
+    denied(2, 11, rngTele),
+    planner(3, 20, { input: 2000, cacheRead: 21000, output: 80, calls: [readCall(wsFile('projB', 'b.md'), 1, 500)] }),
+    generic(4, 21, tele1),
+    planner(5, 70, { input: 2000, cacheRead: 29000, output: 80 }),
+    planner(6, 130, { input: 2000, cacheRead: 30000, output: 80, calls: [readCall(wsFile('projB', 'b.md'), 501, 1000)] }),
+    generic(7, 131, tele2),
+    planner(8, 140, { input: 2000, cacheRead: 38000, output: 60 }),
+  ]);
+
+  fs.writeFileSync(
+    path.join(tel, 'events-2026-12.jsonl'),
+    [
+      { v: 1, ts: TS0 + 126000, ev: 'confirm_read', convId: CONV_A, stepIdx: 3, ext: '.md', startLine: 1, endLine: 200, fullBytes: 120000, projId: 'projA', projName: 'projA' },
+      { v: 1, ts: TS0 + 21000, ev: 'confirm_read', convId: CONV_B, stepIdx: 4, ext: '.md', startLine: 1, endLine: 500, fullBytes: 58000, projId: 'projB', projName: 'projB' },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n',
+    'utf8',
+  );
+
+  const idx = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    telemetryDir: tel,
+    watchTelemetry: false,
+    now: () => nowMs,
+    inferWorkspace: (paths) => (Array.isArray(paths) && paths[0]) ? String(paths[0]) : '',
+    resolveIdentity: (ws) => {
+      const s = String(ws || '').replace(/\\/g, '/');
+      if (s.includes('/projA')) return { projId: 'projA', projName: 'projA' };
+      if (s.includes('/projB')) return { projId: 'projB', projName: 'projB' };
+      return { ...E.UNASSIGNED };
+    },
+  });
+
+  const srv = S.createDashboardServer({ indexer: idx, port: 0, now: () => nowMs });
+  try {
+    const info = await srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+
+    const m2Snap = (await httpReq(info.port, '/api/snapshot?mode=2&tier=verified&cohort=all&window=all', { headers: auth })).json;
+    const m2Ts = (await httpReq(
+      info.port,
+      `/api/timeseries?mode=2&tier=verified&cohort=all&startMs=${TS0}&endMs=${TS0 + 240000}&bucket=1m`,
+      { headers: auth },
+    )).json;
+
+    const sharedBucket = m2Ts.buckets.find((b) => b.tsMs === TS0 + 120000);
+    assert.ok(sharedBucket, 'shared 1m bucket at TS0+120s exists');
+    const bpA = sharedBucket.byProject.find((p) => p.projId === 'projA');
+    const bpB = sharedBucket.byProject.find((p) => p.projId === 'projB');
+    assert.ok(bpA && bpA.savedTokens > 0 && bpA.negativeTokens === 0, 'projA contributes positive savings in shared bucket');
+    assert.ok(bpB && bpB.savedTokens === 0 && bpB.negativeTokens < 0, 'projB contributes negative 1b completion in shared bucket');
+    assert.ok(sharedBucket.savedTokens > 0 && sharedBucket.negativeTokens < 0, 'shared bucket preserves both positive and negative tokens');
+
+    let totalNetBuckets = 0;
+    for (const b of m2Ts.buckets) {
+      const sumSaved = b.byProject.reduce((s, p) => s + p.savedTokens, 0);
+      const sumNeg = b.byProject.reduce((s, p) => s + p.negativeTokens, 0);
+      const sumNet = b.byProject.reduce((s, p) => s + p.netTokens, 0);
+      assert.ok(Math.abs(sumSaved - b.savedTokens) < 1e-6, 'bucket savedTokens matches sum(byProject.savedTokens)');
+      assert.ok(Math.abs(sumNeg - b.negativeTokens) < 1e-6, 'bucket negativeTokens matches sum(byProject.negativeTokens)');
+      assert.ok(Math.abs(sumNet - b.netTokens) < 1e-6, 'bucket netTokens matches sum(byProject.netTokens)');
+      assert.equal(b.enforcedDirectTokens + b.guidedDirectTokens, b.verifiedTokens, 'bucket enforced + guided === verifiedTokens');
+      totalNetBuckets += b.netTokens;
+    }
+    assert.ok(Math.abs(totalNetBuckets - m2Ts.summary.netTokens) < 1e-6, 'sum(buckets.netTokens) === ts.summary.netTokens');
+    assert.ok(Math.abs(m2Ts.summary.netTokens - m2Snap.overall.netSavedTokens) < 1e-6, 'ts.summary.netTokens === snap.overall.netSavedTokens');
+  } finally {
+    await srv.stop();
+  }
+
+  // Part (b): #timeseries-tooltip outside #ts-canvas-wrap, fixed positioning, viewport clamping, and scroll hide
+  const vm = require('node:vm');
+  const pubDir = path.join(__dirname, '..', 'dashboard', 'public');
+  const indexHtml = fs.readFileSync(path.join(pubDir, 'index.html'), 'utf8');
+  const stylesCss = fs.readFileSync(path.join(pubDir, 'styles.css'), 'utf8');
+  const appCode = fs.readFileSync(path.join(pubDir, 'app.js'), 'utf8');
+
+  const wrapMatch = indexHtml.match(/<div id="ts-canvas-wrap"[\s\S]*?<\/div>/);
+  assert.ok(wrapMatch && !wrapMatch[0].includes('id="timeseries-tooltip"'), '#timeseries-tooltip must not be nested inside #ts-canvas-wrap');
+  assert.ok(
+    /<\/main>\s*<\/div>\s*<div id="timeseries-tooltip"[^>]*><\/div>\s*<div id="hud-tooltip"/.test(indexHtml),
+    '#timeseries-tooltip must be a direct child of <body> next to #hud-tooltip',
+  );
+  const tsTipRule = stylesCss.match(/\.ts-tooltip\s*\{([^}]*)\}/);
+  assert.ok(
+    tsTipRule && /position:\s*fixed\s*;/.test(tsTipRule[1]) && /z-index:\s*55\s*;/.test(tsTipRule[1]) && /max-height:\s*calc\(100vh\s*-\s*24px\)\s*;/.test(tsTipRule[1]),
+    '.ts-tooltip must use position: fixed, z-index: 55, and viewport max-height',
+  );
+
+  const byId = new Map();
+  const winListeners = {};
+  const mockCtx2d = {
+    fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: 'left', textBaseline: 'alphabetic',
+    globalAlpha: 1, shadowColor: '', shadowBlur: 0,
+    save() {}, restore() {}, scale() {}, setTransform() {}, clearRect() {}, fillRect() {}, strokeRect() {},
+    beginPath() {}, moveTo() {}, lineTo() {}, bezierCurveTo() {}, quadraticCurveTo() {}, arc() {}, closePath() {},
+    fill() {}, stroke() {}, setLineDash() {}, fillText() {},
+    measureText(text) { return { width: String(text || '').length * 7 }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+  };
+  function parseSel(sel) {
+    return sel.trim().split(/\s+/).map((part) => {
+      const mId = part.match(/#([A-Za-z0-9_-]+)/);
+      const mTag = part.match(/^([A-Za-z0-9_-]+)/);
+      const classes = [...part.matchAll(/\.([A-Za-z0-9_-]+)/g)].map((m) => m[1]);
+      const attrs = [...part.matchAll(/\[([A-Za-z0-9_-]+)(?:="([^"]*)")?\]/g)].map((m) => [m[1], m[2]]);
+      return { id: mId ? mId[1] : null, tag: mTag ? mTag[1].toUpperCase() : null, classes, attrs };
+    });
+  }
+  function matchSimple(el, spec) {
+    if (!el || typeof el !== 'object') return false;
+    if (spec.id && el.id !== spec.id) return false;
+    if (spec.tag && el.tagName !== spec.tag) return false;
+    for (const c of spec.classes) if (!el.classList || !el.classList.contains(c)) return false;
+    for (const [k, v] of spec.attrs) {
+      const got = el.getAttribute(k);
+      if ((got === null || got === '') && (!el._hasAttr || !el._hasAttr(k))) return false;
+      if (v !== undefined && got !== v) return false;
+    }
+    return true;
+  }
+  function queryInside(root, sel) {
+    const out = [];
+    const groups = sel.split(',').map(parseSel);
+    const seen = new Set();
+    const visit = (node) => {
+      for (const parts of groups) {
+        const last = parts[parts.length - 1];
+        if (matchSimple(node, last) && !seen.has(node)) {
+          seen.add(node);
+          out.push(node);
+        }
+      }
+      for (const ch of node.children || []) visit(ch);
+    };
+    for (const ch of root.children || []) visit(ch);
+    return out;
+  }
+  function makeEl(tag = 'div', id = '', initAttrs = {}, initClasses = []) {
+    const attrs = new Map();
+    const classes = new Set(initClasses);
+    const listeners = {};
+    const dataset = {};
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      id,
+      style: {},
+      textContent: '',
+      value: id === 'filter-duration' || id === 'filter-depth' ? 'all' : '',
+      checked: false,
+      disabled: false,
+      width: 350,
+      height: 224,
+      parentNode: null,
+      parentElement: null,
+      firstChild: null,
+      children: [],
+      dataset,
+      _hasAttr(k) { return attrs.has(k); },
+      get className() { return [...classes].join(' '); },
+      set className(v) {
+        classes.clear();
+        for (const c of String(v || '').trim().split(/\s+/)) if (c) classes.add(c);
+      },
+      classList: {
+        add(...names) { for (const n of names) if (n) classes.add(n); },
+        remove(...names) { for (const n of names) classes.delete(n); },
+        toggle(name, force) {
+          const next = force === undefined ? !classes.has(name) : !!force;
+          if (next) classes.add(name);
+          else classes.delete(name);
+          return next;
+        },
+        contains(name) { return classes.has(name); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : ''; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(n, fn) { (listeners[n] ||= []).push(fn); },
+      trigger(n, ev = {}) {
+        const evt = { target: el, currentTarget: el, preventDefault() {}, stopPropagation() {}, ...ev };
+        for (const fn of listeners[n] || []) fn(evt);
+        return evt;
+      },
+      appendChild(child) {
+        if (child && typeof child === 'object') {
+          child.parentNode = el;
+          child.parentElement = el;
+          el.children.push(child);
+          el.firstChild = el.children[0] || null;
+        }
+        return child;
+      },
+      removeChild(child) {
+        const i = el.children.indexOf(child);
+        if (i >= 0) el.children.splice(i, 1);
+        el.firstChild = el.children[0] || null;
+      },
+      replaceChildren(...nodes) {
+        el.children.length = 0;
+        el.firstChild = null;
+        for (const n of nodes) el.appendChild(n);
+      },
+      getBoundingClientRect() { return { left: 0, top: 0, width: 350, height: 224 }; },
+      getContext(kind) { return id === 'timeseries-canvas' && kind === '2d' ? mockCtx2d : null; },
+    };
+    for (const [k, v] of Object.entries(initAttrs)) el.setAttribute(k, v);
+    if (id) byId.set(id, el);
+    return el;
+  }
+
+  const bodyEl = makeEl('body', 'doc-body');
+  const htmlEl = makeEl('html', 'doc-html', { 'data-theme': 'astral-teal' });
+  htmlEl.appendChild(bodyEl);
+  const HIDDEN_IDS = new Set([
+    'hud-tooltip', 'project-popover', 'timeseries-tooltip', 'kpi-dist-sub',
+    'kpi-ceiling-strip', 'auth-banner', 'coarsen-badge', 'ts-loading-pill', 'ts-reset-filters',
+  ]);
+  const getEl = (id) => {
+    if (!byId.has(id)) {
+      const el = makeEl(id === 'timeseries-canvas' ? 'canvas' : 'div', id, {}, HIDDEN_IDS.has(id) ? ['hidden'] : []);
+      bodyEl.appendChild(el);
+    }
+    return byId.get(id);
+  };
+  for (const m of ['1', '2', '3', '4']) {
+    bodyEl.appendChild(makeEl('button', `btn-mode-${m}`, { 'data-mode': m, 'aria-pressed': m === '1' ? 'true' : 'false' }, m === '1' ? ['mode-btn', 'active'] : ['mode-btn']));
+  }
+  const tsWrap = getEl('ts-canvas-wrap');
+  const tsTip = getEl('timeseries-tooltip');
+  tsWrap.getBoundingClientRect = () => ({ left: 10, top: 600, width: 350, height: 224 });
+  tsTip.getBoundingClientRect = () => ({ width: 240, height: 310 });
+
+  const fiveProjs = Array.from({ length: 5 }, (_, i) => ({
+    projId: `p${i + 1}`, projName: `p${i + 1}`, projLabel: `p${i + 1}`, treeCount: 1, savedTokens: 1000 - i * 100, negativeTokens: 0, netTokens: 1000 - i * 100,
+  }));
+  const mockSnap = {
+    generatedAtMs: TS0 + 180000,
+    meta: {
+      mode: 1, tier: 'verified', cachedWeight: 0.1, firewallZone: 'COLD',
+      liveContextTokens: 8000, mostRecentContextTokens: 8000, mostRecentFirewallZone: 'COLD',
+      maxActiveContextTokens: 8000, liveContextProjName: 'p1',
+      activeConversations: 1, filteredActiveConversations: 1, totalTrees: 5, governedTrees: 5, filteredGovernedTrees: 5,
+    },
+    overall: {
+      treeCount: 5, netSavedTokens: 4000, verifiedTokens: 4000,
+      enforcedDirectTokens: 3000, guidedDirectTokens: 1000, negativeTokens: 0, calibratedTokens: 0,
+      actualTokens: 20000, savingsPct: 16.7, p50Tokens: 800, p90Tokens: 1000,
+    },
+    kpis: {
+      totalSavedTokens: 4000, totalActualTokens: 20000, savingsPct: 16.7,
+      p50Tokens: 800, p90Tokens: 1000, enforcedDirectTokens: 3000, guidedDirectTokens: 1000,
+      calibratedTokens: 0, peakSavedTokens: 2000, ceilingMarginTokens: 120000,
+    },
+    projects: fiveProjs.map((p) => ({
+      projId: p.projId, projName: p.projName, projLabel: p.projLabel, treeCount: 1,
+      netSavedTokens: p.netTokens, verifiedTokens: p.savedTokens, enforcedDirectTokens: p.savedTokens,
+      guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 4000, savingsPct: 16.7,
+      p50Tokens: p.savedTokens, p90Tokens: p.savedTokens,
+    })),
+    mechanisms: [],
+    mechanismsDetailed: [],
+    gateHealth: [],
+  };
+  const mockTs = {
+    startMs: TS0,
+    endMs: TS0 + 120000,
+    effectiveBucketMs: 60000,
+    autoCoarsened: false,
+    summary: {
+      savedTokens: 4000, verifiedTokens: 4000, enforcedDirectTokens: 3000, guidedDirectTokens: 1000,
+      calibratedTokens: 0, negativeTokens: 0, netTokens: 4000, peakSavedTokens: 4000, deltaPeakTokens: 2000,
+    },
+    projects: fiveProjs,
+    buckets: [{
+      tsMs: TS0, savedTokens: 4000, verifiedTokens: 4000, enforcedDirectTokens: 3000, guidedDirectTokens: 1000,
+      calibratedTokens: 0, negativeTokens: 0, netTokens: 4000, peakSavedTokens: 2000, turnCount: 5,
+      byProject: fiveProjs,
+    }],
+  };
+
+  function MockES() { this.readyState = 1; }
+  MockES.prototype.addEventListener = function () {};
+  MockES.prototype.close = function () {};
+
+  const vmTimers = [];
+  const sandbox = {
+    window: {
+      localStorage: { getItem() { return null; }, setItem() {} },
+      matchMedia() { return { matches: false }; },
+      EventSource: MockES,
+      devicePixelRatio: 1,
+      innerWidth: 390,
+      innerHeight: 844,
+      addEventListener(n, fn) { (winListeners[n] ||= []).push(fn); },
+      removeEventListener() {},
+    },
+    location: { search: '', pathname: '/' },
+    history: { replaceState() {} },
+    document: {
+      hidden: false,
+      activeElement: null,
+      documentElement: htmlEl,
+      body: bodyEl,
+      getElementById: getEl,
+      querySelectorAll(sel) { return queryInside(htmlEl, sel); },
+      querySelector(sel) { return queryInside(htmlEl, sel)[0] || null; },
+      createElement(tag) { return makeEl(tag); },
+      createElementNS(_ns, tag) { return makeEl(tag); },
+      createTextNode(s) { return { textContent: s }; },
+      addEventListener() {},
+    },
+    getComputedStyle() { return { getPropertyValue() { return ''; } }; },
+    EventSource: MockES,
+    URLSearchParams,
+    setTimeout(fn) { vmTimers.push(fn); return vmTimers.length; },
+    clearTimeout() {},
+    setInterval() { return 1; },
+    clearInterval() {},
+    fetch(url) {
+      const u = String(url);
+      if (u.startsWith('/api/snapshot')) return Promise.resolve({ status: 200, ok: true, json: async () => mockSnap });
+      if (u.startsWith('/api/timeseries')) return Promise.resolve({ status: 200, ok: true, json: async () => mockTs });
+      return Promise.resolve({
+        status: 200,
+        ok: true,
+        json: async () => ({
+          projects: fiveProjs.map((p) => ({
+            projId: p.projId, projName: p.projName, projLabel: p.projLabel, sources: ['antigravity'], treeCount: 1, matchingTreeCount: 1,
+          })),
+        }),
+      });
+    },
+  };
+
+  vm.runInNewContext(appCode, sandbox);
+  for (let i = 0; i < 6; i++) {
+    while (vmTimers.length > 0) vmTimers.shift()();
+    await new Promise((r) => setImmediate(r));
+  }
+
+  getEl('timeseries-canvas').trigger('keydown', { key: 'ArrowRight' });
+  assert.equal(tsTip.classList.contains('hidden'), false, 'ArrowRight shows #timeseries-tooltip');
+  assert.equal(queryInside(tsTip, '.tt-proj-row').length, 5, '5-project bucket renders 5 .tt-proj-row rows');
+  const tipTop = parseInt(tsTip.style.top, 10);
+  const tipLeft = parseInt(tsTip.style.left, 10);
+  assert.ok(Number.isFinite(tipTop) && tipTop >= 12 && tipTop <= 522, `tooltip top ${tipTop} clamped inside 844px viewport`);
+  assert.ok(Number.isFinite(tipLeft) && tipLeft >= 12 && tipLeft <= 138, `tooltip left ${tipLeft} clamped inside 390px viewport`);
+
+  assert.ok(Array.isArray(winListeners.scroll) && winListeners.scroll.length >= 1, 'window scroll listener registered');
+  for (const fn of winListeners.scroll) fn();
+  assert.equal(tsTip.classList.contains('hidden'), true, 'window scroll hides #timeseries-tooltip');
+});
+
+test('PR #17 Codex P2-3: Mode 2 positive-bucket project with 0 window-wide savedTokens stays in legend and stack palette', async () => {
+  const vm = require('node:vm');
+  const appCode = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'app.js'), 'utf8');
+  const byId = new Map();
+  const fillRectCalls = [];
+  const mockCtx2d = {
+    setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, quadraticCurveTo() {},
+    closePath() {}, stroke() {}, fill() {}, save() {}, restore() {}, setLineDash() {}, arc() {}, fillText() {},
+    fillRect(x, y, w, h) { fillRectCalls.push({ x, y, w, h, fillStyle: this.fillStyle }); },
+    createLinearGradient() { return { addColorStop() {} }; },
+    fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: 'left', textBaseline: 'alphabetic',
+    shadowColor: '', shadowBlur: 0, globalAlpha: 1,
+  };
+  const queryInside = (root, sel) => {
+    const out = [];
+    const walk = (n) => {
+      if (!n || typeof n !== 'object') return;
+      for (const c of n.children || []) {
+        const cls = (c.className || '').split(/\s+/);
+        if (sel === '.ts-legend-item' && cls.includes('ts-legend-item')) out.push(c);
+        else if (sel === '.ts-legend-name' && cls.includes('ts-legend-name')) out.push(c);
+        else if (sel === '.ts-legend-swatch' && cls.includes('ts-legend-swatch')) out.push(c);
+        else if (sel === '[data-ts-color]' && c.getAttribute && c.getAttribute('data-ts-color')) out.push(c);
+        else if (sel === '[data-mode]' && c.getAttribute && c.getAttribute('data-mode')) out.push(c);
+        walk(c);
+      }
+    };
+    walk(root);
+    return out;
+  };
+  const makeEl = (tag = 'div', id = '', initAttrs = {}, initClasses = []) => {
+    const attrs = new Map();
+    const classes = new Set(initClasses);
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      id,
+      style: {},
+      textContent: '',
+      children: [],
+      firstChild: null,
+      get className() { return [...classes].join(' '); },
+      set className(v) { classes.clear(); for (const c of String(v || '').trim().split(/\s+/)) if (c) classes.add(c); },
+      classList: {
+        add(...n) { for (const x of n) if (x) classes.add(x); },
+        remove(...n) { for (const x of n) classes.delete(x); },
+        toggle(x, force) { const nx = force === undefined ? !classes.has(x) : !!force; if (nx) classes.add(x); else classes.delete(x); return nx; },
+        contains(x) { return classes.has(x); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : ''; },
+      addEventListener() {},
+      appendChild(c) { if (c && typeof c === 'object') { c.parentNode = el; c.parentElement = el; el.children.push(c); el.firstChild = el.children[0] || null; } return c; },
+      removeChild(c) { const i = el.children.indexOf(c); if (i >= 0) el.children.splice(i, 1); el.firstChild = el.children[0] || null; },
+      getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 240 }; },
+      getContext(k) { return id === 'timeseries-canvas' && k === '2d' ? mockCtx2d : null; },
+    };
+    for (const [k, v] of Object.entries(initAttrs)) el.setAttribute(k, v);
+    if (id) byId.set(id, el);
+    return el;
+  };
+  const bodyEl = makeEl('body', 'doc-body');
+  const htmlEl = makeEl('html', 'doc-html', { 'data-theme': 'astral-teal' });
+  htmlEl.appendChild(bodyEl);
+  const getEl = (id) => {
+    if (!byId.has(id)) bodyEl.appendChild(makeEl(id === 'timeseries-canvas' ? 'canvas' : 'div', id));
+    return byId.get(id);
+  };
+  for (const cm of ['project', 'type']) {
+    bodyEl.appendChild(makeEl('button', `btn-tscolor-${cm}`, { 'data-ts-color': cm, 'aria-pressed': cm === 'project' ? 'true' : 'false' }, cm === 'project' ? ['pill-btn', 'active'] : ['pill-btn']));
+  }
+  for (const m of ['1', '2', '3', '4']) {
+    bodyEl.appendChild(makeEl('button', `btn-mode-${m}`, { 'data-mode': m, 'aria-pressed': m === '2' ? 'true' : 'false' }, m === '2' ? ['mode-btn', 'active'] : ['mode-btn']));
+  }
+  for (const id of [
+    'ts-canvas-wrap', 'timeseries-canvas', 'timeseries-tooltip', 'ts-project-legend',
+    'ts-scope-bar', 'ts-scope-summary', 'ts-filter-chips', 'ts-loading-pill', 'ts-reset-filters',
+    'proj-rows', 'proj-total-label', 'proj-total-saved', 'proj-total-pct',
+    'mech-bar', 'mech-list', 'health-list', 'health-count', 'filter-start', 'filter-end',
+    'filter-duration', 'filter-depth', 'project-filter-btn', 'project-filter-label',
+    'project-popover', 'project-checklist', 'proj-select-all', 'proj-select-none',
+    'toggle-streamer', 'toggle-gpu', 'gpu-label-cinema', 'gpu-label-low',
+    'zone-pill-cold', 'zone-pill-warm', 'zone-pill-delegate', 'zone-pill-firewall',
+    'kpi-saved-card', 'kpi-saved-label', 'kpi-saved-value', 'kpi-saved-pill', 'kpi-saved-sub',
+    'kpi-p50-col', 'kpi-p50-value', 'kpi-p90-col', 'kpi-p90-value', 'kpi-dist-sub', 'kpi-ceiling-strip',
+    'reactor-donut-wrap', 'reactor-svg', 'savings-donut-track', 'savings-donut-fill',
+    'reactor-ticks', 'reactor-donut-tip', 'reactor-title', 'reactor-pct', 'reactor-sub',
+    'live-ctx-dock', 'reactor-badge', 'reactor-ctx-val',
+    'ctx-seg-cold', 'ctx-seg-warm', 'ctx-seg-delegate', 'ctx-seg-firewall', 'ctx-bar-marker',
+    'sse-pill', 'sse-label', 'last-sync', 'auth-banner', 'coarsen-badge', 'cached-weight-group',
+  ]) {
+    getEl(id);
+  }
+  const mockSnap = {
+    generatedAtMs: TS0 + 180000,
+    meta: { mode: 2, tier: 'verified', cachedWeight: 0.1, firewallZone: 'COLD', liveContextTokens: 0, mostRecentContextTokens: 0, mostRecentFirewallZone: 'COLD', maxActiveContextTokens: 0 },
+    overall: { treeCount: 2, netSavedTokens: 4500, verifiedTokens: 4500, enforcedDirectTokens: 4500, guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 10000, savingsPct: 31.0, p50Tokens: 2250, p90Tokens: 4500 },
+    kpis: { totalSavedTokens: 4500, totalActualTokens: 10000, savingsPct: 31.0, p50Tokens: 2250, p90Tokens: 4500, enforcedDirectTokens: 4500, guidedDirectTokens: 0, calibratedTokens: 0, peakSavedTokens: 0, ceilingMarginTokens: 135000 },
+    projects: [
+      { projId: 'projA', projName: 'projA', projLabel: 'projA', treeCount: 1, netSavedTokens: 5000, verifiedTokens: 5000, enforcedDirectTokens: 5000, guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 6000, savingsPct: 45.5, p50Tokens: 5000, p90Tokens: 5000 },
+      { projId: 'projB', projName: 'projB', projLabel: 'projB', treeCount: 1, netSavedTokens: -500, verifiedTokens: 0, enforcedDirectTokens: 0, guidedDirectTokens: 0, negativeTokens: -500, calibratedTokens: 0, actualTokens: 4000, savingsPct: 0, p50Tokens: -500, p90Tokens: -500 },
+    ],
+    mechanisms: [], mechanismsDetailed: [], gateHealth: [],
+  };
+  const mockTs = {
+    startMs: TS0, endMs: TS0 + 120000, effectiveBucketMs: 60000, autoCoarsened: false,
+    summary: { savedTokens: 4500, verifiedTokens: 4500, enforcedDirectTokens: 4500, guidedDirectTokens: 0, calibratedTokens: 0, negativeTokens: 0, netTokens: 4500, peakSavedTokens: 5000, deltaPeakTokens: 0 },
+    // Window-wide projects has projB savedTokens: 0 (net -500 after telescoping in bucket 1),
+    // yet bucket 0 has a +3672 positive bar for projB!
+    projects: [
+      { projId: 'projA', projName: 'projA', projLabel: 'projA', treeCount: 1, savedTokens: 5000, negativeTokens: 0, netTokens: 5000 },
+      { projId: 'projB', projName: 'projB', projLabel: 'projB', treeCount: 1, savedTokens: 0, negativeTokens: -500, netTokens: -500 },
+    ],
+    buckets: [
+      {
+        tsMs: TS0, savedTokens: 3672, verifiedTokens: 3672, enforcedDirectTokens: 3672, guidedDirectTokens: 0,
+        calibratedTokens: 0, negativeTokens: 0, netTokens: 3672, peakSavedTokens: 0, turnCount: 1,
+        byProject: [{ projId: 'projB', projName: 'projB', projLabel: 'projB', savedTokens: 3672, negativeTokens: 0, netTokens: 3672 }],
+      },
+      {
+        tsMs: TS0 + 60000, savedTokens: 5000, verifiedTokens: 5000, enforcedDirectTokens: 5000, guidedDirectTokens: 0,
+        calibratedTokens: 0, negativeTokens: -4172, netTokens: 828, peakSavedTokens: 0, turnCount: 2,
+        byProject: [
+          { projId: 'projA', projName: 'projA', projLabel: 'projA', savedTokens: 5000, negativeTokens: 0, netTokens: 5000 },
+          { projId: 'projB', projName: 'projB', projLabel: 'projB', savedTokens: 0, negativeTokens: -4172, netTokens: -4172 },
+        ],
+      },
+    ],
+  };
+  function MockES() { this.readyState = 1; }
+  MockES.prototype.addEventListener = function () {};
+  MockES.prototype.close = function () {};
+  const vmTimers = [];
+  const sandbox = {
+    window: { localStorage: { getItem() { return null; }, setItem() {} }, matchMedia() { return { matches: false }; }, EventSource: MockES, devicePixelRatio: 1, addEventListener() {}, removeEventListener() {} },
+    location: { search: '', pathname: '/' },
+    history: { replaceState() {} },
+    document: { hidden: false, activeElement: null, documentElement: htmlEl, body: bodyEl, getElementById: getEl, querySelectorAll(sel) { return queryInside(htmlEl, sel); }, createElement(t) { return makeEl(t); }, createElementNS(_ns, t) { return makeEl(t); }, createTextNode(s) { return { textContent: s }; }, addEventListener() {} },
+    getComputedStyle() { return { getPropertyValue() { return ''; } }; },
+    EventSource: MockES,
+    URLSearchParams,
+    setTimeout(fn) { vmTimers.push(fn); return vmTimers.length; },
+    clearTimeout() {},
+    setInterval() { return 1; },
+    clearInterval() {},
+    fetch(url) {
+      const u = String(url);
+      if (u.startsWith('/api/snapshot')) return Promise.resolve({ status: 200, ok: true, json: async () => mockSnap });
+      if (u.startsWith('/api/timeseries')) return Promise.resolve({ status: 200, ok: true, json: async () => mockTs });
+      return Promise.resolve({ status: 200, ok: true, json: async () => ({ projects: [{ projId: 'projA', projName: 'projA', projLabel: 'projA', sources: ['antigravity'], treeCount: 1, matchingTreeCount: 1 }, { projId: 'projB', projName: 'projB', projLabel: 'projB', sources: ['antigravity'], treeCount: 1, matchingTreeCount: 1 }] }) });
+    },
+  };
+  vm.runInNewContext(appCode, sandbox);
+  for (let i = 0; i < 4; i++) {
+    while (vmTimers.length > 0) vmTimers.shift()();
+    await new Promise((r) => setImmediate(r));
+  }
+
+  const legendEl = getEl('ts-project-legend');
+  const legendItems = queryInside(legendEl, '.ts-legend-item');
+  const legendNames = queryInside(legendEl, '.ts-legend-name').map((el) => el.textContent);
+  assert.equal(legendItems.length, 2, 'both projA and positive-bucket projB appear as interactive legend pills');
+  assert.deepEqual(new Set(legendNames), new Set(['projA', 'projB']), 'no missing projB and no Other pill');
+
+  const projBItem = legendItems.find((item) => queryInside(item, '.ts-legend-name')[0]?.textContent === 'projB');
+  const projBSwatch = queryInside(projBItem, '.ts-legend-swatch')[0]?.style?.background;
+  assert.ok(projBSwatch && projBSwatch !== '#7c95a6', `projB swatch uses palette color, got ${projBSwatch}`);
+  const projAFills = fillRectCalls.filter((c) => typeof c.fillStyle === 'string');
+  assert.equal(projAFills.some((c) => c.fillStyle === '#7c95a6'), false, 'positive buckets never fall back to gray OTHER_PROJ_COLOR');
+  assert.equal(projAFills.some((c) => c.fillStyle === projBSwatch), true, 'drawTimeseries paints projB positive bucket with its exact legend swatch color');
+});

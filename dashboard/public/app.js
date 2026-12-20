@@ -72,6 +72,33 @@ if (location.search) history.replaceState(null, '', location.pathname);
   var P90_EXPLAIN =
     '90th percentile: top-10% heavy multi-file or multi-agent session trees saved at least this many tokens (90% saved this amount or less).';
 
+  var PROJ_PALETTE = [
+    '#2be3c6',
+    '#4ea8f5',
+    '#f0b44c',
+    '#c084fc',
+    '#f472b6',
+    '#84cc16',
+    '#fb923c',
+    '#818cf8',
+  ];
+  var OTHER_PROJ_COLOR = '#7c95a6';
+
+  var COHORT_LABELS = {
+    has_reads: '>= 1 read',
+    governed: 'Governed',
+    all: 'All',
+    cold: 'Cold <= 5',
+    deep: 'Deep >= 6',
+  };
+
+  var DURATION_LABELS = {
+    lt1m: '< 1m',
+    '1to5m': '1-5m',
+    '5to20m': '5-20m',
+    gt20m: '> 20m',
+  };
+
   function readStorage(key, fallback) {
     try {
       var val = window.localStorage.getItem(key);
@@ -102,11 +129,16 @@ if (location.search) history.replaceState(null, '', location.pathname);
   if (storedTheme !== 'astral-teal' && storedTheme !== 'obsidian-razor') {
     storedTheme = 'astral-teal';
   }
+  var storedTsColor = readStorage('tg_ts_color', 'project');
+  if (storedTsColor !== 'project' && storedTsColor !== 'type') {
+    storedTsColor = 'project';
+  }
 
   var state = {
     theme: storedTheme,
     streamerMode: readStorage('tg_streamer', '0') === '1',
     lowGpu: initialLowGpu,
+    tsColorMode: storedTsColor,
     mode: 1,
     tier: 'verified',
     cachedWeight: 0.1,
@@ -123,13 +155,24 @@ if (location.search) history.replaceState(null, '', location.pathname);
     selectedProjects: new Set(),
     allProjects: [],
     maskIndex: new Map(),
+    projColorMap: new Map(),
+    projRowCache: new Map(),
+    projOrderKey: '',
+    autoStartStr: '',
+    autoEndStr: '',
     snapshot: null,
     timeseries: null,
     hoverIdx: -1,
     sseState: 'reconnecting',
     fetchSeq: 0,
     activeAbort: null,
+    inFlight: false,
+    pendingBackgroundRefresh: false,
+    loadingTimer: 0,
+    lastError: '',
+    prunedRetrySeq: 0,
     refreshTimer: 0,
+    refreshToken: 0,
     fallbackTimer: 0,
     sse: null,
     authFailed: false,
@@ -194,6 +237,13 @@ if (location.search) history.replaceState(null, '', location.pathname);
     projectChecklist: document.getElementById('project-checklist'),
     projSelectAll: document.getElementById('proj-select-all'),
     projSelectNone: document.getElementById('proj-select-none'),
+    chart2Card: document.getElementById('chart2-card'),
+    tsScopeBar: document.getElementById('ts-scope-bar'),
+    tsScopeSummary: document.getElementById('ts-scope-summary'),
+    tsFilterChips: document.getElementById('ts-filter-chips'),
+    tsLoadingPill: document.getElementById('ts-loading-pill'),
+    tsResetFilters: document.getElementById('ts-reset-filters'),
+    tsProjectLegend: document.getElementById('ts-project-legend'),
     tsWrap: document.getElementById('ts-canvas-wrap'),
     tsCanvas: document.getElementById('timeseries-canvas'),
     tsTooltip: document.getElementById('timeseries-tooltip'),
@@ -204,6 +254,18 @@ if (location.search) history.replaceState(null, '', location.pathname);
     hudTooltip: document.getElementById('hud-tooltip'),
     hudTooltipTitle: document.getElementById('hud-tooltip-title'),
     hudTooltipBody: document.getElementById('hud-tooltip-body'),
+  };
+
+  var staticControls = {
+    themeBtns: document.querySelectorAll('.theme-btn'),
+    modeBtns: document.querySelectorAll('.mode-btn'),
+    cwBtns: document.querySelectorAll('.cw-btn'),
+    tierBtns: document.querySelectorAll('.tier-btn'),
+    sourceBtns: document.querySelectorAll('[data-source]'),
+    cohortBtns: document.querySelectorAll('[data-cohort]'),
+    tsColorBtns: document.querySelectorAll('[data-ts-color]'),
+    windowBtns: document.querySelectorAll('[data-window]'),
+    bucketBtns: document.querySelectorAll('[data-bucket]'),
   };
 
   var tsPlot = {
@@ -301,6 +363,15 @@ if (location.search) history.replaceState(null, '', location.pathname);
     return state.maskIndex.get(id);
   }
 
+  function getProjectColor(projId) {
+    var id = projId || '__unknown__';
+    if (!state.projColorMap.has(id)) {
+      var idx = state.projColorMap.size % PROJ_PALETTE.length;
+      state.projColorMap.set(id, PROJ_PALETTE[idx]);
+    }
+    return state.projColorMap.get(id);
+  }
+
   function displayProjName(projId, projName, projLabel) {
     var idx = ensureMaskEntry(projId);
     if (state.streamerMode) {
@@ -353,6 +424,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     var node = startNode;
     var depth = 0;
     while (node && depth < 16) {
+      if (node.id === 'project-popover') return null;
       if (typeof node.getAttribute === 'function') {
         var t = node.getAttribute('data-tip-title');
         if (t) return node;
@@ -525,7 +597,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     state.theme = themeName === 'obsidian-razor' ? 'obsidian-razor' : 'astral-teal';
     document.documentElement.setAttribute('data-theme', state.theme);
     writeStorage('tg_theme', state.theme);
-    var btns = document.querySelectorAll('.theme-btn');
+    var btns = staticControls.themeBtns;
     for (var i = 0; i < btns.length; i++) {
       var active = btns[i].getAttribute('data-theme-choice') === state.theme;
       btns[i].classList.toggle('active', active);
@@ -549,6 +621,12 @@ if (location.search) history.replaceState(null, '', location.pathname);
       renderHero(state.snapshot);
       renderChart1(state.snapshot);
       renderGateHealth(state.snapshot);
+    }
+    renderTimeseriesScope();
+    renderTimeseriesLegend();
+    drawTimeseries();
+    if (state.hoverIdx >= 0) {
+      showTooltip(state.hoverIdx);
     }
   }
 
@@ -590,7 +668,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
   }
 
   function syncCohortButtons() {
-    var cohortBtns = document.querySelectorAll('[data-cohort]');
+    var cohortBtns = staticControls.cohortBtns;
     for (var k = 0; k < cohortBtns.length; k++) {
       var act = cohortBtns[k].getAttribute('data-cohort') === state.cohort;
       cohortBtns[k].classList.toggle('active', act);
@@ -598,7 +676,65 @@ if (location.search) history.replaceState(null, '', location.pathname);
     }
   }
 
+  function syncTsColorButtons() {
+    var tsColorBtns = staticControls.tsColorBtns;
+    for (var k = 0; k < tsColorBtns.length; k++) {
+      var act = tsColorBtns[k].getAttribute('data-ts-color') === state.tsColorMode;
+      tsColorBtns[k].classList.toggle('active', act);
+      tsColorBtns[k].setAttribute('aria-pressed', act ? 'true' : 'false');
+    }
+  }
+
+  function syncSourceButtons() {
+    var srcBtns = staticControls.sourceBtns;
+    for (var k = 0; k < srcBtns.length; k++) {
+      var act = srcBtns[k].getAttribute('data-source') === state.source;
+      srcBtns[k].classList.toggle('active', act);
+      srcBtns[k].setAttribute('aria-pressed', act ? 'true' : 'false');
+    }
+  }
+
+  function syncWindowButtons() {
+    var winBtns = staticControls.windowBtns;
+    for (var k = 0; k < winBtns.length; k++) {
+      var act = !state.customRange && winBtns[k].getAttribute('data-window') === state.window;
+      winBtns[k].classList.toggle('active', act);
+      winBtns[k].setAttribute('aria-pressed', act ? 'true' : 'false');
+    }
+  }
+
+  function toggleProjectSelection(projId) {
+    if (!projId) return;
+    if (state.selectedProjects.has(projId)) {
+      state.selectedProjects.delete(projId);
+    } else {
+      state.selectedProjects.add(projId);
+    }
+    renderProjectFilter();
+    renderTimeseriesScope();
+    renderTimeseriesLegend();
+    refreshAll();
+  }
+
   // --- Query Construction ---
+
+  function buildProjectsQuery() {
+    var sp = new URLSearchParams();
+    sp.set('cohort', state.cohort);
+    sp.set('duration', state.duration);
+    sp.set('depth', state.depth);
+    if (state.source && state.source !== 'all') {
+      sp.set('source', state.source);
+    }
+    if (state.customRange && (state.startMs !== null || state.endMs !== null)) {
+      if (state.startMs !== null) sp.set('startMs', String(state.startMs));
+      if (state.endMs !== null) sp.set('endMs', String(state.endMs));
+    } else {
+      sp.set('window', state.window);
+    }
+    var qs = sp.toString();
+    return qs ? ('?' + qs) : '';
+  }
 
   function buildSharedParams(includeBucket) {
     var sp = new URLSearchParams();
@@ -949,22 +1085,42 @@ if (location.search) history.replaceState(null, '', location.pathname);
       for (var j = 0; j < displayList.length; j++) {
         var p = displayList[j];
         var label = displayProjName(p.projId, p.projName, p.projLabel);
+        var isSelected = state.selectedProjects.has(p.projId);
+        var pColor = getProjectColor(p.projId);
 
         var row = document.createElement('div');
-        row.className = 'proj-grid proj-row';
+        row.className = 'proj-grid proj-row' + (isSelected ? ' is-selected' : '');
         row.setAttribute('role', 'row');
 
         var nameCell = document.createElement('div');
-        nameCell.className = 'proj-name-cell';
-        nameCell.setAttribute('role', 'cell');
+        nameCell.className = 'proj-name-cell is-clickable';
+        nameCell.setAttribute('role', 'button');
+        nameCell.setAttribute('tabindex', '0');
+        nameCell.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
         setTipAttrs(
           nameCell,
           label,
           (p.treeCount || 0) + ' matching root session trees | ' + (p.readCount || 0) + ' file reads.\n' +
-          'Net saved: ' + fmtInt(p.netSavedTokens || 0) + ' tokens (' + fmtPct(p.savingsPct || 0) + ').'
+          'Net saved: ' + fmtInt(p.netSavedTokens || 0) + ' tokens (' + fmtPct(p.savingsPct || 0) + ').\n' +
+          'Click to ' + (isSelected ? 'clear project filter.' : 'filter dashboard to this project.')
         );
+        (function (pid) {
+          nameCell.addEventListener('click', function () {
+            toggleProjectSelection(pid);
+          });
+          nameCell.addEventListener('keydown', function (ev) {
+            if (ev && (ev.key === 'Enter' || ev.key === ' ')) {
+              if (typeof ev.preventDefault === 'function') ev.preventDefault();
+              toggleProjectSelection(pid);
+            }
+          });
+        })(p.projId);
         var dot = document.createElement('span');
         dot.className = 'proj-dot' + (p.netSavedTokens < 0 ? ' is-neg' : '');
+        if (p.netSavedTokens >= 0 && dot.style) {
+          dot.style.background = pColor;
+          dot.style.boxShadow = '0 0 7px ' + pColor;
+        }
         var nameSpan = document.createElement('span');
         nameSpan.className = 'proj-name-text';
         nameSpan.textContent = label;
@@ -1314,26 +1470,85 @@ if (location.search) history.replaceState(null, '', location.pathname);
     }
   }
 
+  function formatProjectCountText(item) {
+    var total = item.treeCount || 0;
+    if (Number.isFinite(item.matchingTreeCount) && item.matchingTreeCount !== total) {
+      return item.matchingTreeCount + '/' + total;
+    }
+    return String(total);
+  }
+
   function renderProjectFilter() {
-    var list = state.allProjects;
-    for (var i = 0; i < list.length; i++) ensureMaskEntry(list[i].projId);
+    var rawList = Array.isArray(state.allProjects) ? state.allProjects : [];
+    for (var i = 0; i < rawList.length; i++) {
+      ensureMaskEntry(rawList[i].projId);
+      getProjectColor(rawList[i].projId);
+    }
+
+    var hasMatchingCounts = false;
+    var hasZeroMatch = false;
+    var hasPosMatch = false;
+    for (var m = 0; m < rawList.length; m++) {
+      if (Number.isFinite(rawList[m].matchingTreeCount)) {
+        hasMatchingCounts = true;
+        if (rawList[m].matchingTreeCount > 0) hasPosMatch = true;
+        else hasZeroMatch = true;
+      }
+    }
+
+    var ordered;
+    if (hasMatchingCounts && hasPosMatch && hasZeroMatch) {
+      ordered = rawList
+        .map(function (item, idx) { return { item: item, idx: idx }; })
+        .sort(function (a, b) {
+          var aIn = (a.item.matchingTreeCount > 0 || state.selectedProjects.has(a.item.projId)) ? 0 : 1;
+          var bIn = (b.item.matchingTreeCount > 0 || state.selectedProjects.has(b.item.projId)) ? 0 : 1;
+          if (aIn !== bIn) return aIn - bIn;
+          return a.idx - b.idx;
+        })
+        .map(function (w) { return w.item; });
+    } else {
+      ordered = rawList.slice();
+    }
 
     var btnTarget = els.projectFilterLabel || els.projectFilterBtn;
-    if (state.selectedProjects.size === 0) {
-      btnTarget.textContent = 'All projects';
-    } else if (state.selectedProjects.size === 1) {
-      var onlyId = Array.from(state.selectedProjects)[0];
-      var found = list.find(function (x) { return x.projId === onlyId; });
-      btnTarget.textContent = displayProjName(onlyId, found ? found.projName : onlyId, found ? found.projLabel : '');
-    } else {
-      btnTarget.textContent = state.selectedProjects.size + ' selected';
+    if (btnTarget) {
+      if (state.selectedProjects.size === 0) {
+        btnTarget.textContent = 'All projects';
+      } else if (state.selectedProjects.size === 1) {
+        var onlyId = Array.from(state.selectedProjects)[0];
+        var found = rawList.find(function (x) { return x.projId === onlyId; });
+        btnTarget.textContent = displayProjName(onlyId, found ? found.projName : onlyId, found ? found.projLabel : '');
+      } else {
+        btnTarget.textContent = state.selectedProjects.size + ' selected';
+      }
     }
 
-    while (els.projectChecklist.firstChild) {
-      els.projectChecklist.removeChild(els.projectChecklist.firstChild);
+    var selCount = state.selectedProjects.size;
+    if (els.projSelectAll) {
+      if (els.projSelectAll.classList) {
+        els.projSelectAll.classList.toggle('active', selCount === 0);
+      }
+      if (typeof els.projSelectAll.setAttribute === 'function') {
+        els.projSelectAll.setAttribute('aria-pressed', selCount === 0 ? 'true' : 'false');
+      }
+    }
+    if (els.projSelectNone) {
+      els.projSelectNone.disabled = selCount === 0;
+      if (typeof els.projSelectNone.setAttribute === 'function') {
+        els.projSelectNone.setAttribute('aria-disabled', selCount === 0 ? 'true' : 'false');
+      }
+      els.projSelectNone.textContent = selCount > 0 ? ('Clear (' + selCount + ')') : 'Clear';
     }
 
-    if (list.length === 0) {
+    if (!els.projectChecklist) return;
+
+    if (ordered.length === 0) {
+      state.projRowCache.clear();
+      state.projOrderKey = '';
+      while (els.projectChecklist.firstChild) {
+        els.projectChecklist.removeChild(els.projectChecklist.firstChild);
+      }
       var none = document.createElement('div');
       none.className = 'project-check-count';
       none.textContent = 'No projects indexed yet';
@@ -1341,22 +1556,87 @@ if (location.search) history.replaceState(null, '', location.pathname);
       return;
     }
 
-    for (var j = 0; j < list.length; j++) {
+    var orderIds = [];
+    for (var oi = 0; oi < ordered.length; oi++) {
+      orderIds.push(ordered[oi].projId || '');
+    }
+    var nextOrderKey = orderIds.join('\n');
+
+    var canUpdateInPlace =
+      ordered.length > 0 &&
+      nextOrderKey === state.projOrderKey &&
+      state.projRowCache.size === ordered.length &&
+      els.projectChecklist.children.length === ordered.length;
+    if (canUpdateInPlace) {
+      for (var u = 0; u < ordered.length; u++) {
+        if (!state.projRowCache.has(ordered[u].projId)) {
+          canUpdateInPlace = false;
+          break;
+        }
+      }
+    }
+
+    if (canUpdateInPlace) {
+      for (var u2 = 0; u2 < ordered.length; u2++) {
+        var uItem = ordered[u2];
+        var entry = state.projRowCache.get(uItem.projId);
+        var uLbl = displayProjName(uItem.projId, uItem.projName, uItem.projLabel);
+        var uCol = getProjectColor(uItem.projId);
+        var uZero = Number.isFinite(uItem.matchingTreeCount) && uItem.matchingTreeCount === 0 && !state.selectedProjects.has(uItem.projId);
+        entry.cb.checked = state.selectedProjects.has(uItem.projId);
+        if (entry.swatch && entry.swatch.style) entry.swatch.style.background = uCol;
+        entry.nm.textContent = uLbl;
+        entry.nm.title = uLbl;
+        entry.cnt.textContent = formatProjectCountText(uItem);
+        if (entry.row && entry.row.classList) {
+          entry.row.classList.toggle('is-zero-in-view', uZero);
+        }
+      }
+      return;
+    }
+
+    var savedScrollTop = typeof els.projectChecklist.scrollTop === 'number' ? els.projectChecklist.scrollTop : 0;
+    var focusedProjId = '';
+    var activeEl = typeof document !== 'undefined' && document.activeElement ? document.activeElement : null;
+    if (activeEl && typeof activeEl.getAttribute === 'function') {
+      var pidAttr = activeEl.getAttribute('data-proj-id');
+      if (pidAttr) focusedProjId = pidAttr;
+    }
+
+    state.projRowCache.clear();
+    while (els.projectChecklist.firstChild) {
+      els.projectChecklist.removeChild(els.projectChecklist.firstChild);
+    }
+
+    var focusTarget = null;
+    for (var j = 0; j < ordered.length; j++) {
       (function (item) {
+        var isZero = Number.isFinite(item.matchingTreeCount) && item.matchingTreeCount === 0 && !state.selectedProjects.has(item.projId);
         var row = document.createElement('label');
-        row.className = 'project-check-row';
+        row.className = 'project-check-row' + (isZero ? ' is-zero-in-view' : '');
 
         var left = document.createElement('span');
         left.className = 'project-check-left';
         var cb = document.createElement('input');
         cb.type = 'checkbox';
         cb.checked = state.selectedProjects.has(item.projId);
+        if (typeof cb.setAttribute === 'function') {
+          cb.setAttribute('data-proj-id', item.projId || '');
+        }
         cb.addEventListener('change', function () {
           if (cb.checked) state.selectedProjects.add(item.projId);
           else state.selectedProjects.delete(item.projId);
           renderProjectFilter();
+          renderTimeseriesScope();
+          renderTimeseriesLegend();
           refreshAll();
         });
+
+        var swatch = document.createElement('span');
+        swatch.className = 'project-check-swatch';
+        if (swatch.style) {
+          swatch.style.background = getProjectColor(item.projId);
+        }
 
         var nm = document.createElement('span');
         nm.className = 'project-check-name';
@@ -1366,14 +1646,26 @@ if (location.search) history.replaceState(null, '', location.pathname);
 
         var cnt = document.createElement('span');
         cnt.className = 'project-check-count';
-        cnt.textContent = String(item.treeCount || 0);
+        cnt.textContent = formatProjectCountText(item);
 
         left.appendChild(cb);
+        left.appendChild(swatch);
         left.appendChild(nm);
         row.appendChild(left);
         row.appendChild(cnt);
         els.projectChecklist.appendChild(row);
-      })(list[j]);
+        state.projRowCache.set(item.projId, { row: row, cb: cb, swatch: swatch, nm: nm, cnt: cnt });
+        if (focusedProjId && item.projId === focusedProjId) {
+          focusTarget = cb;
+        }
+      })(ordered[j]);
+    }
+    state.projOrderKey = nextOrderKey;
+    if (typeof els.projectChecklist.scrollTop === 'number') {
+      els.projectChecklist.scrollTop = savedScrollTop;
+    }
+    if (focusTarget && typeof focusTarget.focus === 'function') {
+      focusTarget.focus();
     }
   }
 
@@ -1390,16 +1682,401 @@ if (location.search) history.replaceState(null, '', location.pathname);
 
   function updateTimeseriesMeta(ts) {
     if (!ts) return;
-    if (ts.autoCoarsened) {
-      els.coarsenBadge.textContent = 'Auto-coarsened (' + fmtBucketLabel(ts.effectiveBucketMs) + ')';
-      els.coarsenBadge.classList.remove('hidden');
-    } else {
-      els.coarsenBadge.classList.add('hidden');
+    if (els.coarsenBadge && els.coarsenBadge.classList) {
+      if (ts.autoCoarsened) {
+        els.coarsenBadge.textContent = 'Auto-coarsened (' + fmtBucketLabel(ts.effectiveBucketMs) + ')';
+        els.coarsenBadge.classList.remove('hidden');
+      } else {
+        els.coarsenBadge.classList.add('hidden');
+      }
     }
 
     if (!state.customRange && Number.isFinite(ts.startMs) && Number.isFinite(ts.endMs)) {
-      els.filterStart.value = toDatetimeLocalValue(ts.startMs);
-      els.filterEnd.value = toDatetimeLocalValue(ts.endMs);
+      state.autoStartStr = toDatetimeLocalValue(ts.startMs);
+      state.autoEndStr = toDatetimeLocalValue(ts.endMs);
+      var activeEl = typeof document !== 'undefined' && document.activeElement ? document.activeElement : null;
+      if (els.filterStart && activeEl !== els.filterStart) {
+        els.filterStart.value = state.autoStartStr;
+      }
+      if (els.filterEnd && activeEl !== els.filterEnd) {
+        els.filterEnd.value = state.autoEndStr;
+      }
+    }
+  }
+
+  function findProjMetaById(projId) {
+    var list = state.allProjects || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].projId === projId) return list[i];
+    }
+    var snapProjs = state.snapshot && Array.isArray(state.snapshot.projects) ? state.snapshot.projects : [];
+    for (var j = 0; j < snapProjs.length; j++) {
+      if (snapProjs[j] && snapProjs[j].projId === projId) return snapProjs[j];
+    }
+    return null;
+  }
+
+  function renderTimeseriesScope() {
+    if (els.tsScopeSummary) {
+      var ts = state.timeseries;
+      var snap = state.snapshot;
+      var tsProjs = ts && Array.isArray(ts.projects) ? ts.projects : null;
+      var snapProjs = snap && Array.isArray(snap.projects) ? snap.projects : [];
+      var activeProjCount = 0;
+      if (tsProjs) {
+        for (var tp = 0; tp < tsProjs.length; tp++) {
+          if (tsProjs[tp] && ((tsProjs[tp].savedTokens || 0) > 0 || (tsProjs[tp].negativeTokens || 0) < 0 || (tsProjs[tp].treeCount || 0) > 0)) {
+            activeProjCount += 1;
+          }
+        }
+      } else {
+        activeProjCount = snapProjs.length;
+      }
+
+      var projScopeText;
+      if (state.selectedProjects.size === 0) {
+        projScopeText = activeProjCount > 0 ? ('All projects (' + activeProjCount + ' active)') : 'All projects';
+      } else if (state.selectedProjects.size === 1) {
+        var onlyId = Array.from(state.selectedProjects)[0];
+        var pm = findProjMetaById(onlyId);
+        projScopeText = displayProjName(onlyId, pm ? pm.projName : onlyId, pm ? pm.projLabel : '');
+      } else {
+        projScopeText = state.selectedProjects.size + ' projects selected';
+      }
+
+      var rangeText = state.customRange
+        ? 'Custom range'
+        : (state.window === 'all' ? 'All time' : ('Window: ' + state.window));
+      var cohortText = COHORT_LABELS[state.cohort] || state.cohort;
+      var netTok = ts && ts.summary && Number.isFinite(ts.summary.netTokens)
+        ? ts.summary.netTokens
+        : (snap && snap.overall && Number.isFinite(snap.overall.netSavedTokens) ? snap.overall.netSavedTokens : 0);
+      var trees = ts && ts.summary && Number.isFinite(ts.summary.treeCount)
+        ? ts.summary.treeCount
+        : (snap && snap.overall && Number.isFinite(snap.overall.treeCount) ? snap.overall.treeCount : 0);
+      var netText = fmtCompact(netTok, true) + ' net (' + fmtInt(trees) + (trees === 1 ? ' tree)' : ' trees)');
+
+      els.tsScopeSummary.textContent = 'Showing: ' + projScopeText + ' | ' + rangeText + ' | Cohort: ' + cohortText + ' | ' + netText;
+    }
+
+    var hasFilters =
+      state.selectedProjects.size > 0 ||
+      state.duration !== 'all' ||
+      state.depth !== 'all' ||
+      state.source !== 'all' ||
+      state.customRange;
+
+    if (els.tsFilterChips) {
+      while (els.tsFilterChips.firstChild) {
+        els.tsFilterChips.removeChild(els.tsFilterChips.firstChild);
+      }
+
+      function addChip(labelText, colorHex, onRemove) {
+        var chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'ts-chip';
+        if (colorHex) {
+          var sw = document.createElement('span');
+          sw.className = 'ts-chip-swatch';
+          if (sw.style) sw.style.background = colorHex;
+          chip.appendChild(sw);
+        }
+        var lbl = document.createElement('span');
+        lbl.className = 'ts-chip-label';
+        lbl.textContent = labelText;
+        var x = document.createElement('span');
+        x.className = 'ts-chip-x';
+        x.textContent = 'x';
+        if (typeof x.setAttribute === 'function') x.setAttribute('aria-hidden', 'true');
+        chip.appendChild(lbl);
+        chip.appendChild(x);
+        chip.addEventListener('click', onRemove);
+        els.tsFilterChips.appendChild(chip);
+      }
+
+      state.selectedProjects.forEach(function (pid) {
+        var pm2 = findProjMetaById(pid);
+        var pName = displayProjName(pid, pm2 ? pm2.projName : pid, pm2 ? pm2.projLabel : '');
+        addChip(pName, getProjectColor(pid), function () {
+          toggleProjectSelection(pid);
+        });
+      });
+
+      if (state.duration !== 'all') {
+        addChip('Duration: ' + (DURATION_LABELS[state.duration] || state.duration), '', function () {
+          state.duration = 'all';
+          if (els.filterDuration) els.filterDuration.value = 'all';
+          renderTimeseriesScope();
+          refreshAll();
+        });
+      }
+
+      if (state.depth !== 'all') {
+        addChip('Depth: ' + (state.depth === 'cold' ? '1-5 turns' : '6+ turns'), '', function () {
+          state.depth = 'all';
+          if (els.filterDepth) els.filterDepth.value = 'all';
+          renderTimeseriesScope();
+          refreshAll();
+        });
+      }
+
+      if (state.source !== 'all') {
+        addChip('Host: ' + (state.source === 'claude' ? 'Claude Code' : 'Antigravity'), '', function () {
+          state.source = 'all';
+          syncSourceButtons();
+          renderProjectFilter();
+          renderTimeseriesScope();
+          refreshAll();
+        });
+      }
+
+      if (state.customRange) {
+        addChip('Custom dates', '', function () {
+          state.customRange = false;
+          state.startMs = null;
+          state.endMs = null;
+          state.autoStartStr = '';
+          state.autoEndStr = '';
+          if (els.filterStart) els.filterStart.value = '';
+          if (els.filterEnd) els.filterEnd.value = '';
+          syncWindowButtons();
+          renderTimeseriesScope();
+          refreshAll();
+        });
+      }
+    }
+
+    if (els.tsResetFilters && els.tsResetFilters.classList) {
+      els.tsResetFilters.classList.toggle('hidden', !hasFilters);
+    }
+  }
+
+  function deriveTsProjectList(ts) {
+    if (ts && Array.isArray(ts.projects) && ts.projects.length > 0) {
+      return ts.projects;
+    }
+    var buckets = ts && Array.isArray(ts.buckets) ? ts.buckets : [];
+    var byId = new Map();
+    for (var i = 0; i < buckets.length; i++) {
+      var list = buckets[i] && Array.isArray(buckets[i].byProject) ? buckets[i].byProject : [];
+      for (var j = 0; j < list.length; j++) {
+        var bp = list[j];
+        if (!bp || !bp.projId) continue;
+        var prev = byId.get(bp.projId);
+        if (!prev) {
+          byId.set(bp.projId, {
+            projId: bp.projId,
+            projName: bp.projName,
+            projLabel: bp.projLabel,
+            savedTokens: Number(bp.savedTokens) || 0,
+            negativeTokens: Number(bp.negativeTokens) || 0,
+            netTokens: Number(bp.netTokens) || 0,
+          });
+        } else {
+          prev.savedTokens += Number(bp.savedTokens) || 0;
+          prev.negativeTokens += Number(bp.negativeTokens) || 0;
+          prev.netTokens += Number(bp.netTokens) || 0;
+        }
+      }
+    }
+    if (byId.size > 0) {
+      return Array.from(byId.values()).sort(function (a, b) {
+        return (b.savedTokens - a.savedTokens) || String(a.projName || '').localeCompare(String(b.projName || ''));
+      });
+    }
+    return state.snapshot && Array.isArray(state.snapshot.projects) ? state.snapshot.projects : [];
+  }
+
+  function derivePositiveBarProjects(ts) {
+    var allProjList = deriveTsProjectList(ts);
+    var metaById = new Map();
+    for (var mi = 0; mi < allProjList.length; mi++) {
+      var mp = allProjList[mi];
+      if (mp && mp.projId && !metaById.has(mp.projId)) {
+        metaById.set(mp.projId, mp);
+      }
+    }
+
+    var buckets = ts && Array.isArray(ts.buckets) ? ts.buckets : [];
+    var bucketPosById = new Map();
+    for (var bi = 0; bi < buckets.length; bi++) {
+      var bpList = buckets[bi] && Array.isArray(buckets[bi].byProject) ? buckets[bi].byProject : [];
+      for (var bj = 0; bj < bpList.length; bj++) {
+        var bp = bpList[bj];
+        if (!bp || !bp.projId) continue;
+        var bpSaved = Math.max(0, Number(bp.savedTokens) || 0);
+        if (bpSaved <= 0) continue;
+        var prev = bucketPosById.get(bp.projId);
+        if (!prev) {
+          var meta = metaById.get(bp.projId);
+          var entry = {
+            projId: bp.projId,
+            projName: (meta && meta.projName) || bp.projName,
+            projLabel: (meta && meta.projLabel) || bp.projLabel,
+            bucketSavedTokens: bpSaved,
+            bucketNetTokens: Number(bp.netTokens) || 0,
+            savedTokens: meta && Number.isFinite(meta.savedTokens) ? meta.savedTokens : bpSaved,
+          };
+          if (meta && Number.isFinite(meta.netTokens)) entry.netTokens = meta.netTokens;
+          if (meta && Number.isFinite(meta.netSavedTokens)) entry.netSavedTokens = meta.netSavedTokens;
+          if (meta && Number.isFinite(meta.peakSavedTokens)) entry.peakSavedTokens = meta.peakSavedTokens;
+          if (meta && Number.isFinite(meta.negativeTokens)) entry.negativeTokens = meta.negativeTokens;
+          bucketPosById.set(bp.projId, entry);
+        } else {
+          prev.bucketSavedTokens += bpSaved;
+          prev.bucketNetTokens += Number(bp.netTokens) || 0;
+        }
+      }
+    }
+
+    if (bucketPosById.size > 0) {
+      return Array.from(bucketPosById.values()).sort(function (a, b) {
+        var aNet = Number.isFinite(a.netTokens) ? a.netTokens : a.bucketNetTokens;
+        var bNet = Number.isFinite(b.netTokens) ? b.netTokens : b.bucketNetTokens;
+        return (
+          (b.bucketSavedTokens - a.bucketSavedTokens) ||
+          (Math.abs(bNet) - Math.abs(aNet)) ||
+          String(a.projName || '').localeCompare(String(b.projName || ''))
+        );
+      });
+    }
+
+    var fallback = [];
+    for (var fi = 0; fi < allProjList.length; fi++) {
+      var fp = allProjList[fi];
+      if (!fp || !fp.projId) continue;
+      var fpSaved = Number.isFinite(fp.savedTokens)
+        ? fp.savedTokens
+        : (Number(fp.verifiedTokens || 0) + Number(fp.calibratedTokens || 0));
+      if (fpSaved > 0) {
+        fallback.push(fp);
+      }
+    }
+    return fallback;
+  }
+
+  function computeTopProjectIds(projList) {
+    var list = Array.isArray(projList) ? projList : [];
+    var limit = list.length > 8 ? 7 : 8;
+    var topSet = new Set();
+    for (var i = 0; i < Math.min(limit, list.length); i++) {
+      if (list[i] && list[i].projId) {
+        ensureMaskEntry(list[i].projId);
+        getProjectColor(list[i].projId);
+        topSet.add(list[i].projId);
+      }
+    }
+    return topSet;
+  }
+
+  function renderTimeseriesLegend() {
+    if (!els.tsProjectLegend) return;
+    while (els.tsProjectLegend.firstChild) {
+      els.tsProjectLegend.removeChild(els.tsProjectLegend.firstChild);
+    }
+
+    function addStaticItem(colorHex, labelText, valText) {
+      var item = document.createElement('span');
+      item.className = 'ts-legend-static';
+      var sw = document.createElement('span');
+      sw.className = 'ts-legend-swatch';
+      if (sw.style) sw.style.background = colorHex;
+      var nm = document.createElement('span');
+      nm.className = 'ts-legend-name';
+      nm.textContent = labelText;
+      item.appendChild(sw);
+      item.appendChild(nm);
+      if (valText) {
+        var v = document.createElement('span');
+        v.className = 'ts-legend-val';
+        v.textContent = valText;
+        item.appendChild(v);
+      }
+      els.tsProjectLegend.appendChild(item);
+    }
+
+    if (state.tsColorMode === 'type') {
+      addStaticItem('#34e89e', 'Enforced (causal)', '');
+      if (state.tier !== 'causal') {
+        addStaticItem('#4ea8f5', 'Guided (voluntary 1b)', '');
+      }
+      if (state.tier === 'all' && state.mode !== 4) {
+        addStaticItem('#38a8b8', 'Calibrated (routed)', '');
+      }
+      if (state.mode !== 4) {
+        addStaticItem('#e84b5f', 'Over-delegation (negative)', '');
+      }
+      return;
+    }
+
+    var allProjList = deriveTsProjectList(state.timeseries);
+    var positiveBarProjects = derivePositiveBarProjects(state.timeseries);
+    var topSet = computeTopProjectIds(positiveBarProjects);
+    var visibleProjs = positiveBarProjects;
+    if (visibleProjs.length === 0) {
+      visibleProjs = [];
+      for (var i = 0; i < allProjList.length; i++) {
+        var tp = allProjList[i];
+        if (!tp || !tp.projId) continue;
+        var netVal = Number.isFinite(tp.netTokens)
+          ? tp.netTokens
+          : (Number.isFinite(tp.netSavedTokens) ? tp.netSavedTokens : Number(tp.negativeTokens || 0));
+        if (netVal !== 0 || state.selectedProjects.has(tp.projId)) {
+          visibleProjs.push(tp);
+        }
+      }
+    }
+
+    if (visibleProjs.length === 0) {
+      addStaticItem(OTHER_PROJ_COLOR, 'No active project savings in window', '');
+      return;
+    }
+
+    var otherCount = 0;
+    var otherTokens = 0;
+    for (var j = 0; j < visibleProjs.length; j++) {
+      var proj = visibleProjs[j];
+      if (positiveBarProjects.length > 8 && !topSet.has(proj.projId)) {
+        otherCount += 1;
+        otherTokens += Number.isFinite(proj.netTokens)
+          ? proj.netTokens
+          : (Number.isFinite(proj.netSavedTokens) ? proj.netSavedTokens : (Number(proj.savedTokens) || 0));
+        continue;
+      }
+      (function (p) {
+        var isSel = state.selectedProjects.has(p.projId);
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ts-legend-item' + (isSel ? ' active' : '');
+        if (typeof btn.setAttribute === 'function') {
+          btn.setAttribute('aria-pressed', isSel ? 'true' : 'false');
+        }
+        var sw = document.createElement('span');
+        sw.className = 'ts-legend-swatch';
+        if (sw.style) sw.style.background = getProjectColor(p.projId);
+        var nm = document.createElement('span');
+        nm.className = 'ts-legend-name';
+        var disp = displayProjName(p.projId, p.projName, p.projLabel);
+        nm.textContent = disp;
+        nm.title = disp;
+        var valEl = document.createElement('span');
+        valEl.className = 'ts-legend-val';
+        var tok = state.mode === 4
+          ? (Number.isFinite(p.peakSavedTokens) ? p.peakSavedTokens : (Number(p.netSavedTokens) || Number(p.savedTokens) || 0))
+          : (Number.isFinite(p.netTokens) ? p.netTokens : (Number.isFinite(p.netSavedTokens) ? p.netSavedTokens : (Number(p.savedTokens) || 0)));
+        valEl.textContent = fmtCompact(tok, true);
+        btn.appendChild(sw);
+        btn.appendChild(nm);
+        btn.appendChild(valEl);
+        btn.addEventListener('click', function () {
+          toggleProjectSelection(p.projId);
+        });
+        els.tsProjectLegend.appendChild(btn);
+      })(proj);
+    }
+
+    if (otherCount > 0) {
+      addStaticItem(OTHER_PROJ_COLOR, 'Other (' + otherCount + ')', fmtCompact(otherTokens, true));
     }
   }
 
@@ -1521,6 +2198,13 @@ if (location.search) history.replaceState(null, '', location.pathname);
     negGrad.addColorStop(0, 'rgba(232, 75, 95, 0.45)');
     negGrad.addColorStop(1, colCrimson);
 
+    var positiveTsProjs = derivePositiveBarProjects(ts);
+    var topProjSet = computeTopProjectIds(positiveTsProjs);
+    var projOrderIdx = new Map();
+    for (var po = 0; po < positiveTsProjs.length; po++) {
+      projOrderIdx.set(positiveTsProjs[po].projId, po);
+    }
+
     var points = [];
     for (var idx = 0; idx < n; idx++) {
       var bk = buckets[idx];
@@ -1533,43 +2217,89 @@ if (location.search) history.replaceState(null, '', location.pathname);
       if (pos > 0) {
         var topY = yOf(pos);
         var hPos = Math.max(1, zeroY - topY);
-        var rawEnf = state.mode === 4
-          ? NaN
-          : (Number.isFinite(bk.enforcedDirectTokens)
-            ? bk.enforcedDirectTokens
-            : (Number.isFinite(bk.enforcedTokens) ? bk.enforcedTokens : NaN));
-        var rawGui = state.mode === 4
-          ? NaN
-          : (Number.isFinite(bk.guidedDirectTokens)
-            ? bk.guidedDirectTokens
-            : (Number.isFinite(bk.guidedTokens) ? bk.guidedTokens : NaN));
-        var enf = Number.isFinite(rawEnf) || Number.isFinite(rawGui)
-          ? Math.max(0, Number.isFinite(rawEnf) ? rawEnf : 0)
-          : Math.max(0, pos - cal);
-        var gui = Number.isFinite(rawEnf) || Number.isFinite(rawGui)
-          ? Math.max(0, Number.isFinite(rawGui) ? rawGui : 0)
-          : 0;
-        var stackTotal = Math.max(pos, enf + gui + cal, 1);
-        var curBot = zeroY;
+        var drewProjectStack = false;
 
-        if (enf > 0) {
-          var enfH = Math.max(1, (enf / stackTotal) * hPos);
-          ctx.fillStyle = posGrad;
-          ctx.fillRect(cx - barW / 2, curBot - enfH, barW, enfH);
-          curBot -= enfH;
+        if (state.tsColorMode === 'project' && Array.isArray(bk.byProject) && bk.byProject.length > 0) {
+          var projSegs = [];
+          var otherPosVal = 0;
+          var projSum = 0;
+          for (var bpIdx = 0; bpIdx < bk.byProject.length; bpIdx++) {
+            var bp = bk.byProject[bpIdx];
+            if (!bp) continue;
+            var bpVal = Math.max(0, Number(bp.savedTokens) || 0);
+            if (bpVal <= 0) continue;
+            ensureMaskEntry(bp.projId);
+            getProjectColor(bp.projId);
+            projSum += bpVal;
+            if (topProjSet.size === 0 || topProjSet.has(bp.projId)) {
+              projSegs.push({
+                projId: bp.projId,
+                val: bpVal,
+                color: getProjectColor(bp.projId),
+                ord: projOrderIdx.has(bp.projId) ? projOrderIdx.get(bp.projId) : 9999,
+              });
+            } else {
+              otherPosVal += bpVal;
+            }
+          }
+          if (otherPosVal > 0) {
+            projSegs.push({
+              projId: '__other__',
+              val: otherPosVal,
+              color: OTHER_PROJ_COLOR,
+              ord: 10000,
+            });
+          }
+          if (projSegs.length > 0 && projSum > 0) {
+            projSegs.sort(function (a, b) { return a.ord - b.ord; });
+            var projStackDenom = Math.max(pos, projSum, 1);
+            var pCurBot = zeroY;
+            for (var ps = 0; ps < projSegs.length; ps++) {
+              var seg = projSegs[ps];
+              var segH = Math.max(1, (seg.val / projStackDenom) * hPos);
+              ctx.fillStyle = seg.color;
+              ctx.fillRect(cx - barW / 2, pCurBot - segH, barW, segH);
+              pCurBot -= segH;
+            }
+            drewProjectStack = true;
+          }
         }
-        if (gui > 0) {
-          var guiH = Math.max(1, (gui / stackTotal) * hPos);
-          ctx.fillStyle = guidedGrad;
-          ctx.fillRect(cx - barW / 2, curBot - guiH, barW, guiH);
-          curBot -= guiH;
-        }
-        if (cal > 0 && cal <= pos) {
-          var calH = Math.max(1, (cal / stackTotal) * hPos);
-          ctx.fillStyle = colCal;
-          ctx.globalAlpha = 0.78;
-          ctx.fillRect(cx - barW / 2, topY, barW, calH);
-          ctx.globalAlpha = 1;
+
+        if (!drewProjectStack) {
+          var rawEnf = Number.isFinite(bk.enforcedDirectTokens)
+            ? bk.enforcedDirectTokens
+            : (Number.isFinite(bk.enforcedTokens) ? bk.enforcedTokens : NaN);
+          var rawGui = Number.isFinite(bk.guidedDirectTokens)
+            ? bk.guidedDirectTokens
+            : (Number.isFinite(bk.guidedTokens) ? bk.guidedTokens : NaN);
+          var enf = Number.isFinite(rawEnf) || Number.isFinite(rawGui)
+            ? Math.max(0, Number.isFinite(rawEnf) ? rawEnf : 0)
+            : Math.max(0, pos - cal);
+          var gui = Number.isFinite(rawEnf) || Number.isFinite(rawGui)
+            ? Math.max(0, Number.isFinite(rawGui) ? rawGui : 0)
+            : 0;
+          var stackTotal = Math.max(pos, enf + gui + cal, 1);
+          var curBot = zeroY;
+
+          if (enf > 0) {
+            var enfH = Math.max(1, (enf / stackTotal) * hPos);
+            ctx.fillStyle = posGrad;
+            ctx.fillRect(cx - barW / 2, curBot - enfH, barW, enfH);
+            curBot -= enfH;
+          }
+          if (gui > 0) {
+            var guiH = Math.max(1, (gui / stackTotal) * hPos);
+            ctx.fillStyle = guidedGrad;
+            ctx.fillRect(cx - barW / 2, curBot - guiH, barW, guiH);
+            curBot -= guiH;
+          }
+          if (cal > 0 && cal <= pos) {
+            var calH = Math.max(1, (cal / stackTotal) * hPos);
+            ctx.fillStyle = colCal;
+            ctx.globalAlpha = 0.78;
+            ctx.fillRect(cx - barW / 2, topY, barW, calH);
+            ctx.globalAlpha = 1;
+          }
         }
       }
 
@@ -1681,7 +2411,9 @@ if (location.search) history.replaceState(null, '', location.pathname);
   }
 
   function hideTooltip() {
-    els.tsTooltip.classList.add('hidden');
+    if (els.tsTooltip && els.tsTooltip.classList) {
+      els.tsTooltip.classList.add('hidden');
+    }
   }
 
   function showTooltip(idx) {
@@ -1691,7 +2423,11 @@ if (location.search) history.replaceState(null, '', location.pathname);
       return;
     }
     var b = buckets[idx];
-    var wrapRect = els.tsWrap.getBoundingClientRect();
+    var wrapRect = typeof els.tsWrap.getBoundingClientRect === 'function'
+      ? els.tsWrap.getBoundingClientRect()
+      : { left: 0, top: 0, width: 640, height: 240 };
+    var vw = Number(window.innerWidth) || 1280;
+    var vh = Number(window.innerHeight) || 800;
     var slotW = tsPlot.width / Math.max(1, buckets.length);
     var anchorX = tsPlot.left + (idx + 0.5) * slotW;
 
@@ -1723,7 +2459,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     var guiB = Number.isFinite(b.guidedDirectTokens)
       ? b.guidedDirectTokens
       : (Number.isFinite(b.guidedTokens) ? b.guidedTokens : 0);
-    if (state.mode !== 4 && state.tier !== 'causal' && (enfB > 0 || guiB > 0)) {
+    if (state.tier !== 'causal' && (enfB > 0 || guiB > 0)) {
       var rEnf = document.createElement('div');
       rEnf.className = 'tt-row';
       var kEnf = document.createElement('span');
@@ -1788,14 +2524,85 @@ if (location.search) history.replaceState(null, '', location.pathname);
     r3.appendChild(v3);
     els.tsTooltip.appendChild(r3);
 
-    els.tsTooltip.classList.remove('hidden');
-    var ttW = els.tsTooltip.offsetWidth || 184;
-    var leftPx = anchorX + 14;
-    if (leftPx + ttW > wrapRect.width - 10) {
-      leftPx = Math.max(10, anchorX - ttW - 14);
+    if (Array.isArray(b.byProject) && b.byProject.length > 0) {
+      var projEntries = b.byProject.filter(function (pe) {
+        return pe && ((Number(pe.savedTokens) || 0) !== 0 || (Number(pe.negativeTokens) || 0) !== 0 || (Number(pe.netTokens) || 0) !== 0);
+      });
+      if (projEntries.length === 0) projEntries = b.byProject.slice();
+      projEntries.sort(function (a, c) {
+        var av = Math.abs(Number.isFinite(a.netTokens) ? a.netTokens : (Number(a.savedTokens) || 0));
+        var cv = Math.abs(Number.isFinite(c.netTokens) ? c.netTokens : (Number(c.savedTokens) || 0));
+        return cv - av;
+      });
+      if (projEntries.length > 0) {
+        var pSec = document.createElement('div');
+        pSec.className = 'tt-proj-section';
+        var pHdr = document.createElement('div');
+        pHdr.className = 'tt-proj-header';
+        pHdr.textContent = 'Projects in bucket';
+        pSec.appendChild(pHdr);
+
+        var maxShow = vh < 420 ? Math.min(3, projEntries.length) : Math.min(5, projEntries.length);
+        for (var pi = 0; pi < maxShow; pi++) {
+          var pe = projEntries[pi];
+          var peName = displayProjName(pe.projId, pe.projName, pe.projLabel);
+          var peVal = state.mode === 4
+            ? (Number.isFinite(pe.peakSavedTokens) ? pe.peakSavedTokens : (Number(pe.savedTokens) || 0))
+            : (Number.isFinite(pe.netTokens) ? pe.netTokens : (Number(pe.savedTokens) || 0));
+          var pr = document.createElement('div');
+          pr.className = 'tt-proj-row';
+          var pk = document.createElement('span');
+          pk.className = 'tt-key';
+          var pd = document.createElement('span');
+          pd.className = 'tt-dot';
+          if (pd.style) pd.style.background = getProjectColor(pe.projId);
+          var pnm = document.createElement('span');
+          pnm.className = 'tt-proj-name';
+          pnm.textContent = peName;
+          pk.appendChild(pd);
+          pk.appendChild(pnm);
+          var pv = document.createElement('span');
+          pv.className = 'tt-val ' + (peVal < 0 ? 'tt-val-neg' : 'tt-val-pos');
+          pv.textContent = fmtCompact(peVal, true);
+          pr.appendChild(pk);
+          pr.appendChild(pv);
+          pSec.appendChild(pr);
+        }
+        if (projEntries.length > maxShow) {
+          var moreRow = document.createElement('div');
+          moreRow.className = 'tt-proj-row';
+          var moreLbl = document.createElement('span');
+          moreLbl.className = 'tt-key';
+          moreLbl.textContent = '+' + (projEntries.length - maxShow) + ' more';
+          moreRow.appendChild(moreLbl);
+          pSec.appendChild(moreRow);
+        }
+        els.tsTooltip.appendChild(pSec);
+      }
     }
-    els.tsTooltip.style.left = Math.round(leftPx) + 'px';
-    els.tsTooltip.style.top = '12px';
+
+    els.tsTooltip.classList.remove('hidden');
+    var tipRect = typeof els.tsTooltip.getBoundingClientRect === 'function'
+      ? els.tsTooltip.getBoundingClientRect()
+      : null;
+    var ttW = (tipRect && Number(tipRect.width)) || Number(els.tsTooltip.offsetWidth) || 220;
+    var ttH = (tipRect && Number(tipRect.height)) || Number(els.tsTooltip.offsetHeight) || 180;
+    var anchorViewX = (Number(wrapRect && wrapRect.left) || 0) + anchorX;
+    var leftPx = anchorViewX + 14;
+    if (leftPx + ttW > vw - 12) {
+      leftPx = anchorViewX - ttW - 14;
+    }
+    leftPx = Math.max(12, Math.min(Math.max(12, vw - ttW - 12), leftPx));
+
+    var topPx = (Number(wrapRect && wrapRect.top) || 0) + 12;
+    if (topPx + ttH > vh - 12) {
+      topPx = vh - ttH - 12;
+    }
+    topPx = Math.max(12, Math.min(Math.max(12, vh - ttH - 12), topPx));
+    if (els.tsTooltip.style) {
+      els.tsTooltip.style.left = Math.round(leftPx) + 'px';
+      els.tsTooltip.style.top = Math.round(topPx) + 'px';
+    }
   }
 
   function handleCanvasMove(clientX) {
@@ -1838,8 +2645,44 @@ if (location.search) history.replaceState(null, '', location.pathname);
     return res.json();
   }
 
-  async function refreshAll() {
-    if (state.activeAbort && typeof state.activeAbort.abort === 'function') {
+  function setLoadingUi(loading, errMsg) {
+    if (els.chart2Card && els.chart2Card.classList) {
+      els.chart2Card.classList.toggle('is-updating', !!loading);
+    }
+    if (els.tsLoadingPill && els.tsLoadingPill.classList) {
+      if (errMsg) {
+        els.tsLoadingPill.textContent = errMsg;
+        els.tsLoadingPill.classList.remove('hidden', 'is-loading');
+        els.tsLoadingPill.classList.add('is-error');
+      } else if (loading) {
+        els.tsLoadingPill.textContent = 'Updating...';
+        els.tsLoadingPill.classList.remove('hidden', 'is-error');
+        els.tsLoadingPill.classList.add('is-loading');
+      } else {
+        els.tsLoadingPill.textContent = '';
+        els.tsLoadingPill.classList.remove('is-loading', 'is-error');
+        els.tsLoadingPill.classList.add('hidden');
+      }
+    }
+  }
+
+  async function refreshAll(opts) {
+    var isBg = !!(opts && opts.background);
+    if (isBg && state.inFlight) {
+      state.pendingBackgroundRefresh = true;
+      return;
+    }
+
+    if (state.refreshTimer) {
+      if (typeof clearTimeout === 'function') clearTimeout(state.refreshTimer);
+      state.refreshTimer = 0;
+    }
+    state.refreshToken += 1;
+    if (state.loadingTimer) {
+      if (typeof clearTimeout === 'function') clearTimeout(state.loadingTimer);
+      state.loadingTimer = 0;
+    }
+    if (!isBg && state.activeAbort && typeof state.activeAbort.abort === 'function') {
       state.activeAbort.abort();
     }
     var controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -1847,19 +2690,29 @@ if (location.search) history.replaceState(null, '', location.pathname);
     var signal = controller ? controller.signal : undefined;
 
     var seq = ++state.fetchSeq;
-    var snapQuery = buildSharedParams(false);
-    var tsQuery = buildSharedParams(true);
-    var projQuery = state.source && state.source !== 'all' ? ('?source=' + encodeURIComponent(state.source)) : '';
+    state.inFlight = true;
+    state.pendingBackgroundRefresh = false;
+
+    if (!isBg && typeof setTimeout === 'function') {
+      state.loadingTimer = setTimeout(function () {
+        if (!state.inFlight || state.fetchSeq !== seq) return;
+        setLoadingUi(true, '');
+      }, 120);
+    }
+
     try {
+      var snapQuery = buildSharedParams(false);
+      var tsQuery = buildSharedParams(true);
+      var projQuery = buildProjectsQuery();
       var results = await Promise.all([
         apiGet('/api/snapshot?' + snapQuery, signal),
         apiGet('/api/timeseries?' + tsQuery, signal),
         apiGet('/api/projects' + projQuery, signal),
       ]);
       if (seq !== state.fetchSeq) return;
-      state.activeAbort = null;
 
       state.authFailed = false;
+      state.lastError = '';
       showBanner('');
       if (state.sse && state.sse.readyState === 1 && state.sseState !== 'live') {
         setSseStatus('live');
@@ -1867,36 +2720,105 @@ if (location.search) history.replaceState(null, '', location.pathname);
 
       state.snapshot = results[0];
       state.timeseries = results[1];
-      state.allProjects = Array.isArray(results[2].projects) ? results[2].projects : [];
+      state.allProjects = Array.isArray(results[2] && results[2].projects) ? results[2].projects : [];
 
       for (var i = 0; i < state.allProjects.length; i++) {
         ensureMaskEntry(state.allProjects[i].projId);
+        getProjectColor(state.allProjects[i].projId);
+      }
+      var snapProjs = state.snapshot && Array.isArray(state.snapshot.projects) ? state.snapshot.projects : [];
+      for (var spIdx = 0; spIdx < snapProjs.length; spIdx++) {
+        ensureMaskEntry(snapProjs[spIdx].projId);
+        getProjectColor(snapProjs[spIdx].projId);
+      }
+      var tsProjs = state.timeseries && Array.isArray(state.timeseries.projects) ? state.timeseries.projects : [];
+      for (var tpIdx = 0; tpIdx < tsProjs.length; tpIdx++) {
+        ensureMaskEntry(tsProjs[tpIdx].projId);
+        getProjectColor(tsProjs[tpIdx].projId);
       }
 
-      els.lastSync.textContent = 'SYNC ' + fmtHms(state.snapshot.generatedAtMs || Date.now());
+      if (state.selectedProjects.size > 0 && (state.allProjects.length > 0 || state.source !== 'all')) {
+        var availIds = new Set();
+        for (var ap = 0; ap < state.allProjects.length; ap++) {
+          availIds.add(state.allProjects[ap].projId);
+        }
+        var anyPruned = false;
+        state.selectedProjects.forEach(function (pid) {
+          if (!availIds.has(pid)) {
+            state.selectedProjects.delete(pid);
+            anyPruned = true;
+          }
+        });
+        if (anyPruned && state.prunedRetrySeq !== seq) {
+          state.prunedRetrySeq = seq;
+          renderProjectFilter();
+          renderTimeseriesScope();
+          state.inFlight = false;
+          state.activeAbort = null;
+          if (state.loadingTimer) {
+            if (typeof clearTimeout === 'function') clearTimeout(state.loadingTimer);
+            state.loadingTimer = 0;
+          }
+          return refreshAll({ background: false });
+        }
+      }
+
+      if (els.lastSync) {
+        els.lastSync.textContent = 'SYNC ' + fmtHms(state.snapshot.generatedAtMs || Date.now());
+      }
       renderProjectFilter();
       renderHero(state.snapshot);
       renderChart1(state.snapshot);
       renderMechanisms(state.snapshot);
       renderGateHealth(state.snapshot);
       updateTimeseriesMeta(state.timeseries);
+      renderTimeseriesScope();
+      renderTimeseriesLegend();
       state.hoverIdx = -1;
       hideTooltip();
       drawTimeseries();
     } catch (err) {
       if (err && err.name === 'AbortError') return;
       if (seq !== state.fetchSeq) return;
+      state.lastError = (err && err.message) ? String(err.message) : 'Refresh error';
       if (!state.authFailed) {
         setSseStatus('offline');
+        setLoadingUi(false, 'Update failed (' + state.lastError + ')');
+      } else {
+        setLoadingUi(false, 'Session unauthorized');
+      }
+    } finally {
+      if (seq === state.fetchSeq) {
+        if (state.loadingTimer) {
+          if (typeof clearTimeout === 'function') clearTimeout(state.loadingTimer);
+          state.loadingTimer = 0;
+        }
+        if (state.lastError) {
+          if (els.chart2Card && els.chart2Card.classList) {
+            els.chart2Card.classList.remove('is-updating');
+          }
+        } else {
+          setLoadingUi(false, '');
+        }
+        state.activeAbort = null;
+        state.inFlight = false;
+        if (state.pendingBackgroundRefresh) {
+          state.pendingBackgroundRefresh = false;
+          scheduleRefresh();
+        }
       }
     }
   }
 
   function scheduleRefresh() {
-    if (state.refreshTimer) clearTimeout(state.refreshTimer);
+    if (state.refreshTimer && typeof clearTimeout === 'function') {
+      clearTimeout(state.refreshTimer);
+    }
+    var token = ++state.refreshToken;
     state.refreshTimer = setTimeout(function () {
+      if (!state.refreshTimer || state.refreshToken !== token) return;
       state.refreshTimer = 0;
-      refreshAll();
+      refreshAll({ background: true });
     }, 180);
   }
 
@@ -1937,7 +2859,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
 
   function wireControls() {
     // Theme switcher
-    var themeBtns = document.querySelectorAll('.theme-btn');
+    var themeBtns = staticControls.themeBtns;
     for (var i = 0; i < themeBtns.length; i++) {
       themeBtns[i].addEventListener('click', function (ev) {
         applyTheme(ev.currentTarget.getAttribute('data-theme-choice'));
@@ -1945,7 +2867,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     }
 
     // Mode switcher
-    var modeBtns = document.querySelectorAll('.mode-btn');
+    var modeBtns = staticControls.modeBtns;
     for (var m = 0; m < modeBtns.length; m++) {
       modeBtns[m].addEventListener('click', function (ev) {
         var nextMode = Number(ev.currentTarget.getAttribute('data-mode')) || 1;
@@ -1961,7 +2883,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     }
 
     // Cached weight toggle (Mode 1)
-    var cwBtns = document.querySelectorAll('.cw-btn');
+    var cwBtns = staticControls.cwBtns;
     for (var c = 0; c < cwBtns.length; c++) {
       cwBtns[c].addEventListener('click', function (ev) {
         var cw = Number(ev.currentTarget.getAttribute('data-cw')) === 0.25 ? 0.25 : 0.1;
@@ -1976,7 +2898,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     }
 
     // Tier switcher
-    var tierBtns = document.querySelectorAll('.tier-btn');
+    var tierBtns = staticControls.tierBtns;
     for (var t = 0; t < tierBtns.length; t++) {
       tierBtns[t].addEventListener('click', function (ev) {
         var rawTier = ev.currentTarget.getAttribute('data-tier');
@@ -1992,17 +2914,27 @@ if (location.search) history.replaceState(null, '', location.pathname);
     }
 
     // Host source filter pills
-    var srcBtns = document.querySelectorAll('[data-source]');
+    var srcBtns = staticControls.sourceBtns;
     for (var sc = 0; sc < srcBtns.length; sc++) {
       srcBtns[sc].addEventListener('click', function (ev) {
         var rawSrc = ev.currentTarget.getAttribute('data-source');
         var src = rawSrc === 'antigravity' ? 'antigravity' : (rawSrc === 'claude' ? 'claude' : 'all');
         state.source = src;
-        for (var k = 0; k < srcBtns.length; k++) {
-          var act = srcBtns[k].getAttribute('data-source') === src;
-          srcBtns[k].classList.toggle('active', act);
-          srcBtns[k].setAttribute('aria-pressed', act ? 'true' : 'false');
+        syncSourceButtons();
+        if (src !== 'all' && state.selectedProjects.size > 0 && Array.isArray(state.allProjects)) {
+          var byIdMap = new Map();
+          for (var ap = 0; ap < state.allProjects.length; ap++) {
+            byIdMap.set(state.allProjects[ap].projId, state.allProjects[ap]);
+          }
+          state.selectedProjects.forEach(function (pid) {
+            var projItem = byIdMap.get(pid);
+            if (projItem && Array.isArray(projItem.sources) && projItem.sources.indexOf(src) === -1) {
+              state.selectedProjects.delete(pid);
+            }
+          });
         }
+        renderProjectFilter();
+        renderTimeseriesScope();
         refreshAll();
       });
     }
@@ -2024,37 +2956,77 @@ if (location.search) history.replaceState(null, '', location.pathname);
     });
 
     // Cohort filter pills
-    var cohortBtns = document.querySelectorAll('[data-cohort]');
+    var cohortBtns = staticControls.cohortBtns;
     for (var h = 0; h < cohortBtns.length; h++) {
       cohortBtns[h].addEventListener('click', function (ev) {
-        state.cohort = ev.currentTarget.getAttribute('data-cohort') || 'has_reads';
+        var nextCohort = ev.currentTarget.getAttribute('data-cohort') || 'has_reads';
+        state.cohort = nextCohort;
+        if ((nextCohort === 'cold' && state.depth === 'deep') || (nextCohort === 'deep' && state.depth === 'cold')) {
+          state.depth = 'all';
+          if (els.filterDepth) els.filterDepth.value = 'all';
+        }
         syncCohortButtons();
+        renderTimeseriesScope();
+        refreshAll();
+      });
+    }
+
+    // Timeseries color mode pills
+    var tsColorBtns = staticControls.tsColorBtns;
+    for (var tc = 0; tc < tsColorBtns.length; tc++) {
+      tsColorBtns[tc].addEventListener('click', function (ev) {
+        var rawColor = ev.currentTarget.getAttribute('data-ts-color');
+        state.tsColorMode = rawColor === 'type' ? 'type' : 'project';
+        writeStorage('tg_ts_color', state.tsColorMode);
+        syncTsColorButtons();
+        renderTimeseriesLegend();
+        drawTimeseries();
+      });
+    }
+
+    // Scope bar reset filters button
+    if (els.tsResetFilters && typeof els.tsResetFilters.addEventListener === 'function') {
+      els.tsResetFilters.addEventListener('click', function () {
+        state.selectedProjects.clear();
+        state.duration = 'all';
+        if (els.filterDuration) els.filterDuration.value = 'all';
+        state.depth = 'all';
+        if (els.filterDepth) els.filterDepth.value = 'all';
+        state.source = 'all';
+        syncSourceButtons();
+        state.customRange = false;
+        state.startMs = null;
+        state.endMs = null;
+        state.autoStartStr = '';
+        state.autoEndStr = '';
+        if (els.filterStart) els.filterStart.value = '';
+        if (els.filterEnd) els.filterEnd.value = '';
+        syncWindowButtons();
+        renderProjectFilter();
+        renderTimeseriesScope();
+        renderTimeseriesLegend();
         refreshAll();
       });
     }
 
     // Window presets
-    var winBtns = document.querySelectorAll('[data-window]');
-    function syncWindowButtons() {
-      for (var k = 0; k < winBtns.length; k++) {
-        var act = !state.customRange && winBtns[k].getAttribute('data-window') === state.window;
-        winBtns[k].classList.toggle('active', act);
-        winBtns[k].setAttribute('aria-pressed', act ? 'true' : 'false');
-      }
-    }
+    var winBtns = staticControls.windowBtns;
     for (var w = 0; w < winBtns.length; w++) {
       winBtns[w].addEventListener('click', function (ev) {
         state.window = ev.currentTarget.getAttribute('data-window') || 'all';
         state.customRange = false;
         state.startMs = null;
         state.endMs = null;
+        state.autoStartStr = '';
+        state.autoEndStr = '';
         syncWindowButtons();
+        renderTimeseriesScope();
         refreshAll();
       });
     }
 
     // Bucket presets
-    var bktBtns = document.querySelectorAll('[data-bucket]');
+    var bktBtns = staticControls.bucketBtns;
     for (var b = 0; b < bktBtns.length; b++) {
       bktBtns[b].addEventListener('click', function (ev) {
         state.bucket = ev.currentTarget.getAttribute('data-bucket') || 'auto';
@@ -2068,13 +3040,37 @@ if (location.search) history.replaceState(null, '', location.pathname);
     }
 
     // Custom Start / End datetime pickers
-    function onDateInputChange() {
-      var sVal = els.filterStart.value ? new Date(els.filterStart.value).getTime() : NaN;
-      var eVal = els.filterEnd.value ? new Date(els.filterEnd.value).getTime() : NaN;
+    function onDateInputChange(ev) {
+      var changedEl = ev && (ev.currentTarget || ev.target);
+      var rawS = els.filterStart ? els.filterStart.value : '';
+      var rawE = els.filterEnd ? els.filterEnd.value : '';
+      var sVal = rawS ? new Date(rawS).getTime() : NaN;
+      var eVal = rawE ? new Date(rawE).getTime() : NaN;
+
+      if (!state.customRange && changedEl === els.filterStart && state.autoEndStr && rawE === state.autoEndStr) {
+        eVal = NaN;
+        if (els.filterEnd) els.filterEnd.value = '';
+        state.autoEndStr = '';
+      }
+      if (Number.isFinite(sVal) && Number.isFinite(eVal) && sVal > eVal) {
+        var tmpMs = sVal;
+        sVal = eVal;
+        eVal = tmpMs;
+        if (els.filterStart && els.filterEnd) {
+          var tmpVal = els.filterStart.value;
+          els.filterStart.value = els.filterEnd.value;
+          els.filterEnd.value = tmpVal;
+        }
+      }
       state.startMs = Number.isFinite(sVal) ? sVal : null;
       state.endMs = Number.isFinite(eVal) ? eVal : null;
       state.customRange = state.startMs !== null || state.endMs !== null;
+      if (!state.customRange) {
+        state.autoStartStr = '';
+        state.autoEndStr = '';
+      }
       syncWindowButtons();
+      renderTimeseriesScope();
       refreshAll();
     }
     els.filterStart.addEventListener('change', onDateInputChange);
@@ -2083,10 +3079,17 @@ if (location.search) history.replaceState(null, '', location.pathname);
     // Duration & Turn-Depth dropdowns
     els.filterDuration.addEventListener('change', function () {
       state.duration = els.filterDuration.value || 'all';
+      renderTimeseriesScope();
       refreshAll();
     });
     els.filterDepth.addEventListener('change', function () {
-      state.depth = els.filterDepth.value || 'all';
+      var nextDepth = els.filterDepth.value || 'all';
+      state.depth = nextDepth;
+      if ((nextDepth === 'cold' && state.cohort === 'deep') || (nextDepth === 'deep' && state.cohort === 'cold')) {
+        state.cohort = 'has_reads';
+        syncCohortButtons();
+      }
+      renderTimeseriesScope();
       refreshAll();
     });
 
@@ -2109,21 +3112,30 @@ if (location.search) history.replaceState(null, '', location.pathname);
       var open = els.projectPopover.classList.contains('hidden');
       els.projectPopover.classList.toggle('hidden', !open);
       els.projectFilterBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (open) hideHudTooltip();
     });
 
     els.projectPopover.addEventListener('click', function (ev) {
       ev.stopPropagation();
     });
 
+    if (els.projectChecklist && typeof els.projectChecklist.addEventListener === 'function') {
+      els.projectChecklist.addEventListener('scroll', hideHudTooltip, { passive: true });
+    }
+
     els.projSelectAll.addEventListener('click', function () {
       state.selectedProjects.clear();
       renderProjectFilter();
+      renderTimeseriesScope();
+      renderTimeseriesLegend();
       refreshAll();
     });
 
     els.projSelectNone.addEventListener('click', function () {
       state.selectedProjects.clear();
       renderProjectFilter();
+      renderTimeseriesScope();
+      renderTimeseriesLegend();
       refreshAll();
     });
 
@@ -2171,7 +3183,14 @@ if (location.search) history.replaceState(null, '', location.pathname);
     document.addEventListener('focusout', function () {
       hideHudTooltip();
     });
-    window.addEventListener('scroll', hideHudTooltip, { passive: true });
+    window.addEventListener('scroll', function () {
+      hideHudTooltip();
+      if (state.hoverIdx !== -1) {
+        state.hoverIdx = -1;
+        drawTimeseries();
+      }
+      hideTooltip();
+    }, { passive: true });
 
     // Timeseries canvas hover interaction
     els.tsCanvas.addEventListener('mousemove', function (ev) {
@@ -2239,6 +3258,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
 
   initReactorGeometry();
   applyTheme(state.theme);
+  syncTsColorButtons();
   applyStreamerMode(state.streamerMode);
   applyLowGpu(state.lowGpu);
   wireControls();
@@ -2246,9 +3266,9 @@ if (location.search) history.replaceState(null, '', location.pathname);
   refreshAll();
 
   state.fallbackTimer = setInterval(function () {
-    if (document.hidden || state.authFailed || state.refreshTimer) return;
+    if (document.hidden || state.authFailed || state.refreshTimer || state.inFlight) return;
     if (state.sseState !== 'live' || isRollingWindowActive()) {
-      refreshAll();
+      refreshAll({ background: true });
     }
   }, 10000);
 })();

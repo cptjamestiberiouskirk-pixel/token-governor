@@ -704,6 +704,20 @@ function filterDataset(indexer, params, nowMs) {
   return { allTrees, convList, convById, projMetaMap, globalGovernedTrees, filtered, startMs, endMs, isBoundedWindow };
 }
 
+function splitVerifiedDirect(verifiedTokens, rawEnfSum, rawGuiSum) {
+  const ver = cleanZero(Math.max(0, Number(verifiedTokens) || 0));
+  if (!(ver > 0)) return { enforcedDirectTokens: 0, guidedDirectTokens: 0 };
+  const rawEnf = Math.max(0, Number(rawEnfSum) || 0);
+  const rawGui = Math.max(0, Number(rawGuiSum) || 0);
+  const rawSum = rawEnf + rawGui;
+  if (!(rawSum > 0)) return { enforcedDirectTokens: 0, guidedDirectTokens: 0 };
+  const enforcedDirectTokens = Math.abs(rawSum - ver) < 1e-12
+    ? cleanZero(Math.min(ver, rawEnf))
+    : cleanZero(Math.min(ver, ver * (rawEnf / rawSum)));
+  const guidedDirectTokens = cleanZero(Math.max(0, ver - enforcedDirectTokens));
+  return { enforcedDirectTokens, guidedDirectTokens };
+}
+
 function decomposeEvents(events, mode, cw, tier2Tokens, includeTier2) {
   let posSum = 0;
   let enforcedPosSum = 0;
@@ -720,21 +734,7 @@ function decomposeEvents(events, mode, cw, tier2Tokens, includeTier2) {
     }
   }
   const verifiedTokens = cleanZero(posSum >= 0 ? posSum : 0);
-  let enforcedDirectTokens = 0;
-  let guidedDirectTokens = 0;
-  if (verifiedTokens > 0) {
-    const rawEnf = Math.max(0, enforcedPosSum);
-    const rawGui = Math.max(0, guidedPosSum);
-    const rawSum = rawEnf + rawGui;
-    if (rawSum > 0) {
-      if (Math.abs(rawSum - verifiedTokens) < 1e-12) {
-        enforcedDirectTokens = cleanZero(Math.min(verifiedTokens, rawEnf));
-      } else {
-        enforcedDirectTokens = cleanZero(Math.min(verifiedTokens, verifiedTokens * (rawEnf / rawSum)));
-      }
-      guidedDirectTokens = cleanZero(Math.max(0, verifiedTokens - enforcedDirectTokens));
-    }
-  }
+  const { enforcedDirectTokens, guidedDirectTokens } = splitVerifiedDirect(verifiedTokens, enforcedPosSum, guidedPosSum);
   const negativeTokens = cleanZero(posSum >= 0 ? penSum : penSum + posSum);
   const calibratedTokens = cleanZero(includeTier2 ? Math.max(0, Number(tier2Tokens) || 0) : 0);
   const netSavedTokens = cleanZero(verifiedTokens + calibratedTokens + negativeTokens);
@@ -1377,8 +1377,84 @@ function firstValidInWindowTurnTs(turns, startMs, endMs) {
   return startMs;
 }
 
+function getProjAcc(map, pid, pname, plabel) {
+  let entry = map.get(pid);
+  if (!entry) {
+    entry = {
+      projId: pid,
+      projName: pname,
+      projLabel: plabel,
+      treeCount: 0,
+      posSum: 0,
+      enforcedPosSum: 0,
+      guidedPosSum: 0,
+      penSum: 0,
+      calibratedTokens: 0,
+      peakSavedTokens: 0,
+    };
+    map.set(pid, entry);
+  }
+  return entry;
+}
+
+function summarizeProjAcc(entry, isMode4) {
+  if (isMode4) {
+    const savedTokens = cleanZero(entry.peakSavedTokens);
+    return {
+      verifiedTokens: savedTokens,
+      enforcedDirectTokens: 0,
+      guidedDirectTokens: 0,
+      calibratedTokens: 0,
+      savedTokens,
+      negativeTokens: 0,
+      netTokens: savedTokens,
+    };
+  }
+  const ver = cleanZero(entry.posSum >= 0 ? entry.posSum : 0);
+  const neg = cleanZero(entry.posSum >= 0 ? entry.penSum : entry.penSum + entry.posSum);
+  const cal = cleanZero(entry.calibratedTokens);
+  const savedTokens = cleanZero(ver + cal);
+  const netTokens = cleanZero(savedTokens + neg);
+  const { enforcedDirectTokens, guidedDirectTokens } = splitVerifiedDirect(
+    ver,
+    Math.max(0, entry.enforcedPosSum),
+    Math.max(0, entry.guidedPosSum),
+  );
+  return {
+    verifiedTokens: ver,
+    enforcedDirectTokens,
+    guidedDirectTokens,
+    calibratedTokens: cal,
+    savedTokens,
+    negativeTokens: neg,
+    netTokens,
+  };
+}
+
+function buildBucketByProject(byProjMap, isMode4) {
+  const byProject = [];
+  for (const entry of byProjMap.values()) {
+    const s = summarizeProjAcc(entry, isMode4);
+    if (s.savedTokens > 0 || s.negativeTokens < 0) {
+      byProject.push({
+        projId: entry.projId,
+        projName: entry.projName,
+        projLabel: entry.projLabel,
+        savedTokens: s.savedTokens,
+        negativeTokens: s.negativeTokens,
+        netTokens: s.netTokens,
+      });
+    }
+  }
+  byProject.sort((a, b) =>
+    (b.savedTokens - a.savedTokens) ||
+    (Math.abs(b.netTokens) - Math.abs(a.netTokens)) ||
+    a.projName.localeCompare(b.projName));
+  return byProject;
+}
+
 function buildTimeseriesPayload(indexer, params, nowMs) {
-  const { filtered, startMs, endMs, isBoundedWindow } = filterDataset(indexer, params, nowMs);
+  const { projMetaMap, filtered, startMs, endMs, isBoundedWindow } = filterDataset(indexer, params, nowMs);
   const evalFiltered = applyTierToFiltered(filtered, params.tier);
   const { requestedBucketMs, effectiveBucketMs, autoCoarsened } = resolveBucketPlan(params, startMs, endMs);
   const alignedStartMs = Math.floor(startMs / effectiveBucketMs) * effectiveBucketMs;
@@ -1401,6 +1477,7 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
       peakEnforcedTokens: 0,
       peakGuidedTokens: 0,
       turnCount: 0,
+      byProj: new Map(),
     };
   }
 
@@ -1417,8 +1494,17 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
   let mode4ActualPeakSum = 0;
   let mode4CfPeakSum = 0;
   const inWindowEvents = [];
+  const windowProjMap = new Map();
+  const isMode4 = params.mode === 4;
 
   for (const f of evalFiltered) {
+    const pid = safeProjId(f.tree.project && f.tree.project.projId);
+    const pname = safeProjName(f.tree.project && f.tree.project.projName);
+    const metaEntry = projMetaMap.get(pid);
+    const plabel = metaEntry ? metaEntry.projLabel : pname;
+    const winProj = getProjAcc(windowProjMap, pid, pname, plabel);
+    winProj.treeCount += 1;
+
     for (const u of f.turns) {
       if (!Number.isFinite(u.tsMs) || u.tsMs < startMs || u.tsMs > endMs) continue;
       acc[idxOf(u.tsMs)].turnCount += 1;
@@ -1432,13 +1518,15 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
         : firstValidInWindowTurnTs(f.turns, startMs, endMs);
       const b = acc[idxOf(ts)];
       b.peakSavedTokens += split.full.deltaPeak;
-      if (params.mode === 4) {
+      if (isMode4) {
         b.peakEnforcedTokens += split.enforcedDelta;
         b.peakGuidedTokens += split.guidedDelta;
+        getProjAcc(b.byProj, pid, pname, plabel).peakSavedTokens += split.full.deltaPeak;
+        winProj.peakSavedTokens += split.full.deltaPeak;
       }
     }
 
-    if (params.mode === 4) {
+    if (isMode4) {
       mode4TotalEnf += split.enforcedDelta;
       mode4TotalGui += split.guidedDelta;
       mode4ActualPeakSum += split.full.actualPeak;
@@ -1449,12 +1537,24 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
         inWindowEvents.push(e);
         const v = engine.savedValue(e, params.mode, params.cachedWeight);
         const b = acc[idxOf(e.tsMs)];
+        const bp = getProjAcc(b.byProj, pid, pname, plabel);
         if (e.tier === '1c' || e.tier === '1e') {
           b.penSum += v;
+          bp.penSum += v;
+          winProj.penSum += v;
         } else {
           b.posSum += v;
-          if (isGuidedEvent(e)) b.guidedPosSum += v;
-          else b.enforcedPosSum += v;
+          bp.posSum += v;
+          winProj.posSum += v;
+          if (isGuidedEvent(e)) {
+            b.guidedPosSum += v;
+            bp.guidedPosSum += v;
+            winProj.guidedPosSum += v;
+          } else {
+            b.enforcedPosSum += v;
+            bp.enforcedPosSum += v;
+            winProj.enforcedPosSum += v;
+          }
         }
       }
 
@@ -1474,7 +1574,10 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
               share = t2 * w;
               assigned += share;
             }
-            acc[idxOf(u.tsMs)].calibratedTokens += share;
+            const tb = acc[idxOf(u.tsMs)];
+            tb.calibratedTokens += share;
+            getProjAcc(tb.byProj, pid, pname, plabel).calibratedTokens += share;
+            winProj.calibratedTokens += share;
           }
         }
       }
@@ -1489,8 +1592,9 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
     totalTurns += b.turnCount;
     const peak = cleanZero(b.peakSavedTokens);
     if (peak > maxPeak) maxPeak = peak;
+    const byProject = buildBucketByProject(b.byProj, isMode4);
 
-    if (params.mode === 4) {
+    if (isMode4) {
       const enforcedDirectTokens = cleanZero(Math.min(peak, Math.max(0, b.peakEnforcedTokens)));
       const guidedDirectTokens = cleanZero(Math.max(0, peak - enforcedDirectTokens));
       return {
@@ -1504,27 +1608,34 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
         calibratedTokens: 0,
         peakSavedTokens: peak,
         turnCount: b.turnCount,
+        byProject,
       };
     }
 
-    const verifiedTokens = cleanZero(b.posSum >= 0 ? b.posSum : 0);
-    const rawEnf = Math.max(0, b.enforcedPosSum);
-    const rawGui = Math.max(0, b.guidedPosSum);
-    const rawSum = rawEnf + rawGui;
+    let rawVer = 0;
+    let rawEnf = 0;
+    let rawGui = 0;
+    let rawNeg = 0;
+    let rawCal = 0;
+    for (const entry of b.byProj.values()) {
+      const s = summarizeProjAcc(entry, false);
+      rawVer += s.verifiedTokens;
+      rawEnf += s.enforcedDirectTokens;
+      rawGui += s.guidedDirectTokens;
+      rawNeg += s.negativeTokens;
+      rawCal += s.calibratedTokens;
+    }
+    const verifiedTokens = cleanZero(rawVer);
     let enforcedDirectTokens = 0;
     let guidedDirectTokens = 0;
-    if (verifiedTokens > 0 && rawSum > 0) {
-      if (Math.abs(rawSum - verifiedTokens) < 1e-12) {
-        enforcedDirectTokens = cleanZero(Math.min(verifiedTokens, rawEnf));
-      } else {
-        enforcedDirectTokens = cleanZero(Math.min(verifiedTokens, verifiedTokens * (rawEnf / rawSum)));
-      }
+    if (verifiedTokens > 0 && (rawEnf + rawGui > 0)) {
+      enforcedDirectTokens = cleanZero(Math.min(verifiedTokens, rawEnf));
       guidedDirectTokens = cleanZero(Math.max(0, verifiedTokens - enforcedDirectTokens));
     }
-    const negativeTokens = cleanZero(b.posSum >= 0 ? b.penSum : b.penSum + b.posSum);
-    const calibratedTokens = cleanZero(b.calibratedTokens);
+    const negativeTokens = cleanZero(rawNeg);
+    const calibratedTokens = cleanZero(rawCal);
     const savedTokens = cleanZero(verifiedTokens + calibratedTokens);
-    const netTokens = cleanZero(verifiedTokens + calibratedTokens + negativeTokens);
+    const netTokens = cleanZero(savedTokens + negativeTokens);
 
     sumCalibrated += calibratedTokens;
 
@@ -1539,13 +1650,33 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
       calibratedTokens,
       peakSavedTokens: peak,
       turnCount: b.turnCount,
+      byProject,
     };
   });
+
+  const projects = [];
+  for (const entry of windowProjMap.values()) {
+    const s = summarizeProjAcc(entry, isMode4);
+    projects.push({
+      projId: entry.projId,
+      projName: entry.projName,
+      projLabel: entry.projLabel,
+      treeCount: entry.treeCount,
+      savedTokens: s.savedTokens,
+      negativeTokens: s.negativeTokens,
+      netTokens: s.netTokens,
+    });
+  }
+  projects.sort((a, b) =>
+    (Math.abs(b.netTokens) - Math.abs(a.netTokens)) ||
+    (b.savedTokens - a.savedTokens) ||
+    (b.treeCount - a.treeCount) ||
+    a.projName.localeCompare(b.projName));
 
   const generatedAtMs = Math.floor(Number.isFinite(nowMs) ? nowMs : Date.now());
 
   let summary;
-  if (params.mode === 4) {
+  if (isMode4) {
     const m4Total = cleanZero(mode4TotalDelta);
     const m4Enf = cleanZero(Math.min(m4Total, Math.max(0, mode4TotalEnf)));
     const m4Gui = cleanZero(Math.max(0, m4Total - m4Enf));
@@ -1603,12 +1734,25 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
     bucketCount: buckets.length,
     summary,
     buckets,
+    projects,
   };
 }
 
-function buildProjectsPayload(indexer, nowMs, source = 'all') {
+function buildProjectsPayload(indexer, nowMs, sourceOrParams = 'all') {
   const { allTrees, convById, projMetaMap } = getIndexerDerived(indexer);
-  const wantSource = (source === 'antigravity' || source === 'claude') ? source : 'all';
+  const hasFilterParams = Boolean(sourceOrParams && typeof sourceOrParams === 'object');
+  const rawSource = hasFilterParams ? sourceOrParams.source : sourceOrParams;
+  const wantSource = (rawSource === 'antigravity' || rawSource === 'claude') ? rawSource : 'all';
+
+  const matchingCounts = new Map();
+  if (hasFilterParams) {
+    const filterParams = { ...parseQueryParams(), ...sourceOrParams, projects: [] };
+    const { filtered } = filterDataset(indexer, filterParams, nowMs);
+    for (const f of filtered) {
+      const pid = safeProjId(f.tree && f.tree.project && f.tree.project.projId);
+      matchingCounts.set(pid, (matchingCounts.get(pid) || 0) + 1);
+    }
+  }
 
   const map = new Map();
   for (const t of allTrees) {
@@ -1627,8 +1771,12 @@ function buildProjectsPayload(indexer, nowMs, source = 'all') {
       if (endMs > prev.lastActiveMs) prev.lastActiveMs = endMs;
     }
   }
-  const projects = [...map.values()].sort((a, b) =>
-    (b.lastActiveMs - a.lastActiveMs) || a.projName.localeCompare(b.projName));
+  const projects = [...map.values()]
+    .map((entry) => ({
+      ...entry,
+      matchingTreeCount: hasFilterParams ? (matchingCounts.get(entry.projId) || 0) : entry.treeCount,
+    }))
+    .sort((a, b) => (b.lastActiveMs - a.lastActiveMs) || a.projName.localeCompare(b.projName));
   const generatedAtMs = Math.floor(Number.isFinite(nowMs) ? nowMs : Date.now());
   return {
     generatedAt: new Date(generatedAtMs).toISOString(),
@@ -1911,7 +2059,7 @@ function createDashboardServer(options = {}) {
     }
     if (pathname === '/api/projects') {
       const params = parseQueryParams(parsedUrl.searchParams);
-      return sendJson(res, 200, buildProjectsPayload(indexer, now(), params.source), isHead);
+      return sendJson(res, 200, buildProjectsPayload(indexer, now(), params), isHead);
     }
     if (pathname === '/api/events') {
       return handleSse(req, res, isHead);

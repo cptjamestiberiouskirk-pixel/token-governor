@@ -7,7 +7,7 @@
 **A plugin for Google Antigravity (`agy`) and Anthropic Claude Code (`claude`, code editor / IDE extensions, and the Claude Desktop "Code" tab) that reduces AI input token use on Windows, macOS, and Linux. It requires the AI agent to read large text files in line ranges, skips repeat reads of unchanged files using SHA-256 hashes, shows one-time reminders when a session grows large, and includes two helper agents that load only built-in tools, while keeping your chosen AI model and all normal permission prompts.**
 
 [![Tests](https://github.com/cptjamestiberiouskirk-pixel/token-governor/actions/workflows/tests.yml/badge.svg)](https://github.com/cptjamestiberiouskirk-pixel/token-governor/actions/workflows/tests.yml)
-[![Release v0.3.1](docs/badges/release-v0.3.1.svg)](https://github.com/cptjamestiberiouskirk-pixel/token-governor/releases)
+[![Release v0.3.2](docs/badges/release-v0.3.2.svg)](https://github.com/cptjamestiberiouskirk-pixel/token-governor/releases)
 [![License: MIT](docs/badges/license-mit.svg)](LICENSE)
 [![Node.js >=22](docs/badges/node-22.svg)](#what-you-need-before-you-start)
 [![Antigravity Plugin](docs/badges/agent-antigravity.svg)](plugins/token-governor/README.md)
@@ -19,7 +19,7 @@
 </div>
 
 <div align="center">
-  <img src="docs/hero-demo.svg" alt="Animated terminal walkthrough of Token Governor 0.3.1 in Antigravity and Claude Code: blocking an unbounded read of a 68 KB text file, allowing a 600-line range and saving its SHA-256 hash, skipping a repeat read of those unchanged lines, showing a one-time reminder past 80,000 tokens, and running install.ps1 -Check" width="880">
+  <img src="docs/hero-demo.svg" alt="Animated terminal walkthrough of Token Governor 0.3.2 in Antigravity and Claude Code: blocking an unbounded read of a 68 KB text file, allowing a 600-line range and saving its SHA-256 hash, skipping a repeat read of those unchanged lines, showing a one-time reminder past 80,000 tokens, and running install.ps1 -Check" width="880">
   <p><em>Reading a large text file in 600-line ranges, skipping a repeat read of unchanged lines, showing a one-time reminder past 80,000 tokens, and running the verification script.</em></p>
 </div>
 
@@ -36,7 +36,7 @@ In long sessions, four common agent habits waste large numbers of input tokens:
 3. **Re-reading files after a helper finishes:** Starting a separate helper session to edit or inspect several files, then opening all of those same files again in the main session.
 4. **Loading unused tool lists into helper sessions:** Starting helper sessions that load long tool descriptions for every extra connected server (such as browser, 3D, or database add-ons) when the helper only needs basic file and command tools.
 
-Written prompt rules alone ("please only read the lines you need") stop being followed consistently as a conversation gets longer. Token Governor backs up short routing instructions with automatic event scripts (called **hooks**) and two built-in-only helper agents (`lean-worker` and `lean-auditor`) for **both** Google Antigravity (`plugins/token-governor/`) and **Anthropic Claude Code + Claude Desktop's "Code" tab** (`plugins/token-governor-claude/` and `.claude-plugin/marketplace.json`). Both hook bundles run in under `120` milliseconds per hook call using built-in Node.js modules only, with zero external `npm` packages, zero background daemons, and zero network calls. Both bundles keep your selected AI model, keep every built-in permission prompt, and work alongside `trailmark`. Version `0.3.1` also adds fail-open local telemetry (opt-out anytime via `TOKEN_GOVERNOR_TELEMETRY=0`) and an optional local live savings dashboard (`pwsh -NoProfile -File ./dashboard.ps1`) bound strictly to `127.0.0.1` with zero MCP tool-schema overhead.
+Written prompt rules alone ("please only read the lines you need") stop being followed consistently as a conversation gets longer. Token Governor backs up short routing instructions with automatic event scripts (called **hooks**) and two built-in-only helper agents (`lean-worker` and `lean-auditor`) for **both** Google Antigravity (`plugins/token-governor/`) and **Anthropic Claude Code + Claude Desktop's "Code" tab** (`plugins/token-governor-claude/` and `.claude-plugin/marketplace.json`). Both hook bundles run in under `120` milliseconds per hook call using built-in Node.js modules only, with zero external `npm` packages, zero background daemons, and zero network calls. Both bundles keep your selected AI model, keep every built-in permission prompt, and work alongside `trailmark`. Version `0.3.2` also adds fail-open local telemetry (opt-out anytime via `TOKEN_GOVERNOR_TELEMETRY=0`) and an optional local live savings dashboard (`pwsh -NoProfile -File ./dashboard.ps1`) bound strictly to `127.0.0.1` with zero MCP tool-schema overhead.
 
 ## Words used in this README
 
@@ -161,7 +161,7 @@ During a coding session in Antigravity or Claude Code, Token Governor runs at fo
 
 ## Live real-time dashboard
 
-Token Governor `v0.3.1` includes an optional, zero-dependency local web dashboard (`dashboard/` + `dashboard.ps1`) that indexes both Google Antigravity (`~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain`) and Anthropic Claude Code (`~/.claude/projects/<project>/<sessionId>.jsonl` plus `subagents/agent-<id>.jsonl`) session transcripts alongside local telemetry to show live token savings in your browser. Workspaces shared across both hosts are merged into one project view (normalizing Claude Code `.claude/worktrees/*` paths back to their parent repository), while `claude`, `ide`, and `cli` step-1 helper baselines stay isolated. It is not an MCP server (so it adds **zero MCP tool-schema overhead** to your chats), installs zero `npm` packages, makes zero outbound network calls, and binds strictly to loopback `127.0.0.1`.
+Token Governor `v0.3.2` includes an optional, zero-dependency local web dashboard (`dashboard/` + `dashboard.ps1`) that indexes both Google Antigravity (`~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain`) and Anthropic Claude Code (`~/.claude/projects/<project>/<sessionId>.jsonl` plus `subagents/agent-<id>.jsonl`) session transcripts alongside local telemetry to show live token savings in your browser. Workspaces shared across both hosts are merged into one project view (normalizing Claude Code `.claude/worktrees/*` paths back to their parent repository), while `claude`, `ide`, and `cli` step-1 helper baselines stay isolated. It is not an MCP server (so it adds **zero MCP tool-schema overhead** to your chats), installs zero `npm` packages, makes zero outbound network calls, and binds strictly to loopback `127.0.0.1`.
 
 ### Starting the dashboard
 
@@ -189,7 +189,7 @@ On macOS or Linux without `pwsh` (or when pointing at custom transcript folders 
 - **Host filter (`All`, `Antigravity`, `Claude Code`) and three attribution tiers:** Filter all KPIs, charts, and scoped `liveContext` / governed `P50`/`P90` metadata across both hosts or isolate a single host. Switch across **`Causal Enforced Only`** (duplicate-read blocks `1a`, post-denial slicing `1b`, and lean subagent header shedding `1d` minus retry/over-delegation penalties, excluding voluntary bounded reads), **`Direct (Enforced + Guided)`** (the default tier; adds rule-guided bounded range reads while keeping zero benchmark estimates), and **`Verified + Calibrated Routing`** (adds Tier-2 calibrated routing only when physical local A/B benchmark summaries exist on disk in `scratch/ab-results/*/ab-summary.json`, remaining `0` when absent). The calibration rate is `(baseline - governed) / baseline`, pooled by tokens across every summary: each summary gives `baselineTokens`/`governedTokens` when present, otherwise `tgOff.combinedTotal.cumCtx`/`tgOn.combinedTotal.cumCtx` (cumulative input context, coordinator plus subagents) as written by `scratch/run-ab-benchmark.ps1`. A pooled rate at or below `0` (TG=ON used as much context or more) leaves Tier 2 at `0` tokens. When the measured pooled rate is negative, the `Calibrated routing (local A/B)` row in **Mechanism Attribution** says that the clamp set it to `0` and shows the raw rate, the number of summaries and the pooled TG=OFF/TG=ON tokens (with Tier 2 selected, Modes 1-3). `/api/snapshot` returns the same inputs in `meta.tier2Calibration` (`source`, `summaryCount`, `baselineTokens`, `governedTokens`, `rawRate`, `savingsRate`, `clamped`) and the label in the Tier 2 row's `note`.
 - **Strict empirical defaults (`Direct (Enforced + Guided)` + `>= 1 read`):** Defaults the **Cohort** bar (`>= 1 read`, `Governed`, `All`, `Cold <= 5 turns`, `Deep >= 6 turns`) to **`>= 1 read`**, hiding zero-read sessions on startup and using zero published benchmark constants. The headline pill shows filtered/total active coverage (`N active convs / M trees (G governed)`), the Context Firewall pill tracks scoped `liveContext` across the active filters, and the distribution KPI displays a governed `P50` / `P90` note when ungoverned sessions in the active denominator keep overall median/P90 at `0`.
 - **Transparent pre-plugin, range-read, and zero-savings project visibility:** Ungoverned pre-plugin sessions (trees with zero hook telemetry, zero `lean-worker`/`lean-auditor` helpers, zero hook denials, and zero `[token-governor]` reminders) remain in the `>= 1 read` and `All` denominators with `0` saved tokens (`0.0%`). Chart 1 keeps zero-savings projects visible by default and provides an opt-in **Hide Zero-Savings Projects** toggle, while projects sharing the same folder basename are disambiguated automatically via parent-hinted labels (`projLabel`). In governed sessions, **Mechanism Attribution** separates **`Range slicing (hook-enforced)`** from **`Bounded range reads (rule / voluntary)`**.
-- **Real-time updates via SSE & keyboard-accessible Chart 2:** The browser receives live updates over local Server-Sent Events on `127.0.0.1` as new turns and hook events are written to disk, and the Chart 2 timeseries canvas (`role="img"`, `tabindex="0"`) supports `ArrowLeft`, `ArrowRight`, `Home`, `End`, and `Escape` to inspect bucket tooltips via keyboard.
+- **Real-time updates, Chart 2 breakdowns, and Global Filters:** The browser receives live updates over local Server-Sent Events on `127.0.0.1` as new turns and hook events are written to disk, and the Chart 2 timeseries canvas (`role="img"`, `tabindex="0"`) supports `ArrowLeft`, `ArrowRight`, `Home`, `End`, and `Escape` to inspect bucket tooltips via keyboard. Chart 2 adds a **`By Project` / `By Type`** color toggle (sharing deterministic per-project swatches with Chart 1 and the project filter), a per-project hover tooltip breakdown (`Projects in bucket`), and an **Enforced / Guided** split in **Mode 4** `By Type` view. The **Global Filters** scope bar summarizes active filters with removable filter chips, a **`Reset filters`** button, and a non-blocking loading indicator (`Updating...`), while Chart 1 project rows and Chart 2 legend pills support click-to-filter and the Project filter popover displays `(in view / total)` tree counts with **`All projects`** and **`Clear`** actions.
 - **Theme toggle & Streamer Mode:** Switch between the **Astral Teal** and **Obsidian Razor** themes, or turn on **Streamer Mode** to mask distinct and disambiguated projects cleanly (`Project #1..N`) before taking screenshots or sharing your screen (conversation IDs are never displayed in the UI).
 
 ### Fail-open local telemetry & opt-out
@@ -284,7 +284,7 @@ Choose any one of the three methods below:
      claude plugin marketplace add cptjamestiberiouskirk-pixel/token-governor
      claude plugin install token-governor@token-governor
      ```
-  2. Verify the installed plugin and version (`0.3.1`):
+  2. Verify the installed plugin and version (`0.3.2`):
      ```sh
      claude plugin list
      ```
@@ -308,7 +308,7 @@ Choose any one of the three methods below:
 
 ### 3. Cross-Platform PowerShell 7 (`install.ps1`)
 
-With PowerShell 7 (`pwsh`) on Windows, macOS, or Linux, `install.ps1` runs every verification check (pure ASCII bytes, strict `CRLF` line endings on all repo `*.ps1` scripts including `install.ps1` and `dashboard.ps1`, all `135` automated tests across Antigravity, Claude Code, and the local dashboard, and strict CLI validation) before installing, updating, or uninstalling either host bundle:
+With PowerShell 7 (`pwsh`) on Windows, macOS, or Linux, `install.ps1` runs every verification check (pure ASCII bytes, strict `CRLF` line endings on all repo `*.ps1` scripts including `install.ps1` and `dashboard.ps1`, all `141` automated tests across Antigravity, Claude Code, and the local dashboard, and strict CLI validation) before installing, updating, or uninstalling either host bundle:
 
 ```powershell
 # Install or update the Antigravity bundle (works even while Antigravity is open on Windows)
@@ -382,7 +382,7 @@ The repository is organized with shared tests, documentation diagrams, the optio
 ```text
 token-governor/
 |-- .claude-plugin/
-|   +-- marketplace.json                     # Root Claude Code marketplace catalog (v0.3.1)
+|   +-- marketplace.json                     # Root Claude Code marketplace catalog (v0.3.2)
 |-- .github/
 |   |-- dependabot.yml                       # Monthly update checks for GitHub Actions
 |   +-- workflows/
@@ -412,14 +412,14 @@ token-governor/
 |       |-- license-mit.svg                  # MIT license header badge
 |       |-- node-22.svg                      # Node.js >= 22 header badge
 |       |-- pwsh-7.svg                       # PowerShell 7 header badge
-|       +-- release-v0.3.1.svg               # Release v0.3.1 header badge
+|       +-- release-v0.3.2.svg               # Release v0.3.2 header badge
 |-- tests/
 |   |-- token-governor.test.js               # 23 Antigravity hook, telemetry & concurrency tests
 |   |-- token-governor-claude.test.js        # 35 Claude Code hook, telemetry, CLI & concurrency tests
-|   +-- dashboard.test.js                    # 77 dashboard engine, dual-host indexer, SSE & UI tests
+|   +-- dashboard.test.js                    # 83 dashboard engine, dual-host indexer, SSE & UI tests
 +-- plugins/
     |-- token-governor/                      # Runtime bundle installed into Google Antigravity
-    |   |-- plugin.json                      # Antigravity plugin manifest (v0.3.1)
+    |   |-- plugin.json                      # Antigravity plugin manifest (v0.3.2)
     |   |-- hooks.json                       # Connects PreToolUse, PostToolUse, PreInvocation
     |   |-- README.md                        # Antigravity bundle reference
     |   |-- assets/
@@ -433,7 +433,7 @@ token-governor/
     |       +-- token-governor.js            # Antigravity hook script (< 120 ms) + local telemetry
     +-- token-governor-claude/               # Runtime bundle installed into Claude Code
         |-- .claude-plugin/
-        |   +-- plugin.json                  # Claude Code plugin manifest (v0.3.1)
+        |   +-- plugin.json                  # Claude Code plugin manifest (v0.3.2)
         |-- hooks/
         |   +-- hooks.json                   # Connects the 6 Claude Code lifecycle hooks
         |-- agents/
@@ -447,7 +447,7 @@ token-governor/
 
 ## Working on this repository
 
-Run all `135` automated tests (`23` Antigravity tests + `35` Claude Code tests + `77` dashboard tests) on Windows, macOS, or Linux using Node.js 22 or newer:
+Run all `141` automated tests (`23` Antigravity tests + `35` Claude Code tests + `83` dashboard tests) on Windows, macOS, or Linux using Node.js 22 or newer:
 
 ```sh
 node --test ./tests/token-governor.test.js ./tests/token-governor-claude.test.js ./tests/dashboard.test.js
@@ -466,7 +466,7 @@ pwsh -NoProfile -File ./install.ps1 -Check -SkipAgy
 pwsh -NoProfile -File ./dashboard.ps1 -Check
 ```
 
-On GitHub, `.github/workflows/tests.yml` runs on every pull request and push to `main` across **Ubuntu Linux** and **Windows** on **Node.js 22, 24, and 26**, verifying pure ASCII bytes, strict `CRLF` on all `*.ps1` files and `LF` on `*.sh` files, all `135` automated tests (including `tests/token-governor.test.js`, which checks zero personal machine paths across non-ignored repository files), `dashboard.ps1 -Check` (dashboard ASCII, `dashboard.ps1` strict `CRLF`, JS syntax, and CSP checks), and `install.ps1 -Check -SkipAgy`.
+On GitHub, `.github/workflows/tests.yml` runs on every pull request and push to `main` across **Ubuntu Linux** and **Windows** on **Node.js 22, 24, and 26**, verifying pure ASCII bytes, strict `CRLF` on all `*.ps1` files and `LF` on `*.sh` files, all `141` automated tests (including `tests/token-governor.test.js`, which checks zero personal machine paths across non-ignored repository files), `dashboard.ps1 -Check` (dashboard ASCII, `dashboard.ps1` strict `CRLF`, JS syntax, and CSP checks), and `install.ps1 -Check -SkipAgy`.
 
 ## Troubleshooting
 
