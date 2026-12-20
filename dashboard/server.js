@@ -704,6 +704,20 @@ function filterDataset(indexer, params, nowMs) {
   return { allTrees, convList, convById, projMetaMap, globalGovernedTrees, filtered, startMs, endMs, isBoundedWindow };
 }
 
+function splitVerifiedDirect(verifiedTokens, rawEnfSum, rawGuiSum) {
+  const ver = cleanZero(Math.max(0, Number(verifiedTokens) || 0));
+  if (!(ver > 0)) return { enforcedDirectTokens: 0, guidedDirectTokens: 0 };
+  const rawEnf = Math.max(0, Number(rawEnfSum) || 0);
+  const rawGui = Math.max(0, Number(rawGuiSum) || 0);
+  const rawSum = rawEnf + rawGui;
+  if (!(rawSum > 0)) return { enforcedDirectTokens: 0, guidedDirectTokens: 0 };
+  const enforcedDirectTokens = Math.abs(rawSum - ver) < 1e-12
+    ? cleanZero(Math.min(ver, rawEnf))
+    : cleanZero(Math.min(ver, ver * (rawEnf / rawSum)));
+  const guidedDirectTokens = cleanZero(Math.max(0, ver - enforcedDirectTokens));
+  return { enforcedDirectTokens, guidedDirectTokens };
+}
+
 function decomposeEvents(events, mode, cw, tier2Tokens, includeTier2) {
   let posSum = 0;
   let enforcedPosSum = 0;
@@ -720,21 +734,7 @@ function decomposeEvents(events, mode, cw, tier2Tokens, includeTier2) {
     }
   }
   const verifiedTokens = cleanZero(posSum >= 0 ? posSum : 0);
-  let enforcedDirectTokens = 0;
-  let guidedDirectTokens = 0;
-  if (verifiedTokens > 0) {
-    const rawEnf = Math.max(0, enforcedPosSum);
-    const rawGui = Math.max(0, guidedPosSum);
-    const rawSum = rawEnf + rawGui;
-    if (rawSum > 0) {
-      if (Math.abs(rawSum - verifiedTokens) < 1e-12) {
-        enforcedDirectTokens = cleanZero(Math.min(verifiedTokens, rawEnf));
-      } else {
-        enforcedDirectTokens = cleanZero(Math.min(verifiedTokens, verifiedTokens * (rawEnf / rawSum)));
-      }
-      guidedDirectTokens = cleanZero(Math.max(0, verifiedTokens - enforcedDirectTokens));
-    }
-  }
+  const { enforcedDirectTokens, guidedDirectTokens } = splitVerifiedDirect(verifiedTokens, enforcedPosSum, guidedPosSum);
   const negativeTokens = cleanZero(posSum >= 0 ? penSum : penSum + posSum);
   const calibratedTokens = cleanZero(includeTier2 ? Math.max(0, Number(tier2Tokens) || 0) : 0);
   const netSavedTokens = cleanZero(verifiedTokens + calibratedTokens + negativeTokens);
@@ -1386,6 +1386,8 @@ function getProjAcc(map, pid, pname, plabel) {
       projLabel: plabel,
       treeCount: 0,
       posSum: 0,
+      enforcedPosSum: 0,
+      guidedPosSum: 0,
       penSum: 0,
       calibratedTokens: 0,
       peakSavedTokens: 0,
@@ -1398,14 +1400,35 @@ function getProjAcc(map, pid, pname, plabel) {
 function summarizeProjAcc(entry, isMode4) {
   if (isMode4) {
     const savedTokens = cleanZero(entry.peakSavedTokens);
-    return { savedTokens, negativeTokens: 0, netTokens: savedTokens };
+    return {
+      verifiedTokens: savedTokens,
+      enforcedDirectTokens: 0,
+      guidedDirectTokens: 0,
+      calibratedTokens: 0,
+      savedTokens,
+      negativeTokens: 0,
+      netTokens: savedTokens,
+    };
   }
   const ver = cleanZero(entry.posSum >= 0 ? entry.posSum : 0);
   const neg = cleanZero(entry.posSum >= 0 ? entry.penSum : entry.penSum + entry.posSum);
   const cal = cleanZero(entry.calibratedTokens);
   const savedTokens = cleanZero(ver + cal);
   const netTokens = cleanZero(savedTokens + neg);
-  return { savedTokens, negativeTokens: neg, netTokens };
+  const { enforcedDirectTokens, guidedDirectTokens } = splitVerifiedDirect(
+    ver,
+    Math.max(0, entry.enforcedPosSum),
+    Math.max(0, entry.guidedPosSum),
+  );
+  return {
+    verifiedTokens: ver,
+    enforcedDirectTokens,
+    guidedDirectTokens,
+    calibratedTokens: cal,
+    savedTokens,
+    negativeTokens: neg,
+    netTokens,
+  };
 }
 
 function buildBucketByProject(byProjMap, isMode4) {
@@ -1523,8 +1546,15 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
           b.posSum += v;
           bp.posSum += v;
           winProj.posSum += v;
-          if (isGuidedEvent(e)) b.guidedPosSum += v;
-          else b.enforcedPosSum += v;
+          if (isGuidedEvent(e)) {
+            b.guidedPosSum += v;
+            bp.guidedPosSum += v;
+            winProj.guidedPosSum += v;
+          } else {
+            b.enforcedPosSum += v;
+            bp.enforcedPosSum += v;
+            winProj.enforcedPosSum += v;
+          }
         }
       }
 
@@ -1582,24 +1612,30 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
       };
     }
 
-    const verifiedTokens = cleanZero(b.posSum >= 0 ? b.posSum : 0);
-    const rawEnf = Math.max(0, b.enforcedPosSum);
-    const rawGui = Math.max(0, b.guidedPosSum);
-    const rawSum = rawEnf + rawGui;
+    let rawVer = 0;
+    let rawEnf = 0;
+    let rawGui = 0;
+    let rawNeg = 0;
+    let rawCal = 0;
+    for (const entry of b.byProj.values()) {
+      const s = summarizeProjAcc(entry, false);
+      rawVer += s.verifiedTokens;
+      rawEnf += s.enforcedDirectTokens;
+      rawGui += s.guidedDirectTokens;
+      rawNeg += s.negativeTokens;
+      rawCal += s.calibratedTokens;
+    }
+    const verifiedTokens = cleanZero(rawVer);
     let enforcedDirectTokens = 0;
     let guidedDirectTokens = 0;
-    if (verifiedTokens > 0 && rawSum > 0) {
-      if (Math.abs(rawSum - verifiedTokens) < 1e-12) {
-        enforcedDirectTokens = cleanZero(Math.min(verifiedTokens, rawEnf));
-      } else {
-        enforcedDirectTokens = cleanZero(Math.min(verifiedTokens, verifiedTokens * (rawEnf / rawSum)));
-      }
+    if (verifiedTokens > 0 && (rawEnf + rawGui > 0)) {
+      enforcedDirectTokens = cleanZero(Math.min(verifiedTokens, rawEnf));
       guidedDirectTokens = cleanZero(Math.max(0, verifiedTokens - enforcedDirectTokens));
     }
-    const negativeTokens = cleanZero(b.posSum >= 0 ? b.penSum : b.penSum + b.posSum);
-    const calibratedTokens = cleanZero(b.calibratedTokens);
+    const negativeTokens = cleanZero(rawNeg);
+    const calibratedTokens = cleanZero(rawCal);
     const savedTokens = cleanZero(verifiedTokens + calibratedTokens);
-    const netTokens = cleanZero(verifiedTokens + calibratedTokens + negativeTokens);
+    const netTokens = cleanZero(savedTokens + negativeTokens);
 
     sumCalibrated += calibratedTokens;
 

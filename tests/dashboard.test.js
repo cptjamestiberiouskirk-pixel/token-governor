@@ -7974,3 +7974,386 @@ test('frontend regressions: non-starving refresh, in-place checklist, popover is
   await flush();
   assert.equal(fetchUrls.filter((u) => u.startsWith('/api/snapshot')).pop().includes('projects='), false, 'Legend pill re-click clears projects=');
 });
+
+test('PR #17 Codex P2 regressions: Mode 2 multi-project negative 1b bucket reconciliation and unclipped viewport-clamped timeseries tooltip', async (t) => {
+  // Part (a): Mode 2 multi-project bucket mixing positive 1b savings (projA) and negative 1b telescoping completion (projB)
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tg-pr17-p2-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const CONV_A = 'e1000001-0000-4000-8000-000000000001';
+  const CONV_B = 'e1000001-0000-4000-8000-000000000002';
+  const wsFile = (name, file) => (process.platform === 'win32' ? `C:\\ws\\${name}\\${file}` : `/ws/${name}/${file}`);
+  const nowMs = TS0 + 240000;
+
+  const sliceA = listing(1, 200, 2000, () => 'a'.repeat(55));
+  writeTranscript(brain, CONV_A, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(120), content: 'start a' },
+    { step_index: 1, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(121), content: '[token-governor] bounded reads enabled' },
+    planner(2, 125, { input: 20000, output: 80, calls: [readCall(wsFile('projA', 'a.md'), 1, 200)] }),
+    generic(3, 126, sliceA),
+    planner(4, 150, { input: 2000, cacheRead: 22000, output: 60 }),
+  ]);
+
+  const tele1 = listing(1, 500, 1000, () => 'x'.repeat(57));
+  const tele2 = listing(501, 1000, 1000, () => 'x'.repeat(57));
+  const rngTele = rangeMsg('b.md', 58000, 1000, 600);
+  writeTranscript(brain, CONV_B, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'start b' },
+    planner(1, 10, { input: 20000, output: 80, calls: [readCall(wsFile('projB', 'b.md'))] }),
+    denied(2, 11, rngTele),
+    planner(3, 20, { input: 2000, cacheRead: 21000, output: 80, calls: [readCall(wsFile('projB', 'b.md'), 1, 500)] }),
+    generic(4, 21, tele1),
+    planner(5, 70, { input: 2000, cacheRead: 29000, output: 80 }),
+    planner(6, 130, { input: 2000, cacheRead: 30000, output: 80, calls: [readCall(wsFile('projB', 'b.md'), 501, 1000)] }),
+    generic(7, 131, tele2),
+    planner(8, 140, { input: 2000, cacheRead: 38000, output: 60 }),
+  ]);
+
+  fs.writeFileSync(
+    path.join(tel, 'events-2026-12.jsonl'),
+    [
+      { v: 1, ts: TS0 + 126000, ev: 'confirm_read', convId: CONV_A, stepIdx: 3, ext: '.md', startLine: 1, endLine: 200, fullBytes: 120000, projId: 'projA', projName: 'projA' },
+      { v: 1, ts: TS0 + 21000, ev: 'confirm_read', convId: CONV_B, stepIdx: 4, ext: '.md', startLine: 1, endLine: 500, fullBytes: 58000, projId: 'projB', projName: 'projB' },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n',
+    'utf8',
+  );
+
+  const idx = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    telemetryDir: tel,
+    watchTelemetry: false,
+    now: () => nowMs,
+    inferWorkspace: (paths) => (Array.isArray(paths) && paths[0]) ? String(paths[0]) : '',
+    resolveIdentity: (ws) => {
+      const s = String(ws || '').replace(/\\/g, '/');
+      if (s.includes('/projA')) return { projId: 'projA', projName: 'projA' };
+      if (s.includes('/projB')) return { projId: 'projB', projName: 'projB' };
+      return { ...E.UNASSIGNED };
+    },
+  });
+
+  const srv = S.createDashboardServer({ indexer: idx, port: 0, now: () => nowMs });
+  try {
+    const info = await srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+
+    const m2Snap = (await httpReq(info.port, '/api/snapshot?mode=2&tier=verified&cohort=all&window=all', { headers: auth })).json;
+    const m2Ts = (await httpReq(
+      info.port,
+      `/api/timeseries?mode=2&tier=verified&cohort=all&startMs=${TS0}&endMs=${TS0 + 240000}&bucket=1m`,
+      { headers: auth },
+    )).json;
+
+    const sharedBucket = m2Ts.buckets.find((b) => b.tsMs === TS0 + 120000);
+    assert.ok(sharedBucket, 'shared 1m bucket at TS0+120s exists');
+    const bpA = sharedBucket.byProject.find((p) => p.projId === 'projA');
+    const bpB = sharedBucket.byProject.find((p) => p.projId === 'projB');
+    assert.ok(bpA && bpA.savedTokens > 0 && bpA.negativeTokens === 0, 'projA contributes positive savings in shared bucket');
+    assert.ok(bpB && bpB.savedTokens === 0 && bpB.negativeTokens < 0, 'projB contributes negative 1b completion in shared bucket');
+    assert.ok(sharedBucket.savedTokens > 0 && sharedBucket.negativeTokens < 0, 'shared bucket preserves both positive and negative tokens');
+
+    let totalNetBuckets = 0;
+    for (const b of m2Ts.buckets) {
+      const sumSaved = b.byProject.reduce((s, p) => s + p.savedTokens, 0);
+      const sumNeg = b.byProject.reduce((s, p) => s + p.negativeTokens, 0);
+      const sumNet = b.byProject.reduce((s, p) => s + p.netTokens, 0);
+      assert.ok(Math.abs(sumSaved - b.savedTokens) < 1e-6, 'bucket savedTokens matches sum(byProject.savedTokens)');
+      assert.ok(Math.abs(sumNeg - b.negativeTokens) < 1e-6, 'bucket negativeTokens matches sum(byProject.negativeTokens)');
+      assert.ok(Math.abs(sumNet - b.netTokens) < 1e-6, 'bucket netTokens matches sum(byProject.netTokens)');
+      assert.equal(b.enforcedDirectTokens + b.guidedDirectTokens, b.verifiedTokens, 'bucket enforced + guided === verifiedTokens');
+      totalNetBuckets += b.netTokens;
+    }
+    assert.ok(Math.abs(totalNetBuckets - m2Ts.summary.netTokens) < 1e-6, 'sum(buckets.netTokens) === ts.summary.netTokens');
+    assert.ok(Math.abs(m2Ts.summary.netTokens - m2Snap.overall.netSavedTokens) < 1e-6, 'ts.summary.netTokens === snap.overall.netSavedTokens');
+  } finally {
+    await srv.stop();
+  }
+
+  // Part (b): #timeseries-tooltip outside #ts-canvas-wrap, fixed positioning, viewport clamping, and scroll hide
+  const vm = require('node:vm');
+  const pubDir = path.join(__dirname, '..', 'dashboard', 'public');
+  const indexHtml = fs.readFileSync(path.join(pubDir, 'index.html'), 'utf8');
+  const stylesCss = fs.readFileSync(path.join(pubDir, 'styles.css'), 'utf8');
+  const appCode = fs.readFileSync(path.join(pubDir, 'app.js'), 'utf8');
+
+  const wrapMatch = indexHtml.match(/<div id="ts-canvas-wrap"[\s\S]*?<\/div>/);
+  assert.ok(wrapMatch && !wrapMatch[0].includes('id="timeseries-tooltip"'), '#timeseries-tooltip must not be nested inside #ts-canvas-wrap');
+  assert.ok(
+    /<\/main>\s*<\/div>\s*<div id="timeseries-tooltip"[^>]*><\/div>\s*<div id="hud-tooltip"/.test(indexHtml),
+    '#timeseries-tooltip must be a direct child of <body> next to #hud-tooltip',
+  );
+  const tsTipRule = stylesCss.match(/\.ts-tooltip\s*\{([^}]*)\}/);
+  assert.ok(
+    tsTipRule && /position:\s*fixed\s*;/.test(tsTipRule[1]) && /z-index:\s*55\s*;/.test(tsTipRule[1]) && /max-height:\s*calc\(100vh\s*-\s*24px\)\s*;/.test(tsTipRule[1]),
+    '.ts-tooltip must use position: fixed, z-index: 55, and viewport max-height',
+  );
+
+  const byId = new Map();
+  const winListeners = {};
+  const mockCtx2d = {
+    fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: 'left', textBaseline: 'alphabetic',
+    globalAlpha: 1, shadowColor: '', shadowBlur: 0,
+    save() {}, restore() {}, scale() {}, setTransform() {}, clearRect() {}, fillRect() {}, strokeRect() {},
+    beginPath() {}, moveTo() {}, lineTo() {}, bezierCurveTo() {}, quadraticCurveTo() {}, arc() {}, closePath() {},
+    fill() {}, stroke() {}, setLineDash() {}, fillText() {},
+    measureText(text) { return { width: String(text || '').length * 7 }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+  };
+  function parseSel(sel) {
+    return sel.trim().split(/\s+/).map((part) => {
+      const mId = part.match(/#([A-Za-z0-9_-]+)/);
+      const mTag = part.match(/^([A-Za-z0-9_-]+)/);
+      const classes = [...part.matchAll(/\.([A-Za-z0-9_-]+)/g)].map((m) => m[1]);
+      const attrs = [...part.matchAll(/\[([A-Za-z0-9_-]+)(?:="([^"]*)")?\]/g)].map((m) => [m[1], m[2]]);
+      return { id: mId ? mId[1] : null, tag: mTag ? mTag[1].toUpperCase() : null, classes, attrs };
+    });
+  }
+  function matchSimple(el, spec) {
+    if (!el || typeof el !== 'object') return false;
+    if (spec.id && el.id !== spec.id) return false;
+    if (spec.tag && el.tagName !== spec.tag) return false;
+    for (const c of spec.classes) if (!el.classList || !el.classList.contains(c)) return false;
+    for (const [k, v] of spec.attrs) {
+      const got = el.getAttribute(k);
+      if ((got === null || got === '') && (!el._hasAttr || !el._hasAttr(k))) return false;
+      if (v !== undefined && got !== v) return false;
+    }
+    return true;
+  }
+  function queryInside(root, sel) {
+    const out = [];
+    const groups = sel.split(',').map(parseSel);
+    const seen = new Set();
+    const visit = (node) => {
+      for (const parts of groups) {
+        const last = parts[parts.length - 1];
+        if (matchSimple(node, last) && !seen.has(node)) {
+          seen.add(node);
+          out.push(node);
+        }
+      }
+      for (const ch of node.children || []) visit(ch);
+    };
+    for (const ch of root.children || []) visit(ch);
+    return out;
+  }
+  function makeEl(tag = 'div', id = '', initAttrs = {}, initClasses = []) {
+    const attrs = new Map();
+    const classes = new Set(initClasses);
+    const listeners = {};
+    const dataset = {};
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      id,
+      style: {},
+      textContent: '',
+      value: id === 'filter-duration' || id === 'filter-depth' ? 'all' : '',
+      checked: false,
+      disabled: false,
+      width: 350,
+      height: 224,
+      parentNode: null,
+      parentElement: null,
+      firstChild: null,
+      children: [],
+      dataset,
+      _hasAttr(k) { return attrs.has(k); },
+      get className() { return [...classes].join(' '); },
+      set className(v) {
+        classes.clear();
+        for (const c of String(v || '').trim().split(/\s+/)) if (c) classes.add(c);
+      },
+      classList: {
+        add(...names) { for (const n of names) if (n) classes.add(n); },
+        remove(...names) { for (const n of names) classes.delete(n); },
+        toggle(name, force) {
+          const next = force === undefined ? !classes.has(name) : !!force;
+          if (next) classes.add(name);
+          else classes.delete(name);
+          return next;
+        },
+        contains(name) { return classes.has(name); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : ''; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(n, fn) { (listeners[n] ||= []).push(fn); },
+      trigger(n, ev = {}) {
+        const evt = { target: el, currentTarget: el, preventDefault() {}, stopPropagation() {}, ...ev };
+        for (const fn of listeners[n] || []) fn(evt);
+        return evt;
+      },
+      appendChild(child) {
+        if (child && typeof child === 'object') {
+          child.parentNode = el;
+          child.parentElement = el;
+          el.children.push(child);
+          el.firstChild = el.children[0] || null;
+        }
+        return child;
+      },
+      removeChild(child) {
+        const i = el.children.indexOf(child);
+        if (i >= 0) el.children.splice(i, 1);
+        el.firstChild = el.children[0] || null;
+      },
+      replaceChildren(...nodes) {
+        el.children.length = 0;
+        el.firstChild = null;
+        for (const n of nodes) el.appendChild(n);
+      },
+      getBoundingClientRect() { return { left: 0, top: 0, width: 350, height: 224 }; },
+      getContext(kind) { return id === 'timeseries-canvas' && kind === '2d' ? mockCtx2d : null; },
+    };
+    for (const [k, v] of Object.entries(initAttrs)) el.setAttribute(k, v);
+    if (id) byId.set(id, el);
+    return el;
+  }
+
+  const bodyEl = makeEl('body', 'doc-body');
+  const htmlEl = makeEl('html', 'doc-html', { 'data-theme': 'astral-teal' });
+  htmlEl.appendChild(bodyEl);
+  const HIDDEN_IDS = new Set([
+    'hud-tooltip', 'project-popover', 'timeseries-tooltip', 'kpi-dist-sub',
+    'kpi-ceiling-strip', 'auth-banner', 'coarsen-badge', 'ts-loading-pill', 'ts-reset-filters',
+  ]);
+  const getEl = (id) => {
+    if (!byId.has(id)) {
+      const el = makeEl(id === 'timeseries-canvas' ? 'canvas' : 'div', id, {}, HIDDEN_IDS.has(id) ? ['hidden'] : []);
+      bodyEl.appendChild(el);
+    }
+    return byId.get(id);
+  };
+  for (const m of ['1', '2', '3', '4']) {
+    bodyEl.appendChild(makeEl('button', `btn-mode-${m}`, { 'data-mode': m, 'aria-pressed': m === '1' ? 'true' : 'false' }, m === '1' ? ['mode-btn', 'active'] : ['mode-btn']));
+  }
+  const tsWrap = getEl('ts-canvas-wrap');
+  const tsTip = getEl('timeseries-tooltip');
+  tsWrap.getBoundingClientRect = () => ({ left: 10, top: 600, width: 350, height: 224 });
+  tsTip.getBoundingClientRect = () => ({ width: 240, height: 310 });
+
+  const fiveProjs = Array.from({ length: 5 }, (_, i) => ({
+    projId: `p${i + 1}`, projName: `p${i + 1}`, projLabel: `p${i + 1}`, treeCount: 1, savedTokens: 1000 - i * 100, negativeTokens: 0, netTokens: 1000 - i * 100,
+  }));
+  const mockSnap = {
+    generatedAtMs: TS0 + 180000,
+    meta: {
+      mode: 1, tier: 'verified', cachedWeight: 0.1, firewallZone: 'COLD',
+      liveContextTokens: 8000, mostRecentContextTokens: 8000, mostRecentFirewallZone: 'COLD',
+      maxActiveContextTokens: 8000, liveContextProjName: 'p1',
+      activeConversations: 1, filteredActiveConversations: 1, totalTrees: 5, governedTrees: 5, filteredGovernedTrees: 5,
+    },
+    overall: {
+      treeCount: 5, netSavedTokens: 4000, verifiedTokens: 4000,
+      enforcedDirectTokens: 3000, guidedDirectTokens: 1000, negativeTokens: 0, calibratedTokens: 0,
+      actualTokens: 20000, savingsPct: 16.7, p50Tokens: 800, p90Tokens: 1000,
+    },
+    kpis: {
+      totalSavedTokens: 4000, totalActualTokens: 20000, savingsPct: 16.7,
+      p50Tokens: 800, p90Tokens: 1000, enforcedDirectTokens: 3000, guidedDirectTokens: 1000,
+      calibratedTokens: 0, peakSavedTokens: 2000, ceilingMarginTokens: 120000,
+    },
+    projects: fiveProjs.map((p) => ({
+      projId: p.projId, projName: p.projName, projLabel: p.projLabel, treeCount: 1,
+      netSavedTokens: p.netTokens, verifiedTokens: p.savedTokens, enforcedDirectTokens: p.savedTokens,
+      guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 4000, savingsPct: 16.7,
+      p50Tokens: p.savedTokens, p90Tokens: p.savedTokens,
+    })),
+    mechanisms: [],
+    mechanismsDetailed: [],
+    gateHealth: [],
+  };
+  const mockTs = {
+    startMs: TS0,
+    endMs: TS0 + 120000,
+    effectiveBucketMs: 60000,
+    autoCoarsened: false,
+    summary: {
+      savedTokens: 4000, verifiedTokens: 4000, enforcedDirectTokens: 3000, guidedDirectTokens: 1000,
+      calibratedTokens: 0, negativeTokens: 0, netTokens: 4000, peakSavedTokens: 4000, deltaPeakTokens: 2000,
+    },
+    projects: fiveProjs,
+    buckets: [{
+      tsMs: TS0, savedTokens: 4000, verifiedTokens: 4000, enforcedDirectTokens: 3000, guidedDirectTokens: 1000,
+      calibratedTokens: 0, negativeTokens: 0, netTokens: 4000, peakSavedTokens: 2000, turnCount: 5,
+      byProject: fiveProjs,
+    }],
+  };
+
+  function MockES() { this.readyState = 1; }
+  MockES.prototype.addEventListener = function () {};
+  MockES.prototype.close = function () {};
+
+  const vmTimers = [];
+  const sandbox = {
+    window: {
+      localStorage: { getItem() { return null; }, setItem() {} },
+      matchMedia() { return { matches: false }; },
+      EventSource: MockES,
+      devicePixelRatio: 1,
+      innerWidth: 390,
+      innerHeight: 844,
+      addEventListener(n, fn) { (winListeners[n] ||= []).push(fn); },
+      removeEventListener() {},
+    },
+    location: { search: '', pathname: '/' },
+    history: { replaceState() {} },
+    document: {
+      hidden: false,
+      activeElement: null,
+      documentElement: htmlEl,
+      body: bodyEl,
+      getElementById: getEl,
+      querySelectorAll(sel) { return queryInside(htmlEl, sel); },
+      querySelector(sel) { return queryInside(htmlEl, sel)[0] || null; },
+      createElement(tag) { return makeEl(tag); },
+      createElementNS(_ns, tag) { return makeEl(tag); },
+      createTextNode(s) { return { textContent: s }; },
+      addEventListener() {},
+    },
+    getComputedStyle() { return { getPropertyValue() { return ''; } }; },
+    EventSource: MockES,
+    URLSearchParams,
+    setTimeout(fn) { vmTimers.push(fn); return vmTimers.length; },
+    clearTimeout() {},
+    setInterval() { return 1; },
+    clearInterval() {},
+    fetch(url) {
+      const u = String(url);
+      if (u.startsWith('/api/snapshot')) return Promise.resolve({ status: 200, ok: true, json: async () => mockSnap });
+      if (u.startsWith('/api/timeseries')) return Promise.resolve({ status: 200, ok: true, json: async () => mockTs });
+      return Promise.resolve({
+        status: 200,
+        ok: true,
+        json: async () => ({
+          projects: fiveProjs.map((p) => ({
+            projId: p.projId, projName: p.projName, projLabel: p.projLabel, sources: ['antigravity'], treeCount: 1, matchingTreeCount: 1,
+          })),
+        }),
+      });
+    },
+  };
+
+  vm.runInNewContext(appCode, sandbox);
+  for (let i = 0; i < 6; i++) {
+    while (vmTimers.length > 0) vmTimers.shift()();
+    await new Promise((r) => setImmediate(r));
+  }
+
+  getEl('timeseries-canvas').trigger('keydown', { key: 'ArrowRight' });
+  assert.equal(tsTip.classList.contains('hidden'), false, 'ArrowRight shows #timeseries-tooltip');
+  assert.equal(queryInside(tsTip, '.tt-proj-row').length, 5, '5-project bucket renders 5 .tt-proj-row rows');
+  const tipTop = parseInt(tsTip.style.top, 10);
+  const tipLeft = parseInt(tsTip.style.left, 10);
+  assert.ok(Number.isFinite(tipTop) && tipTop >= 12 && tipTop <= 522, `tooltip top ${tipTop} clamped inside 844px viewport`);
+  assert.ok(Number.isFinite(tipLeft) && tipLeft >= 12 && tipLeft <= 138, `tooltip left ${tipLeft} clamped inside 390px viewport`);
+
+  assert.ok(Array.isArray(winListeners.scroll) && winListeners.scroll.length >= 1, 'window scroll listener registered');
+  for (const fn of winListeners.scroll) fn();
+  assert.equal(tsTip.classList.contains('hidden'), true, 'window scroll hides #timeseries-tooltip');
+});

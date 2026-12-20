@@ -2364,7 +2364,9 @@ if (location.search) history.replaceState(null, '', location.pathname);
   }
 
   function hideTooltip() {
-    els.tsTooltip.classList.add('hidden');
+    if (els.tsTooltip && els.tsTooltip.classList) {
+      els.tsTooltip.classList.add('hidden');
+    }
   }
 
   function showTooltip(idx) {
@@ -2374,7 +2376,11 @@ if (location.search) history.replaceState(null, '', location.pathname);
       return;
     }
     var b = buckets[idx];
-    var wrapRect = els.tsWrap.getBoundingClientRect();
+    var wrapRect = typeof els.tsWrap.getBoundingClientRect === 'function'
+      ? els.tsWrap.getBoundingClientRect()
+      : { left: 0, top: 0, width: 640, height: 240 };
+    var vw = Number(window.innerWidth) || 1280;
+    var vh = Number(window.innerHeight) || 800;
     var slotW = tsPlot.width / Math.max(1, buckets.length);
     var anchorX = tsPlot.left + (idx + 0.5) * slotW;
 
@@ -2489,7 +2495,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
         pHdr.textContent = 'Projects in bucket';
         pSec.appendChild(pHdr);
 
-        var maxShow = Math.min(5, projEntries.length);
+        var maxShow = vh < 420 ? Math.min(3, projEntries.length) : Math.min(5, projEntries.length);
         for (var pi = 0; pi < maxShow; pi++) {
           var pe = projEntries[pi];
           var peName = displayProjName(pe.projId, pe.projName, pe.projLabel);
@@ -2515,12 +2521,12 @@ if (location.search) history.replaceState(null, '', location.pathname);
           pr.appendChild(pv);
           pSec.appendChild(pr);
         }
-        if (projEntries.length > 5) {
+        if (projEntries.length > maxShow) {
           var moreRow = document.createElement('div');
           moreRow.className = 'tt-proj-row';
           var moreLbl = document.createElement('span');
           moreLbl.className = 'tt-key';
-          moreLbl.textContent = '+' + (projEntries.length - 5) + ' more';
+          moreLbl.textContent = '+' + (projEntries.length - maxShow) + ' more';
           moreRow.appendChild(moreLbl);
           pSec.appendChild(moreRow);
         }
@@ -2529,13 +2535,27 @@ if (location.search) history.replaceState(null, '', location.pathname);
     }
 
     els.tsTooltip.classList.remove('hidden');
-    var ttW = els.tsTooltip.offsetWidth || 184;
-    var leftPx = anchorX + 14;
-    if (leftPx + ttW > wrapRect.width - 10) {
-      leftPx = Math.max(10, anchorX - ttW - 14);
+    var tipRect = typeof els.tsTooltip.getBoundingClientRect === 'function'
+      ? els.tsTooltip.getBoundingClientRect()
+      : null;
+    var ttW = (tipRect && Number(tipRect.width)) || Number(els.tsTooltip.offsetWidth) || 220;
+    var ttH = (tipRect && Number(tipRect.height)) || Number(els.tsTooltip.offsetHeight) || 180;
+    var anchorViewX = (Number(wrapRect && wrapRect.left) || 0) + anchorX;
+    var leftPx = anchorViewX + 14;
+    if (leftPx + ttW > vw - 12) {
+      leftPx = anchorViewX - ttW - 14;
     }
-    els.tsTooltip.style.left = Math.round(leftPx) + 'px';
-    els.tsTooltip.style.top = '12px';
+    leftPx = Math.max(12, Math.min(Math.max(12, vw - ttW - 12), leftPx));
+
+    var topPx = (Number(wrapRect && wrapRect.top) || 0) + 12;
+    if (topPx + ttH > vh - 12) {
+      topPx = vh - ttH - 12;
+    }
+    topPx = Math.max(12, Math.min(Math.max(12, vh - ttH - 12), topPx));
+    if (els.tsTooltip.style) {
+      els.tsTooltip.style.left = Math.round(leftPx) + 'px';
+      els.tsTooltip.style.top = Math.round(topPx) + 'px';
+    }
   }
 
   function handleCanvasMove(clientX) {
@@ -3116,7 +3136,14 @@ if (location.search) history.replaceState(null, '', location.pathname);
     document.addEventListener('focusout', function () {
       hideHudTooltip();
     });
-    window.addEventListener('scroll', hideHudTooltip, { passive: true });
+    window.addEventListener('scroll', function () {
+      hideHudTooltip();
+      if (state.hoverIdx !== -1) {
+        state.hoverIdx = -1;
+        drawTimeseries();
+      }
+      hideTooltip();
+    }, { passive: true });
 
     // Timeseries canvas hover interaction
     els.tsCanvas.addEventListener('mousemove', function (ev) {

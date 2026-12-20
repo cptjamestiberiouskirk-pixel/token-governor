@@ -1835,11 +1835,13 @@ body {
 }
 
 .ts-tooltip {
-  position: absolute;
+  position: fixed;
   top: 12px;
   left: 12px;
   min-width: 178px;
   max-width: 268px;
+  max-height: calc(100vh - 24px);
+  overflow: hidden;
   padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid rgba(43, 227, 198, 0.42);
@@ -1848,7 +1850,7 @@ body {
   -webkit-backdrop-filter: blur(12px);
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
   pointer-events: none;
-  z-index: 6;
+  z-index: 55;
   font-variant-numeric: tabular-nums;
 }
 
