@@ -23,6 +23,7 @@ const COORD_MAX_BYTES = 32000;
 const COORD_MAX_SPAN = 600;
 const SUBAGENT_MAX_BYTES = 36000;
 const SUBAGENT_MAX_SPAN = 800;
+const SAFE_TAIL_MAX_BYTES = 16000;
 
 const COORD_SOFT_TOKENS = 80000;
 const COORD_HARD_TOKENS = 135000;
@@ -1297,14 +1298,16 @@ function hashFdSha256(fd, fileSize, fsImpl = fs) {
   return hash.digest('hex');
 }
 
-function countLinesFast(fd, fileSize, fsImpl = fs) {
-  if (fileSize <= 0) return 0;
+function inspectLinesAndTail(fd, fileSize, startLine = 0, fsImpl = fs) {
+  if (fileSize <= 0) return { lineCount: 0, tailLines: 0, tailBytes: 0, exact: true };
   const maxScan = Math.min(fileSize, 32 * 1024 * 1024);
   const chunkSize = Math.min(65536, maxScan);
   const buf = Buffer.allocUnsafe(chunkSize);
   let pos = 0;
   let newlines = 0;
   let lastByte = 0x0a;
+  let tailStartByte = startLine <= 1 ? 0 : fileSize;
+  let tailStartSet = startLine <= 1;
 
   while (pos < maxScan) {
     const toRead = Math.min(chunkSize, maxScan - pos);
@@ -1316,17 +1319,28 @@ function countLinesFast(fd, fileSize, fsImpl = fs) {
       const found = slice.indexOf(0x0a, idx);
       if (found < 0) break;
       newlines++;
+      if (!tailStartSet && newlines === startLine - 1) {
+        tailStartByte = pos + found + 1;
+        tailStartSet = true;
+      }
       idx = found + 1;
     }
     lastByte = slice[got - 1];
     pos += got;
   }
 
-  let lines = lastByte === 0x0a ? newlines : newlines + 1;
+  let lineCount = lastByte === 0x0a ? newlines : newlines + 1;
   if (fileSize > maxScan && pos > 0) {
-    lines = Math.max(lines, Math.round((lines / pos) * fileSize));
+    lineCount = Math.max(lineCount, Math.round((lineCount / pos) * fileSize));
   }
-  return lines;
+  const exact = fileSize <= maxScan && pos === fileSize;
+  const tailBytes = Math.max(0, fileSize - tailStartByte);
+  const tailLines = startLine <= 1 ? lineCount : Math.max(0, lineCount - startLine + 1);
+  return { lineCount, tailLines, tailBytes, exact };
+}
+
+function countLinesFast(fd, fileSize, fsImpl = fs) {
+  return inspectLinesAndTail(fd, fileSize, 0, fsImpl).lineCount;
 }
 
 // Composite 40-hex read key: <fileId:12><shaId:12><tupleId:16> (160 bits total).
@@ -1436,6 +1450,7 @@ function handlePreRead(payload, deps = {}) {
     // Check range gate readiness before taking lock so line counting never holds the state lock.
     let rangeDeniedReason = '';
     if (!isBinary && opened.size > maxBytes) {
+      const byteOffValid = !byteOff.present || (byteOff.valid && byteOff.value >= 0);
       const validBounds =
         start.present &&
         end.present &&
@@ -1444,15 +1459,31 @@ function handlePreRead(payload, deps = {}) {
         start.value >= 1 &&
         end.value >= start.value &&
         end.value - start.value + 1 <= maxSpan &&
-        (!byteOff.present || (byteOff.valid && byteOff.value >= 0));
+        byteOffValid;
 
       if (!validBounds) {
-        const lineCount = countLinesFast(opened.fd, opened.size, fsImpl);
-        deniedLineCount = lineCount;
-        rangeDeniedReason =
-          `${baseName} is ${opened.size} bytes (${lineCount} lines). ` +
-          `Pass both StartLine and EndLine (max ${maxSpan}-line span, e.g. StartLine: 1, EndLine: ${maxSpan}) ` +
-          `for targeted sections, run a scratch search script, or delegate full-file analysis to lean-auditor / lean-worker.`;
+        const stats = inspectLinesAndTail(
+          opened.fd,
+          opened.size,
+          start.present && start.valid ? start.value : 0,
+          fsImpl
+        );
+        const safeSmallTail =
+          start.present &&
+          start.valid &&
+          start.value > 1 &&
+          !end.present &&
+          byteOffValid &&
+          stats.exact &&
+          stats.tailLines <= maxSpan &&
+          stats.tailBytes <= SAFE_TAIL_MAX_BYTES;
+        if (!safeSmallTail) {
+          deniedLineCount = stats.lineCount;
+          rangeDeniedReason =
+            `${baseName} is ${opened.size} bytes (${stats.lineCount} lines). ` +
+            `Pass both StartLine and EndLine (max ${maxSpan}-line span, e.g. StartLine: 1, EndLine: ${maxSpan}) ` +
+            `for targeted sections, run a scratch search script, or delegate full-file analysis to lean-auditor / lean-worker.`;
+        }
       }
     }
 

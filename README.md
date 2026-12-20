@@ -7,7 +7,7 @@
 **A plugin for Google Antigravity (`agy`) and Anthropic Claude Code (`claude`, code editor / IDE extensions, and the Claude Desktop "Code" tab) that reduces AI input token use on Windows, macOS, and Linux. It requires the AI agent to read large text files in line ranges, skips repeat reads of unchanged files using SHA-256 hashes, shows one-time reminders when a session grows large, and includes two helper agents that load only built-in tools, while keeping your chosen AI model and all normal permission prompts.**
 
 [![Tests](https://github.com/cptjamestiberiouskirk-pixel/token-governor/actions/workflows/tests.yml/badge.svg)](https://github.com/cptjamestiberiouskirk-pixel/token-governor/actions/workflows/tests.yml)
-[![Release v0.3.2](docs/badges/release-v0.3.2.svg)](https://github.com/cptjamestiberiouskirk-pixel/token-governor/releases)
+[![Release v0.3.3](docs/badges/release-v0.3.3.svg)](https://github.com/cptjamestiberiouskirk-pixel/token-governor/releases)
 [![License: MIT](docs/badges/license-mit.svg)](LICENSE)
 [![Node.js >=22](docs/badges/node-22.svg)](#what-you-need-before-you-start)
 [![Antigravity Plugin](docs/badges/agent-antigravity.svg)](plugins/token-governor/README.md)
@@ -19,7 +19,7 @@
 </div>
 
 <div align="center">
-  <img src="docs/hero-demo.svg" alt="Animated terminal walkthrough of Token Governor 0.3.2 in Antigravity and Claude Code: blocking an unbounded read of a 68 KB text file, allowing a 600-line range and saving its SHA-256 hash, skipping a repeat read of those unchanged lines, showing a one-time reminder past 80,000 tokens, and running install.ps1 -Check" width="880">
+  <img src="docs/hero-demo.svg" alt="Animated terminal walkthrough of Token Governor 0.3.3 in Antigravity and Claude Code: blocking an unbounded read of a 68 KB text file, allowing a 600-line range and saving its SHA-256 hash, skipping a repeat read of those unchanged lines, showing a one-time reminder past 80,000 tokens, and running install.ps1 -Check" width="880">
   <p><em>Reading a large text file in 600-line ranges, skipping a repeat read of unchanged lines, showing a one-time reminder past 80,000 tokens, and running the verification script.</em></p>
 </div>
 
@@ -36,7 +36,7 @@ In long sessions, four common agent habits waste large numbers of input tokens:
 3. **Re-reading files after a helper finishes:** Starting a separate helper session to edit or inspect several files, then opening all of those same files again in the main session.
 4. **Loading unused tool lists into helper sessions:** Starting helper sessions that load long tool descriptions for every extra connected server (such as browser, 3D, or database add-ons) when the helper only needs basic file and command tools.
 
-Written prompt rules alone ("please only read the lines you need") stop being followed consistently as a conversation gets longer. Token Governor backs up short routing instructions with automatic event scripts (called **hooks**) and two built-in-only helper agents (`lean-worker` and `lean-auditor`) for **both** Google Antigravity (`plugins/token-governor/`) and **Anthropic Claude Code + Claude Desktop's "Code" tab** (`plugins/token-governor-claude/` and `.claude-plugin/marketplace.json`). Both hook bundles run in under `120` milliseconds per hook call using built-in Node.js modules only, with zero external `npm` packages, zero background daemons, and zero network calls. Both bundles keep your selected AI model, keep every built-in permission prompt, and work alongside `trailmark`. Version `0.3.2` also adds fail-open local telemetry (opt-out anytime via `TOKEN_GOVERNOR_TELEMETRY=0`) and an optional local live savings dashboard (`pwsh -NoProfile -File ./dashboard.ps1`) bound strictly to `127.0.0.1` with zero MCP tool-schema overhead.
+Written prompt rules alone ("please only read the lines you need") stop being followed consistently as a conversation gets longer. Token Governor backs up short routing instructions with automatic event scripts (called **hooks**) and two built-in-only helper agents (`lean-worker` and `lean-auditor`) for **both** Google Antigravity (`plugins/token-governor/`) and **Anthropic Claude Code + Claude Desktop's "Code" tab** (`plugins/token-governor-claude/` and `.claude-plugin/marketplace.json`). Both hook bundles run in under `120` milliseconds per hook call using built-in Node.js modules only, with zero external `npm` packages, zero background daemons, and zero network calls. Both bundles keep your selected AI model, keep every built-in permission prompt, and work alongside `trailmark`. Version `0.3.3` also adds fail-open local telemetry (opt-out anytime via `TOKEN_GOVERNOR_TELEMETRY=0`) and an optional local live savings dashboard (`pwsh -NoProfile -File ./dashboard.ps1`) bound strictly to `127.0.0.1` with zero MCP tool-schema overhead.
 
 ## Words used in this README
 
@@ -73,7 +73,7 @@ Written prompt rules alone ("please only read the lines you need") stop being fo
 
 | Situation | Without Token Governor | With Token Governor |
 |---|---|---|
-| **Opening a large text file** | A single file-read call can pull hundreds or thousands of lines into the session when the agent only needed one function. | Text files over `32,000` bytes in the main session must request a line range of at most `600` lines (`36,000` bytes and `800` lines in helper sessions). |
+| **Opening a large text file** | A single file-read call can pull hundreds or thousands of lines into the session when the agent only needed one function. | Text files over `32,000` bytes in the main session must request a line range of at most `600` lines (`36,000` bytes and `800` lines in helper sessions), except safe small-tail reads starting after line `1` with no end bound when the remaining tail is at most `16,000` bytes and within the line limit. |
 | **Reading the same unchanged file twice** | The agent can open the exact same lines again a few turns later, adding a second copy of identical text to the session. | Calculates a SHA-256 hash of regular files up to `5 MB`; if the file and requested line range have not changed on disk, blocks the repeat read and points to the earlier read. |
 | **Editing a file and reading it again** | Simple caches can serve stale text or block valid re-reads after an edit. | Changing even one character changes the file's SHA-256 hash, clears older saved hashes for that file, and allows reading the updated file right away. |
 | **Files outside your project or behind shortcut links** | A hook that blindly returned `"allow"` on every path would skip built-in approval prompts. | Never skips built-in permission prompts: Antigravity gets `"allow"` only on plain single-link files inside your open project with no shortcut links, and `"ask"` everywhere else; Claude Code hooks never output `"permissionDecision": "allow"`, so Claude Code's built-in `allow`, `ask`, and `deny` rules always decide. |
@@ -103,8 +103,8 @@ During a coding session in Antigravity or Claude Code, Token Governor runs at fo
 </div>
 
 - **Separate limits for the main session and helper sessions:**
-  - **Main session (`32,000` bytes / `600` lines):** Text files up to `32,000` bytes open in one call. Larger text files must request a range of at most `600` lines (`StartLine` and `EndLine` on `read_file` or `view_file` in Antigravity; `offset` and `limit` on `Read` in Claude Code, where `offset: 0`, `offset: 1`, and omitted `offset` all start at line `1`, and negative `offset` values are rejected).
-  - **Helper sessions (`36,000` bytes / `800` lines):** Hands-on editing and audit subagents allow text files up to `36,000` bytes in full, or ranges up to `800` lines on larger text files.
+  - **Main session (`32,000` bytes / `600` lines):** Text files up to `32,000` bytes open in one call. Larger text files must request a range of at most `600` lines (`StartLine` and `EndLine` on `read_file` or `view_file` in Antigravity; `offset` and `limit` on `Read` in Claude Code, where `offset: 0`, `offset: 1`, and omitted `offset` all start at line `1`, and negative `offset` values are rejected), except safe small-tail reads starting after line `1` with no end bound (`EndLine` / `limit` omitted) when the remaining tail to EOF is both `<= 16,000` bytes and `<= 600` lines (and exact within the `32 MB` scan cap).
+  - **Helper sessions (`36,000` bytes / `800` lines):** Hands-on editing and audit subagents allow text files up to `36,000` bytes in full, or ranges up to `800` lines on larger text files (plus safe small-tail reads starting after line `1` with no end bound when the remaining tail to EOF is `<= 16,000` bytes and `<= 800` lines).
   - **How main vs helper is detected:** Antigravity reads the start of `transcript_full.jsonl` (up to `512 KB` in `64 KB` chunks): a transcript starting with your typed message (`"source": "USER_EXPLICIT"`) is the main session, while one starting directly with an agent step (`"type": "PLANNER_RESPONSE"`) is a helper. Claude Code checks whether `agent_id` is present on the hook JSON input.
 - **Images, PDFs, and binary files open without line limits; `.svg` files use line ranges:** Both hosts skip the line-range rule for images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.ico`), PDFs (`.pdf`), audio and video (`.mp3`, `.wav`, `.ogg`, `.flac`, `.mp4`, `.webm`, `.mov`), compressed archives (`.zip`, `.gz`, `.7z`), fonts (`.woff`, `.woff2`, `.ttf`, `.otf`), executables (`.exe`, `.dll`), and any file containing a zero byte (`0x00`) in its first `8 KB` (such as compiled binaries and `.wasm` WebAssembly files); Claude Code also exempts `.tar`, `.eot`, `.wasm`, `.so`, and `.dylib` by file extension. Because `.svg` files are plain XML text that can contain thousands of lines, `.svg` files over the byte limit still require a line range.
 - **Permission prompts are never weakened:**
@@ -161,7 +161,7 @@ During a coding session in Antigravity or Claude Code, Token Governor runs at fo
 
 ## Live real-time dashboard
 
-Token Governor `v0.3.2` includes an optional, zero-dependency local web dashboard (`dashboard/` + `dashboard.ps1`) that indexes both Google Antigravity (`~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain`) and Anthropic Claude Code (`~/.claude/projects/<project>/<sessionId>.jsonl` plus `subagents/agent-<id>.jsonl`) session transcripts alongside local telemetry to show live token savings in your browser. Workspaces shared across both hosts are merged into one project view (normalizing Claude Code `.claude/worktrees/*` paths back to their parent repository), while `claude`, `ide`, and `cli` step-1 helper baselines stay isolated. It is not an MCP server (so it adds **zero MCP tool-schema overhead** to your chats), installs zero `npm` packages, makes zero outbound network calls, and binds strictly to loopback `127.0.0.1`.
+Token Governor `v0.3.3` includes an optional, zero-dependency local web dashboard (`dashboard/` + `dashboard.ps1`) that indexes both Google Antigravity (`~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain`) and Anthropic Claude Code (`~/.claude/projects/<project>/<sessionId>.jsonl` plus `subagents/agent-<id>.jsonl`) session transcripts alongside local telemetry to show live token savings in your browser. Workspaces shared across both hosts are merged into one project view (normalizing Claude Code `.claude/worktrees/*` paths back to their parent repository), while `claude`, `ide`, and `cli` step-1 helper baselines stay isolated. It is not an MCP server (so it adds **zero MCP tool-schema overhead** to your chats), installs zero `npm` packages, makes zero outbound network calls, and binds strictly to loopback `127.0.0.1`.
 
 ### Starting the dashboard
 
@@ -284,7 +284,7 @@ Choose any one of the three methods below:
      claude plugin marketplace add cptjamestiberiouskirk-pixel/token-governor
      claude plugin install token-governor@token-governor
      ```
-  2. Verify the installed plugin and version (`0.3.2`):
+  2. Verify the installed plugin and version (`0.3.3`):
      ```sh
      claude plugin list
      ```
@@ -308,7 +308,7 @@ Choose any one of the three methods below:
 
 ### 3. Cross-Platform PowerShell 7 (`install.ps1`)
 
-With PowerShell 7 (`pwsh`) on Windows, macOS, or Linux, `install.ps1` runs every verification check (pure ASCII bytes, strict `CRLF` line endings on all repo `*.ps1` scripts including `install.ps1` and `dashboard.ps1`, all `141` automated tests across Antigravity, Claude Code, and the local dashboard, and strict CLI validation) before installing, updating, or uninstalling either host bundle:
+With PowerShell 7 (`pwsh`) on Windows, macOS, or Linux, `install.ps1` runs every verification check (pure ASCII bytes, strict `CRLF` line endings on all repo `*.ps1` scripts including `install.ps1` and `dashboard.ps1`, all `143` automated tests across Antigravity, Claude Code, and the local dashboard, and strict CLI validation) before installing, updating, or uninstalling either host bundle:
 
 ```powershell
 # Install or update the Antigravity bundle (works even while Antigravity is open on Windows)
@@ -382,7 +382,7 @@ The repository is organized with shared tests, documentation diagrams, the optio
 ```text
 token-governor/
 |-- .claude-plugin/
-|   +-- marketplace.json                     # Root Claude Code marketplace catalog (v0.3.2)
+|   +-- marketplace.json                     # Root Claude Code marketplace catalog (v0.3.3)
 |-- .github/
 |   |-- dependabot.yml                       # Monthly update checks for GitHub Actions
 |   +-- workflows/
@@ -412,14 +412,14 @@ token-governor/
 |       |-- license-mit.svg                  # MIT license header badge
 |       |-- node-22.svg                      # Node.js >= 22 header badge
 |       |-- pwsh-7.svg                       # PowerShell 7 header badge
-|       +-- release-v0.3.2.svg               # Release v0.3.2 header badge
+|       +-- release-v0.3.3.svg               # Release v0.3.3 header badge
 |-- tests/
-|   |-- token-governor.test.js               # 23 Antigravity hook, telemetry & concurrency tests
-|   |-- token-governor-claude.test.js        # 35 Claude Code hook, telemetry, CLI & concurrency tests
+|   |-- token-governor.test.js               # 24 Antigravity hook, telemetry & concurrency tests
+|   |-- token-governor-claude.test.js        # 36 Claude Code hook, telemetry, CLI & concurrency tests
 |   +-- dashboard.test.js                    # 83 dashboard engine, dual-host indexer, SSE & UI tests
 +-- plugins/
     |-- token-governor/                      # Runtime bundle installed into Google Antigravity
-    |   |-- plugin.json                      # Antigravity plugin manifest (v0.3.2)
+    |   |-- plugin.json                      # Antigravity plugin manifest (v0.3.3)
     |   |-- hooks.json                       # Connects PreToolUse, PostToolUse, PreInvocation
     |   |-- README.md                        # Antigravity bundle reference
     |   |-- assets/
@@ -433,7 +433,7 @@ token-governor/
     |       +-- token-governor.js            # Antigravity hook script (< 120 ms) + local telemetry
     +-- token-governor-claude/               # Runtime bundle installed into Claude Code
         |-- .claude-plugin/
-        |   +-- plugin.json                  # Claude Code plugin manifest (v0.3.2)
+        |   +-- plugin.json                  # Claude Code plugin manifest (v0.3.3)
         |-- hooks/
         |   +-- hooks.json                   # Connects the 6 Claude Code lifecycle hooks
         |-- agents/
@@ -447,7 +447,7 @@ token-governor/
 
 ## Working on this repository
 
-Run all `141` automated tests (`23` Antigravity tests + `35` Claude Code tests + `83` dashboard tests) on Windows, macOS, or Linux using Node.js 22 or newer:
+Run all `143` automated tests (`24` Antigravity tests + `36` Claude Code tests + `83` dashboard tests) on Windows, macOS, or Linux using Node.js 22 or newer:
 
 ```sh
 node --test ./tests/token-governor.test.js ./tests/token-governor-claude.test.js ./tests/dashboard.test.js
@@ -466,7 +466,7 @@ pwsh -NoProfile -File ./install.ps1 -Check -SkipAgy
 pwsh -NoProfile -File ./dashboard.ps1 -Check
 ```
 
-On GitHub, `.github/workflows/tests.yml` runs on every pull request and push to `main` across **Ubuntu Linux** and **Windows** on **Node.js 22, 24, and 26**, verifying pure ASCII bytes, strict `CRLF` on all `*.ps1` files and `LF` on `*.sh` files, all `141` automated tests (including `tests/token-governor.test.js`, which checks zero personal machine paths across non-ignored repository files), `dashboard.ps1 -Check` (dashboard ASCII, `dashboard.ps1` strict `CRLF`, JS syntax, and CSP checks), and `install.ps1 -Check -SkipAgy`.
+On GitHub, `.github/workflows/tests.yml` runs on every pull request and push to `main` across **Ubuntu Linux** and **Windows** on **Node.js 22, 24, and 26**, verifying pure ASCII bytes, strict `CRLF` on all `*.ps1` files and `LF` on `*.sh` files, all `143` automated tests (including `tests/token-governor.test.js`, which checks zero personal machine paths across non-ignored repository files), `dashboard.ps1 -Check` (dashboard ASCII, `dashboard.ps1` strict `CRLF`, JS syntax, and CSP checks), and `install.ps1 -Check -SkipAgy`.
 
 ## Troubleshooting
 
