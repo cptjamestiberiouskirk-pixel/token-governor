@@ -1714,6 +1714,21 @@ function analyzeTree(tree, convs, opts = {}) {
     turns.push({ convId: c.convId, turnIdx: t.idx, tsMs: t.tsMs, input: t.input, cacheRead: t.cacheRead, output: t.output, ctx: t.ctx, isRoot: c.convId === tree.rootId });
   }
   const ts = turns.map((t) => t.tsMs).filter(Number.isFinite);
+  const turnTsByConvTurn = new Map();
+  for (const u of turns) {
+    if (Number.isFinite(u.tsMs)) turnTsByConvTurn.set(`${u.convId}#${u.turnIdx}`, u.tsMs);
+  }
+  const transcriptReadTsMs = [];
+  for (const c of nodes) {
+    if (!Array.isArray(c.reads)) continue;
+    for (const r of c.reads) {
+      const rTs = Number.isFinite(r && r.tsMs)
+        ? r.tsMs
+        : turnTsByConvTurn.get(`${c.convId}#${r && r.turnIdx}`);
+      if (Number.isFinite(rTs)) transcriptReadTsMs.push(rTs);
+    }
+  }
+  transcriptReadTsMs.sort((a, b) => a - b);
   const transcriptReadCount = nodes.reduce((s, c) => s + (Array.isArray(c.reads) ? c.reads.length : 0), 0);
   const totalUncachedInput = turns.reduce((s, t) => s + t.input, 0);
   const totalCachedInput = turns.reduce((s, t) => s + t.cacheRead, 0);
@@ -1726,6 +1741,7 @@ function analyzeTree(tree, convs, opts = {}) {
     turnCount: turns.length,
     rootTurnCount: root ? root.turns.length : 0,
     transcriptReadCount,
+    transcriptReadTsMs,
     startMs: ts.length ? Math.min(...ts) : NaN,
     endMs: ts.length ? Math.max(...ts) : NaN,
     peakCtx: turns.reduce((m, t) => Math.max(m, t.ctx), 0),
@@ -1826,18 +1842,38 @@ function activeAvoidedByTurn(events) {
   return m;
 }
 
-function peakForTree(turns, events) {
+function peakDetailsForTree(turns, events) {
   const A = activeAvoidedByTurn(events);
   let actual = 0;
+  let actualTsMs = NaN;
   let cf = 0;
+  let cfTsMs = NaN;
   let coordPeak = 0;
   for (const u of turns) {
     const a = Math.max(0, A.get(u.convId + '#' + u.turnIdx) || 0);
-    actual = Math.max(actual, u.ctx);
-    cf = Math.max(cf, u.ctx + a);
+    const turnCf = u.ctx + a;
+    if (u.ctx > actual) {
+      actual = u.ctx;
+      if (Number.isFinite(u.tsMs)) actualTsMs = u.tsMs;
+    } else if (!Number.isFinite(actualTsMs) && u.ctx === actual && Number.isFinite(u.tsMs)) {
+      actualTsMs = u.tsMs;
+    }
+    if (turnCf > cf) {
+      cf = turnCf;
+      if (Number.isFinite(u.tsMs)) cfTsMs = u.tsMs;
+    } else if (!Number.isFinite(cfTsMs) && turnCf === cf && Number.isFinite(u.tsMs)) {
+      cfTsMs = u.tsMs;
+    }
     if (u.isRoot) coordPeak = Math.max(coordPeak, u.ctx);
   }
-  return { deltaPeak: Math.max(0, cf - actual), cfPeak: cf, actualPeak: actual, coordPeak };
+  const deltaPeak = Math.max(0, cf - actual);
+  const peakTsMs = Number.isFinite(cfTsMs) ? cfTsMs : (Number.isFinite(actualTsMs) ? actualTsMs : NaN);
+  return { deltaPeak, cfPeak: cf, actualPeak: actual, coordPeak, peakTsMs };
+}
+
+function peakForTree(turns, events) {
+  const d = peakDetailsForTree(turns, events);
+  return { deltaPeak: d.deltaPeak, cfPeak: d.cfPeak, actualPeak: d.actualPeak, coordPeak: d.coordPeak };
 }
 
 // Aggregate Chart 1 for a filtered set. mode in 1..4.
@@ -1863,7 +1899,23 @@ function aggregate(filtered, mode, opts = {}) {
     for (const e of f.events) saved += savedValue(e, mode, cw);
     for (const u of f.turns) actual += actualValue(u, mode, cw);
     if (opts.includeTier2) tier2 += tier2ForFiltered(f, mode, cw);
-    if (f.tree.turn1Ctx > 0) floor = Math.min(floor, f.tree.turn1Ctx);
+    if (mode === 3) {
+      if (f.tree.turn1Ctx > 0) floor = Math.min(floor, f.tree.turn1Ctx);
+    } else if (mode === 1 || mode === 2) {
+      const treeTurns = Array.isArray(f.tree && f.tree.turns) ? f.tree.turns : [];
+      let t1 = null;
+      for (const u of treeTurns) {
+        if (u && u.isRoot && (!t1 || num(u.turnIdx, Infinity) < num(t1.turnIdx, Infinity))) t1 = u;
+      }
+      if (!t1 && treeTurns.length > 0) t1 = treeTurns[0];
+      if (!t1 && Array.isArray(f.turns) && f.turns.length > 0) t1 = f.turns[0];
+      if (t1) {
+        const t1Floor = actualValue(t1, mode, cw);
+        if (t1Floor > 0) floor = Math.min(floor, t1Floor);
+      } else if (f.tree && f.tree.turn1Ctx > 0 && mode === 1) {
+        floor = Math.min(floor, f.tree.turn1Ctx * cw);
+      }
+    }
   }
   const net = saved + tier2;
   const minFloor = Number.isFinite(opts.minTurn1Floor) ? opts.minTurn1Floor : (Number.isFinite(floor) ? floor : 0);
@@ -1988,6 +2040,7 @@ module.exports = {
   savedValue,
   actualValue,
   guardedRate,
+  peakDetailsForTree,
   peakForTree,
   aggregate,
   bucketTimeseries,

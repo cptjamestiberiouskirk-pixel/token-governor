@@ -221,13 +221,328 @@ function treeHasReads(tree, convById) {
   return Array.isArray(tree && tree.events) && tree.events.some(isReadTierEvent);
 }
 
+function isGuidedEvent(e) {
+  return Boolean(e && e.tier === '1b' && !e.enforced);
+}
+
+function applyTierToFiltered(filtered, tier) {
+  if (tier !== 'causal') return filtered;
+  return filtered.map((f) => ({
+    tree: f.tree,
+    turns: f.turns,
+    events: Array.isArray(f.events) ? f.events.filter((e) => !isGuidedEvent(e)) : [],
+  }));
+}
+
+function resolveTreeSource(tree, convById) {
+  if (tree && (tree.source === 'claude' || tree.source === 'antigravity')) {
+    return tree.source;
+  }
+  if (convById && tree) {
+    const rootConv = tree.rootId ? convById.get(tree.rootId) : null;
+    if (rootConv && typeof rootConv.env === 'string' && rootConv.env) {
+      return rootConv.env === 'claude' ? 'claude' : 'antigravity';
+    }
+    for (const id of Array.isArray(tree.members) ? tree.members : []) {
+      const mc = convById.get(id);
+      if (mc && typeof mc.env === 'string' && mc.env) {
+        return mc.env === 'claude' ? 'claude' : 'antigravity';
+      }
+    }
+  }
+  return 'antigravity';
+}
+
+function scopeTreesByProjectsAndSource(allTrees, convById, params) {
+  const projSet = params && Array.isArray(params.projects) && params.projects.length
+    ? new Set(params.projects)
+    : null;
+  const wantSource = params && (params.source === 'antigravity' || params.source === 'claude')
+    ? params.source
+    : 'all';
+  if (!projSet && wantSource === 'all') return allTrees;
+  return allTrees.filter((t) => {
+    if (projSet) {
+      const pid = safeProjId(t && t.project && t.project.projId);
+      if (!projSet.has(pid)) return false;
+    }
+    if (wantSource !== 'all') {
+      if (resolveTreeSource(t, convById) !== wantSource) return false;
+    }
+    return true;
+  });
+}
+
+function formatProjLabel(projName, suffix) {
+  if (!suffix) return safeProjName(projName);
+  const maxBase = Math.max(1, 80 - suffix.length);
+  const base = projName.length > maxBase ? projName.slice(0, maxBase).trimEnd() : projName;
+  const candidate = (base + suffix).slice(0, 80);
+  const safe = safeProjName(candidate);
+  return safe === engine.UNASSIGNED.projName && projName !== engine.UNASSIGNED.projName
+    ? safeProjName(projName)
+    : safe;
+}
+
+function buildProjectMetaMap(allTrees, convById) {
+  const raw = new Map();
+  for (const t of Array.isArray(allTrees) ? allTrees : []) {
+    const projId = safeProjId(t && t.project && t.project.projId);
+    const projName = safeProjName(t && t.project && t.project.projName);
+    const src = resolveTreeSource(t, convById);
+    const rawHint = (t && typeof t.projParentHint === 'string') ? t.projParentHint.trim() : '';
+    const cleanHint = (rawHint && rawHint !== '.' && rawHint !== '..' && !/[\\:/]|[\x00-\x1f]/.test(rawHint))
+      ? rawHint.slice(0, 24)
+      : '';
+    let entry = raw.get(projId);
+    if (!entry) {
+      entry = { projId, projName, parentHint: cleanHint, sourcesSet: new Set([src]) };
+      raw.set(projId, entry);
+    } else {
+      entry.sourcesSet.add(src);
+      if (!entry.parentHint && cleanHint) entry.parentHint = cleanHint;
+    }
+  }
+
+  const byName = new Map();
+  for (const entry of raw.values()) {
+    entry.sources = ['antigravity', 'claude'].filter((s) => entry.sourcesSet.has(s));
+    if (entry.sources.length === 0) entry.sources.push('antigravity');
+    if (entry.projId === engine.UNASSIGNED.projId || entry.projName === engine.UNASSIGNED.projName) {
+      entry.projLabel = entry.projName;
+      continue;
+    }
+    if (!byName.has(entry.projName)) byName.set(entry.projName, []);
+    byName.get(entry.projName).push(entry);
+  }
+
+  for (const group of byName.values()) {
+    if (group.length <= 1) {
+      if (group[0]) group[0].projLabel = group[0].projName;
+      continue;
+    }
+    const hintCounts = new Map();
+    for (const e of group) {
+      if (e.parentHint) hintCounts.set(e.parentHint, (hintCounts.get(e.parentHint) || 0) + 1);
+    }
+    for (const e of group) {
+      if (e.parentHint && hintCounts.get(e.parentHint) === 1) {
+        e.projLabel = formatProjLabel(e.projName, ' (' + e.parentHint + ')');
+        continue;
+      }
+      if (e.sources.length === 1) {
+        const sole = e.sources[0];
+        const disjoint = group.every((other) => other === e || !other.sources.includes(sole));
+        if (disjoint) {
+          const hostLabel = sole === 'claude' ? 'Claude' : 'Antigravity';
+          e.projLabel = formatProjLabel(e.projName, ' (' + hostLabel + ')');
+          continue;
+        }
+      }
+      if (e.parentHint) {
+        e.projLabel = formatProjLabel(e.projName, ' (' + e.parentHint + ' #' + e.projId.slice(0, 4) + ')');
+      } else {
+        e.projLabel = formatProjLabel(e.projName, ' (#' + e.projId.slice(0, 6) + ')');
+      }
+    }
+    const labelCounts = new Map();
+    for (const e of group) labelCounts.set(e.projLabel, (labelCounts.get(e.projLabel) || 0) + 1);
+    for (const e of group) {
+      if (labelCounts.get(e.projLabel) > 1) {
+        e.projLabel = formatProjLabel(e.projName, ' (#' + e.projId.slice(0, 6) + ')');
+      }
+    }
+  }
+
+  const out = new Map();
+  for (const [pid, entry] of raw.entries()) {
+    out.set(pid, {
+      projId: entry.projId,
+      projName: entry.projName,
+      projLabel: entry.projLabel || entry.projName,
+      sources: entry.sources,
+    });
+  }
+  return out;
+}
+
+const indexerMetaCache = new WeakMap();
+
+function getIndexerDerived(indexer) {
+  const allTrees = indexer.getTrees();
+  const ver = typeof indexer.getVersion === 'function' ? indexer.getVersion() : null;
+  const canCache = Boolean(indexer && (typeof indexer === 'object' || typeof indexer === 'function'));
+  if (canCache) {
+    const cached = indexerMetaCache.get(indexer);
+    if (cached && cached.version === ver && cached.allTrees === allTrees) {
+      return cached;
+    }
+  }
+  const convList = typeof indexer.listConversations === 'function' ? indexer.listConversations() : [];
+  const convById = new Map();
+  for (const c of convList) convById.set(c.convId, c);
+  const projMetaMap = buildProjectMetaMap(allTrees, convById);
+  const globalGovernedTrees = allTrees.reduce((s, t) => s + (t && t.isGoverned ? 1 : 0), 0);
+  const entry = {
+    version: ver,
+    allTrees,
+    convList,
+    convById,
+    projMetaMap,
+    globalGovernedTrees,
+  };
+  if (canCache) indexerMetaCache.set(indexer, entry);
+  return entry;
+}
+
+const peakCacheByIndexer = new WeakMap();
+
+function getPeakCacheBucket(indexer) {
+  if (!indexer || (typeof indexer !== 'object' && typeof indexer !== 'function')) {
+    return null;
+  }
+  const ver = typeof indexer.getVersion === 'function' ? indexer.getVersion() : null;
+  let bucket = peakCacheByIndexer.get(indexer);
+  if (!bucket || bucket.version !== ver || bucket.map.size > 16384 || bucket.splitMap.size > 16384) {
+    bucket = { version: ver, map: new Map(), splitMap: new Map() };
+    peakCacheByIndexer.set(indexer, bucket);
+  }
+  return bucket;
+}
+
+function buildPeakBaseKey(f, turns, events, startMs, endMs, isBoundedWindow) {
+  const tree = f && f.tree;
+  const rootId = tree && tree.rootId ? tree.rootId : '';
+  const treeTurns = Array.isArray(tree && tree.turns) ? tree.turns : null;
+  const fullTurns = !!(treeTurns && turns.length === treeTurns.length);
+  const treeEvents = Array.isArray(tree && tree.events) ? tree.events : null;
+  const fullEvents = !!(treeEvents && events.length === treeEvents.length);
+  const whollyInWindow = fullTurns && fullEvents && (
+    !isBoundedWindow ||
+    (Number.isFinite(tree.startMs) && Number.isFinite(tree.endMs) && tree.startMs >= startMs && tree.endMs <= endMs)
+  );
+  if (whollyInWindow) return 'full|' + rootId;
+  return 'clip|' + rootId + '|' + startMs + '|' + endMs + '|' + turns.length + '|' + events.length;
+}
+
+function getPeakDetails(indexer, f, startMs, endMs, excludeGuided, isBoundedWindow, bucketArg, baseKeyArg) {
+  const turns = Array.isArray(f && f.turns) ? f.turns : [];
+  const events = Array.isArray(f && f.events) ? f.events : [];
+  const compute = () => {
+    const evs = (excludeGuided && events.some(isGuidedEvent))
+      ? events.filter((e) => !isGuidedEvent(e))
+      : events;
+    return engine.peakDetailsForTree(turns, evs);
+  };
+  const bucket = bucketArg !== undefined ? bucketArg : getPeakCacheBucket(indexer);
+  if (!bucket) return compute();
+  const baseKey = baseKeyArg || buildPeakBaseKey(f, turns, events, startMs, endMs, isBoundedWindow);
+  const key = baseKey + '|' + (excludeGuided ? 'c' : 'v');
+  if (bucket.map.has(key)) return bucket.map.get(key);
+  const val = compute();
+  bucket.map.set(key, val);
+  return val;
+}
+
+function getMode4SplitForTree(indexer, f, startMs, endMs, tier, isBoundedWindow) {
+  const excludeGuided = tier === 'causal';
+  const turns = Array.isArray(f && f.turns) ? f.turns : [];
+  const events = Array.isArray(f && f.events) ? f.events : [];
+  const bucket = getPeakCacheBucket(indexer);
+  let baseKey = '';
+  let splitKey = '';
+  if (bucket) {
+    baseKey = buildPeakBaseKey(f, turns, events, startMs, endMs, isBoundedWindow);
+    splitKey = 's|' + (excludeGuided ? 'c' : 'v') + '|' + baseKey;
+    if (bucket.splitMap.has(splitKey)) return bucket.splitMap.get(splitKey);
+  }
+  const full = getPeakDetails(indexer, f, startMs, endMs, excludeGuided, isBoundedWindow, bucket, baseKey);
+  let result;
+  if (excludeGuided || !events.some(isGuidedEvent)) {
+    result = { full, enforcedDelta: full.deltaPeak, guidedDelta: 0 };
+  } else {
+    const enf = getPeakDetails(indexer, f, startMs, endMs, true, isBoundedWindow, bucket, baseKey);
+    const enforcedDelta = Math.min(full.deltaPeak, enf.deltaPeak);
+    const guidedDelta = Math.max(0, full.deltaPeak - enforcedDelta);
+    result = { full, enforcedDelta, guidedDelta };
+  }
+  if (bucket) bucket.splitMap.set(splitKey, result);
+  return result;
+}
+
+function estimateFilteredReadCount(f, convById, startMs, endMs, isBoundedWindow) {
+  const tree = f && f.tree;
+  if (!isBoundedWindow) return estimateTreeReadCount(tree, convById);
+  if (Number.isFinite(tree && tree.readCount)) {
+    return Math.max(0, Math.floor(tree.readCount));
+  }
+  const allTurnsMatched = Array.isArray(f && f.turns) &&
+    Array.isArray(tree && tree.turns) &&
+    f.turns.length === tree.turns.length;
+
+  const hasTxTs = Array.isArray(tree && tree.transcriptReadTsMs);
+  let txInWin = 0;
+  if (hasTxTs) {
+    for (const ts of tree.transcriptReadTsMs) {
+      if (Number.isFinite(ts) && ts >= startMs && ts <= endMs) txInWin += 1;
+    }
+  } else if (allTurnsMatched && Number.isFinite(tree && tree.transcriptReadCount)) {
+    txInWin = Math.max(0, Math.floor(tree.transcriptReadCount));
+  }
+
+  let hasTelTs = false;
+  let telInWin = 0;
+  for (const id of Array.isArray(tree && tree.members) ? tree.members : []) {
+    const c = convById && convById.get(id);
+    if (!c) continue;
+    if (Array.isArray(c.readTelemetryTsMs)) {
+      hasTelTs = true;
+      for (const ts of c.readTelemetryTsMs) {
+        if (Number.isFinite(ts) && ts >= startMs && ts <= endMs) telInWin += 1;
+      }
+    } else if (allTurnsMatched) {
+      const rawTel = Number.isFinite(c.readTelemetryEvents)
+        ? Math.max(0, Math.floor(c.readTelemetryEvents))
+        : (Number.isFinite(c.telemetryEvents) ? Math.max(0, Math.floor(c.telemetryEvents)) : 0);
+      telInWin += rawTel;
+    }
+  }
+
+  if (hasTxTs || hasTelTs) {
+    return Math.max(txInWin, telInWin);
+  }
+
+  let evInWin = 0;
+  for (const e of Array.isArray(f && f.events) ? f.events : []) {
+    if (isReadTierEvent(e) && (e.tier === '1c' || e.uncached > 0)) {
+      evInWin += 1;
+    }
+  }
+  return Math.max(txInWin, telInWin, evInWin);
+}
+
+function inWindowDurationMs(turns) {
+  let minTs = Infinity;
+  let maxTs = -Infinity;
+  for (const u of Array.isArray(turns) ? turns : []) {
+    if (Number.isFinite(u && u.tsMs)) {
+      if (u.tsMs < minTs) minTs = u.tsMs;
+      if (u.tsMs > maxTs) maxTs = u.tsMs;
+    }
+  }
+  return Number.isFinite(minTs) && Number.isFinite(maxTs) ? Math.max(0, maxTs - minTs) : 0;
+}
+
 function parseQueryParams(searchParams) {
   const sp = searchParams || new URLSearchParams();
   const rawMode = Number(sp.get('mode'));
   const mode = (Number.isInteger(rawMode) && rawMode >= 1 && rawMode <= 4) ? rawMode : 1;
 
   const rawTier = (sp.get('tier') || '').trim().toLowerCase();
-  const tier = rawTier === 'all' ? 'all' : 'verified';
+  const tier = (rawTier === 'all' || rawTier === 'causal') ? rawTier : 'verified';
+
+  const rawSource = (sp.get('source') || '').trim().toLowerCase();
+  const source = (rawSource === 'antigravity' || rawSource === 'claude') ? rawSource : 'all';
 
   const rawCw = (sp.get('cachedWeight') || '').trim();
   const cachedWeight = rawCw === '0.25' ? 0.25 : 0.1;
@@ -262,6 +577,8 @@ function parseQueryParams(searchParams) {
     mode,
     tier,
     includeTier2: tier === 'all',
+    excludeGuided: tier === 'causal',
+    source,
     cachedWeight,
     cohort,
     duration,
@@ -275,32 +592,39 @@ function parseQueryParams(searchParams) {
   };
 }
 
-function stage1FilterTrees(trees, convById, params) {
+function stage1FilterTrees(trees, convById, params, opts = {}) {
+  const applyPerWindowMetrics = opts.applyPerWindowMetrics !== false;
   const projSet = params.projects.length ? new Set(params.projects) : null;
+  const wantSource = (params.source === 'antigravity' || params.source === 'claude') ? params.source : 'all';
   return trees.filter((t) => {
     const pid = safeProjId(t.project && t.project.projId);
     if (projSet && !projSet.has(pid)) return false;
+    if (wantSource !== 'all' && resolveTreeSource(t, convById) !== wantSource) return false;
 
     if (params.cohort === 'governed') {
       if (!t.isGoverned) return false;
-    } else if (params.cohort === 'has_reads') {
-      if (!treeHasReads(t, convById)) return false;
-    } else if (params.cohort === 'cold') {
-      if (!(t.turnCount <= 5)) return false;
-    } else if (params.cohort === 'deep') {
-      if (!(t.turnCount >= 6)) return false;
     } else if (params.cohort === 'v0.2.0' || params.cohort === 'backfill') {
       if (t.cohort !== params.cohort) return false;
+    } else if (applyPerWindowMetrics) {
+      if (params.cohort === 'has_reads') {
+        if (!treeHasReads(t, convById)) return false;
+      } else if (params.cohort === 'cold') {
+        if (!(t.turnCount <= 5)) return false;
+      } else if (params.cohort === 'deep') {
+        if (!(t.turnCount >= 6)) return false;
+      }
     }
 
-    if (params.depth === 'cold' && !(t.turnCount <= 5)) return false;
-    if (params.depth === 'deep' && !(t.turnCount >= 6)) return false;
+    if (applyPerWindowMetrics) {
+      if (params.depth === 'cold' && !(t.turnCount <= 5)) return false;
+      if (params.depth === 'deep' && !(t.turnCount >= 6)) return false;
 
-    const dur = Number.isFinite(t.durationMs) ? t.durationMs : 0;
-    if (params.duration === 'lt1m' && !(dur < 60000)) return false;
-    if (params.duration === '1to5m' && !(dur >= 60000 && dur < 300000)) return false;
-    if (params.duration === '5to20m' && !(dur >= 300000 && dur <= 1200000)) return false;
-    if (params.duration === 'gt20m' && !(dur > 1200000)) return false;
+      const dur = Number.isFinite(t.durationMs) ? t.durationMs : 0;
+      if (params.duration === 'lt1m' && !(dur < 60000)) return false;
+      if (params.duration === '1to5m' && !(dur >= 60000 && dur < 300000)) return false;
+      if (params.duration === '5to20m' && !(dur >= 300000 && dur <= 1200000)) return false;
+      if (params.duration === 'gt20m' && !(dur > 1200000)) return false;
+    }
 
     return true;
   });
@@ -349,85 +673,155 @@ function resolveTimeWindow(params, trees, nowMs) {
 }
 
 function filterDataset(indexer, params, nowMs) {
-  const allTrees = indexer.getTrees();
-  const convList = indexer.listConversations();
-  const convById = new Map();
-  for (const c of convList) convById.set(c.convId, c);
-  const stage1 = stage1FilterTrees(allTrees, convById, params);
-  const { startMs, endMs } = resolveTimeWindow(params, allTrees, nowMs);
-  const filtered = engine.filterTrees(stage1, { windowStartMs: startMs, windowEndMs: endMs });
-  return { allTrees, convList, convById, filtered, startMs, endMs };
+  const { allTrees, convList, convById, projMetaMap, globalGovernedTrees } = getIndexerDerived(indexer);
+  const isBoundedWindow = params.window !== 'all' || params.rawStartMs !== null || params.rawEndMs !== null;
+  const scopedTrees = scopeTreesByProjectsAndSource(allTrees, convById, params);
+  const preStage = stage1FilterTrees(allTrees, convById, params, { applyPerWindowMetrics: !isBoundedWindow });
+  const windowBasis = preStage.length > 0 ? preStage : (scopedTrees.length > 0 ? scopedTrees : allTrees);
+  const { startMs, endMs } = resolveTimeWindow(params, windowBasis, nowMs);
+  let filtered = engine.filterTrees(preStage, { windowStartMs: startMs, windowEndMs: endMs });
+  if (isBoundedWindow) {
+    filtered = filtered.filter((f) => {
+      if (params.cohort === 'has_reads') {
+        if (estimateFilteredReadCount(f, convById, startMs, endMs, true) < 1) return false;
+      } else if (params.cohort === 'cold') {
+        if (!(f.turns.length <= 5)) return false;
+      } else if (params.cohort === 'deep') {
+        if (!(f.turns.length >= 6)) return false;
+      }
+      if (params.depth === 'cold' && !(f.turns.length <= 5)) return false;
+      if (params.depth === 'deep' && !(f.turns.length >= 6)) return false;
+      if (params.duration !== 'all') {
+        const dur = inWindowDurationMs(f.turns);
+        if (params.duration === 'lt1m' && !(dur < 60000)) return false;
+        if (params.duration === '1to5m' && !(dur >= 60000 && dur < 300000)) return false;
+        if (params.duration === '5to20m' && !(dur >= 300000 && dur <= 1200000)) return false;
+        if (params.duration === 'gt20m' && !(dur > 1200000)) return false;
+      }
+      return true;
+    });
+  }
+  return { allTrees, convList, convById, projMetaMap, globalGovernedTrees, filtered, startMs, endMs, isBoundedWindow };
 }
 
 function decomposeEvents(events, mode, cw, tier2Tokens, includeTier2) {
   let posSum = 0;
+  let enforcedPosSum = 0;
+  let guidedPosSum = 0;
   let penSum = 0;
   for (const e of events) {
     const v = engine.savedValue(e, mode, cw);
-    if (e.tier === '1c' || e.tier === '1e') penSum += v;
-    else posSum += v;
+    if (e.tier === '1c' || e.tier === '1e') {
+      penSum += v;
+    } else {
+      posSum += v;
+      if (isGuidedEvent(e)) guidedPosSum += v;
+      else enforcedPosSum += v;
+    }
   }
   const verifiedTokens = cleanZero(posSum >= 0 ? posSum : 0);
+  let enforcedDirectTokens = 0;
+  let guidedDirectTokens = 0;
+  if (verifiedTokens > 0) {
+    const rawEnf = Math.max(0, enforcedPosSum);
+    const rawGui = Math.max(0, guidedPosSum);
+    const rawSum = rawEnf + rawGui;
+    if (rawSum > 0) {
+      if (Math.abs(rawSum - verifiedTokens) < 1e-12) {
+        enforcedDirectTokens = cleanZero(Math.min(verifiedTokens, rawEnf));
+      } else {
+        enforcedDirectTokens = cleanZero(Math.min(verifiedTokens, verifiedTokens * (rawEnf / rawSum)));
+      }
+      guidedDirectTokens = cleanZero(Math.max(0, verifiedTokens - enforcedDirectTokens));
+    }
+  }
   const negativeTokens = cleanZero(posSum >= 0 ? penSum : penSum + posSum);
   const calibratedTokens = cleanZero(includeTier2 ? Math.max(0, Number(tier2Tokens) || 0) : 0);
   const netSavedTokens = cleanZero(verifiedTokens + calibratedTokens + negativeTokens);
-  return { verifiedTokens, calibratedTokens, negativeTokens, netSavedTokens };
+  return {
+    verifiedTokens,
+    enforcedDirectTokens,
+    guidedDirectTokens,
+    calibratedTokens,
+    negativeTokens,
+    netSavedTokens,
+  };
 }
 
-function summarizeGroup(groupFiltered, projId, projName, params, convById) {
+function summarizeGroup(groupFiltered, projId, projName, params, convById, ctxOpts = {}) {
   const { mode, cachedWeight, includeTier2 } = params;
-  const agg = engine.aggregate(groupFiltered, mode, { cachedWeight, includeTier2 });
   let readCount = 0;
   const perTreeVals = [];
 
-  for (const f of groupFiltered) {
-    readCount += estimateTreeReadCount(f.tree, convById);
-    if (mode === 4) {
-      perTreeVals.push(engine.peakForTree(f.turns, f.events).deltaPeak);
-    } else {
-      let s = 0;
-      for (const e of f.events) s += engine.savedValue(e, mode, cachedWeight);
-      if (includeTier2) s += engine.tier2ForFiltered(f, mode, cachedWeight);
-      perTreeVals.push(s);
-    }
-  }
-  perTreeVals.sort((a, b) => a - b);
-  const p50Tokens = cleanZero(percentile(perTreeVals, 0.5));
-  const p90Tokens = cleanZero(percentile(perTreeVals, 0.9));
-
   if (mode === 4) {
+    let dSum = 0;
+    let cfSum = 0;
     let actualPeakSum = 0;
+    let enforcedSum = 0;
+    let guidedSum = 0;
     for (const f of groupFiltered) {
-      actualPeakSum += engine.peakForTree(f.turns, f.events).actualPeak;
+      readCount += estimateFilteredReadCount(f, convById, ctxOpts.startMs, ctxOpts.endMs, ctxOpts.isBoundedWindow);
+      const split = getMode4SplitForTree(ctxOpts.indexer, f, ctxOpts.startMs, ctxOpts.endMs, params.tier, ctxOpts.isBoundedWindow);
+      dSum += split.full.deltaPeak;
+      cfSum += split.full.cfPeak;
+      actualPeakSum += split.full.actualPeak;
+      enforcedSum += split.enforcedDelta;
+      guidedSum += split.guidedDelta;
+      perTreeVals.push(split.full.deltaPeak);
     }
-    const saved = cleanZero(agg.saved);
-    return {
+    perTreeVals.sort((a, b) => a - b);
+    const p50Tokens = cleanZero(percentile(perTreeVals, 0.5));
+    const p90Tokens = cleanZero(percentile(perTreeVals, 0.9));
+    const saved = cleanZero(dSum);
+    const enforcedDirectTokens = cleanZero(Math.min(saved, Math.max(0, enforcedSum)));
+    const guidedDirectTokens = cleanZero(Math.max(0, saved - enforcedDirectTokens));
+    const out = {
       projId,
       projName,
       verifiedTokens: saved,
+      enforcedDirectTokens,
+      guidedDirectTokens,
       calibratedTokens: 0,
       negativeTokens: 0,
       netSavedTokens: saved,
       actualTokens: cleanZero(actualPeakSum),
-      savingsPct: cleanZero(agg.rate),
+      savingsPct: cleanZero(dSum / Math.max(cfSum, 1) * 100),
       p50Tokens,
       p90Tokens,
       treeCount: groupFiltered.length,
       readCount,
     };
+    if (typeof ctxOpts.projLabel === 'string') out.projLabel = ctxOpts.projLabel;
+    if (Array.isArray(ctxOpts.sources)) out.sources = ctxOpts.sources;
+    return out;
   }
 
+  const agg = engine.aggregate(groupFiltered, mode, { cachedWeight, includeTier2 });
   const allEvents = [];
   let tier2Sum = 0;
   for (const f of groupFiltered) {
-    for (const e of f.events) allEvents.push(e);
-    tier2Sum += engine.tier2ForFiltered(f, mode, cachedWeight);
+    readCount += estimateFilteredReadCount(f, convById, ctxOpts.startMs, ctxOpts.endMs, ctxOpts.isBoundedWindow);
+    let s = 0;
+    for (const e of f.events) {
+      s += engine.savedValue(e, mode, cachedWeight);
+      allEvents.push(e);
+    }
+    const t2 = engine.tier2ForFiltered(f, mode, cachedWeight);
+    tier2Sum += t2;
+    if (includeTier2) s += t2;
+    perTreeVals.push(s);
   }
+  perTreeVals.sort((a, b) => a - b);
+  const p50Tokens = cleanZero(percentile(perTreeVals, 0.5));
+  const p90Tokens = cleanZero(percentile(perTreeVals, 0.9));
+
   const decomp = decomposeEvents(allEvents, mode, cachedWeight, tier2Sum, includeTier2);
-  return {
+  const out = {
     projId,
     projName,
     verifiedTokens: decomp.verifiedTokens,
+    enforcedDirectTokens: decomp.enforcedDirectTokens,
+    guidedDirectTokens: decomp.guidedDirectTokens,
     calibratedTokens: decomp.calibratedTokens,
     negativeTokens: decomp.negativeTokens,
     netSavedTokens: decomp.netSavedTokens,
@@ -438,30 +832,36 @@ function summarizeGroup(groupFiltered, projId, projName, params, convById) {
     treeCount: groupFiltered.length,
     readCount,
   };
+  if (typeof ctxOpts.projLabel === 'string') out.projLabel = ctxOpts.projLabel;
+  if (Array.isArray(ctxOpts.sources)) out.sources = ctxOpts.sources;
+  return out;
 }
 
 function computeLiveContextTokens(allTrees, activeSet) {
   return computeLiveContextDetails(allTrees, activeSet).mostRecentContextTokens;
 }
 
-function computeLiveContextDetails(allTrees, activeSet) {
+function computeLiveContextDetailsInternal(allTrees, activeSet) {
   let maxCtx = 0;
   let maxAnyCtx = 0;
   let foundRoot = false;
   let bestRootTs = -Infinity;
   let bestRootTurnIdx = -1;
   let bestRootCtx = 0;
+  let bestRootProjId = engine.UNASSIGNED.projId;
   let bestRootProjName = engine.UNASSIGNED.projName;
 
   let foundAny = false;
   let bestAnyTs = -Infinity;
   let bestAnyTurnIdx = -1;
   let bestAnyCtx = 0;
+  let bestAnyProjId = engine.UNASSIGNED.projId;
   let bestAnyProjName = engine.UNASSIGNED.projName;
 
   for (const t of allTrees) {
     const isActive = activeSet.has(t.rootId) || (Array.isArray(t.members) && t.members.some((m) => activeSet.has(m)));
     if (!isActive) continue;
+    const projId = safeProjId(t.project && t.project.projId);
     const projName = safeProjName(t.project && t.project.projName);
 
     let hasRoot = false;
@@ -515,6 +915,7 @@ function computeLiveContextDetails(allTrees, activeSet) {
         bestRootTs = latestTs;
         bestRootTurnIdx = latestTurnIdx;
         bestRootCtx = latestCtx;
+        bestRootProjId = projId;
         bestRootProjName = projName;
       }
     }
@@ -530,6 +931,7 @@ function computeLiveContextDetails(allTrees, activeSet) {
         bestAnyTs = anyLatestTs;
         bestAnyTurnIdx = anyLatestTurnIdx;
         bestAnyCtx = anyLatestCtx;
+        bestAnyProjId = projId;
         bestAnyProjName = projName;
       }
     }
@@ -538,6 +940,9 @@ function computeLiveContextDetails(allTrees, activeSet) {
   const mostRecentContextTokens = foundRoot ? bestRootCtx : (foundAny ? bestAnyCtx : 0);
   const mostRecentFirewallZone = firewallZoneFor(mostRecentContextTokens);
   const maxActiveContextTokens = foundRoot ? maxCtx : (foundAny ? Math.max(maxCtx, maxAnyCtx) : 0);
+  const liveContextProjId = foundRoot
+    ? bestRootProjId
+    : (foundAny ? bestAnyProjId : engine.UNASSIGNED.projId);
   const liveContextProjName = foundRoot
     ? bestRootProjName
     : (foundAny ? bestAnyProjName : engine.UNASSIGNED.projName);
@@ -549,6 +954,19 @@ function computeLiveContextDetails(allTrees, activeSet) {
     mostRecentFirewallZone,
     maxActiveContextTokens,
     liveContextProjName,
+    liveContextProjId,
+  };
+}
+
+function computeLiveContextDetails(allTrees, activeSet) {
+  const d = computeLiveContextDetailsInternal(allTrees, activeSet);
+  return {
+    liveContextTokens: d.liveContextTokens,
+    firewallZone: d.firewallZone,
+    mostRecentContextTokens: d.mostRecentContextTokens,
+    mostRecentFirewallZone: d.mostRecentFirewallZone,
+    maxActiveContextTokens: d.maxActiveContextTokens,
+    liveContextProjName: d.liveContextProjName,
   };
 }
 
@@ -636,7 +1054,7 @@ function buildMechanismsDetailed(filtered, params) {
   }));
 }
 
-function buildGateHealth(filtered, params) {
+function buildGateHealth(filtered, params, projMetaMap) {
   const evalMode = params.mode === 4 ? 3 : params.mode;
   const cw = params.cachedWeight;
   const alerts = [];
@@ -644,6 +1062,8 @@ function buildGateHealth(filtered, params) {
   for (const f of filtered) {
     const pid = safeProjId(f.tree.project && f.tree.project.projId);
     const pname = safeProjName(f.tree.project && f.tree.project.projName);
+    const metaEntry = projMetaMap && projMetaMap.get(pid);
+    const projLabel = metaEntry ? metaEntry.projLabel : pname;
     const rootId = typeof f.tree.rootId === 'string' ? f.tree.rootId : '';
 
     let peakRootCtx = 0;
@@ -663,6 +1083,7 @@ function buildGateHealth(filtered, params) {
         message: 'Coordinator reached ' + Math.round(peakRootCtx) + ' tokens (>= 135K firewall ceiling)',
         projId: pid,
         projName: pname,
+        projLabel,
         convId: rootId,
       });
     } else if (peakRootCtx >= FIREWALL_DELEGATE_MIN) {
@@ -673,6 +1094,7 @@ function buildGateHealth(filtered, params) {
         message: 'Coordinator entered delegation zone at ' + Math.round(peakRootCtx) + ' tokens (>= 80K)',
         projId: pid,
         projName: pname,
+        projLabel,
         convId: rootId,
       });
     }
@@ -692,6 +1114,7 @@ function buildGateHealth(filtered, params) {
           message: 'Hook denial retry cost ' + cost + ' weighted tokens',
           projId: pid,
           projName: pname,
+          projLabel,
           convId: cid,
         });
       } else if (e.tier === '1a' && e.uncached > 0) {
@@ -702,6 +1125,7 @@ function buildGateHealth(filtered, params) {
           message: 'Blocked duplicate read (' + Math.round(e.uncached) + ' tokens avoided on turn 1)',
           projId: pid,
           projName: pname,
+          projLabel,
           convId: cid,
         });
       } else if (e.tier === '1e') {
@@ -720,6 +1144,7 @@ function buildGateHealth(filtered, params) {
         message: 'Cold-coordinator over-delegation penalty (' + Math.round(overDelTotal) + ' weighted tokens)',
         projId: pid,
         projName: pname,
+        projLabel,
         convId: overDelConv,
       });
     }
@@ -730,18 +1155,60 @@ function buildGateHealth(filtered, params) {
 }
 
 function buildSnapshotPayload(indexer, params, nowMs) {
-  const { allTrees, convList, convById, filtered, startMs, endMs } = filterDataset(indexer, params, nowMs);
+  const { allTrees, convList, convById, projMetaMap, globalGovernedTrees, filtered, startMs, endMs, isBoundedWindow } = filterDataset(indexer, params, nowMs);
+  const evalFiltered = applyTierToFiltered(filtered, params.tier);
   const activeIds = indexer.getActiveConvIds();
   const activeSet = new Set(activeIds);
-  const liveContextDetails = computeLiveContextDetails(allTrees, activeSet);
+  const liveTrees = scopeTreesByProjectsAndSource(allTrees, convById, params);
+  const liveContextDetails = computeLiveContextDetailsInternal(liveTrees, activeSet);
   const liveContextTokens = liveContextDetails.mostRecentContextTokens;
   const firewallZone = liveContextDetails.mostRecentFirewallZone;
+  const liveContextProjId = liveContextDetails.liveContextProjId;
+  const liveMeta = projMetaMap.get(liveContextProjId);
+  const liveContextProjLabel = liveMeta ? liveMeta.projLabel : liveContextDetails.liveContextProjName;
 
-  const overall = summarizeGroup(filtered, '__overall__', 'Overall', params, convById);
-  const mode4Agg = engine.aggregate(filtered, 4, { cachedWeight: params.cachedWeight });
+  const governedFiltered = evalFiltered.filter((f) => f.tree && f.tree.isGoverned);
+  const filteredGovernedTrees = governedFiltered.length;
+  const filteredActiveSet = new Set();
+  for (const f of filtered) {
+    const t = f && f.tree;
+    if (!t) continue;
+    if (t.rootId && activeSet.has(t.rootId)) filteredActiveSet.add(t.rootId);
+    for (const id of Array.isArray(t.members) ? t.members : []) {
+      if (activeSet.has(id)) filteredActiveSet.add(id);
+    }
+  }
+  const filteredActiveConversations = filteredActiveSet.size;
+
+  const ctxOpts = { indexer, startMs, endMs, isBoundedWindow };
+  const overall = summarizeGroup(evalFiltered, '__overall__', 'Overall', params, convById, ctxOpts);
+  let governedP50Tokens = 0;
+  let governedP90Tokens = 0;
+  if (governedFiltered.length > 0) {
+    const govSummary = summarizeGroup(governedFiltered, '__governed__', 'Governed', params, convById, ctxOpts);
+    governedP50Tokens = govSummary.p50Tokens;
+    governedP90Tokens = govSummary.p90Tokens;
+  }
+
+  let mode4PeakSaved = 0;
+  let mode4CoordPeak = 0;
+  let peakCoordSource = params.source === 'claude' ? 'claude' : 'antigravity';
+  let hasCoordPeakOwner = false;
+  for (const f of evalFiltered) {
+    const split = getMode4SplitForTree(indexer, f, startMs, endMs, params.tier, isBoundedWindow);
+    mode4PeakSaved += split.full.deltaPeak;
+    if (split.full.coordPeak > mode4CoordPeak || (!hasCoordPeakOwner && evalFiltered.length > 0)) {
+      mode4CoordPeak = Math.max(mode4CoordPeak, split.full.coordPeak);
+      peakCoordSource = resolveTreeSource(f.tree, convById);
+      hasCoordPeakOwner = true;
+    }
+  }
+  const peakSavedTokens = cleanZero(mode4PeakSaved);
+  const ceilingMarginTokens = cleanZero(engine.PEAK_CEILING - mode4CoordPeak);
+  const peakCoordTokens = cleanZero(mode4CoordPeak);
 
   const byProj = new Map();
-  for (const f of filtered) {
+  for (const f of evalFiltered) {
     const pid = safeProjId(f.tree.project && f.tree.project.projId);
     const pname = safeProjName(f.tree.project && f.tree.project.projName);
     if (!byProj.has(pid)) byProj.set(pid, { projId: pid, projName: pname, items: [] });
@@ -749,7 +1216,14 @@ function buildSnapshotPayload(indexer, params, nowMs) {
   }
   const projects = [];
   for (const entry of byProj.values()) {
-    projects.push(summarizeGroup(entry.items, entry.projId, entry.projName, params, convById));
+    const metaEntry = projMetaMap.get(entry.projId);
+    const projLabel = metaEntry ? metaEntry.projLabel : entry.projName;
+    const sources = metaEntry ? metaEntry.sources.slice() : ['antigravity'];
+    projects.push(summarizeGroup(entry.items, entry.projId, entry.projName, params, convById, {
+      ...ctxOpts,
+      projLabel,
+      sources,
+    }));
   }
   projects.sort((a, b) =>
     (Math.abs(b.netSavedTokens) - Math.abs(a.netSavedTokens)) ||
@@ -764,6 +1238,7 @@ function buildSnapshotPayload(indexer, params, nowMs) {
     meta: {
       mode: params.mode,
       tier: params.tier,
+      source: params.source,
       cachedWeight: params.cachedWeight,
       cohort: params.cohort,
       duration: params.duration,
@@ -777,25 +1252,35 @@ function buildSnapshotPayload(indexer, params, nowMs) {
       mostRecentFirewallZone: liveContextDetails.mostRecentFirewallZone,
       maxActiveContextTokens: liveContextDetails.maxActiveContextTokens,
       liveContextProjName: liveContextDetails.liveContextProjName,
+      liveContextProjId,
+      liveContextProjLabel,
       activeConversations: activeIds.length,
-      governedTrees: allTrees.reduce((s, t) => s + (t && t.isGoverned ? 1 : 0), 0),
+      filteredActiveConversations,
+      governedTrees: globalGovernedTrees,
+      filteredGovernedTrees,
+      governedP50Tokens,
+      governedP90Tokens,
+      peakCoordTokens,
+      peakCoordSource,
       totalTrees: allTrees.length,
       totalConversations: convList.length,
     },
     kpis: {
       savingsPct: overall.savingsPct,
       totalSavedTokens: overall.netSavedTokens,
+      enforcedDirectTokens: overall.enforcedDirectTokens,
+      guidedDirectTokens: overall.guidedDirectTokens,
       totalActualTokens: overall.actualTokens,
       p50Tokens: overall.p50Tokens,
       p90Tokens: overall.p90Tokens,
-      peakSavedTokens: cleanZero(mode4Agg.saved),
-      ceilingMarginTokens: cleanZero(mode4Agg.ceilingMargin),
+      peakSavedTokens,
+      ceilingMarginTokens,
     },
     overall,
     projects,
-    mechanisms: buildMechanisms(filtered, params),
-    mechanismsDetailed: buildMechanismsDetailed(filtered, params),
-    gateHealth: buildGateHealth(filtered, params),
+    mechanisms: buildMechanisms(evalFiltered, params),
+    mechanismsDetailed: buildMechanismsDetailed(evalFiltered, params),
+    gateHealth: buildGateHealth(evalFiltered, params, projMetaMap),
   };
 }
 
@@ -857,8 +1342,18 @@ function resolveBucketPlan(params, startMs, endMs) {
   return { requestedBucketMs, effectiveBucketMs, autoCoarsened };
 }
 
+function firstValidInWindowTurnTs(turns, startMs, endMs) {
+  for (const u of Array.isArray(turns) ? turns : []) {
+    if (Number.isFinite(u && u.tsMs) && u.tsMs >= startMs && u.tsMs <= endMs) {
+      return u.tsMs;
+    }
+  }
+  return startMs;
+}
+
 function buildTimeseriesPayload(indexer, params, nowMs) {
-  const { convById, filtered, startMs, endMs } = filterDataset(indexer, params, nowMs);
+  const { filtered, startMs, endMs, isBoundedWindow } = filterDataset(indexer, params, nowMs);
+  const evalFiltered = applyTierToFiltered(filtered, params.tier);
   const { requestedBucketMs, effectiveBucketMs, autoCoarsened } = resolveBucketPlan(params, startMs, endMs);
   const alignedStartMs = Math.floor(startMs / effectiveBucketMs) * effectiveBucketMs;
   const n = Math.max(1, Math.min(MAX_BUCKETS, alignedBucketCount(startMs, endMs, effectiveBucketMs)));
@@ -872,9 +1367,13 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
     acc[i] = {
       tsMs: Math.max(startMs, alignedStartMs + i * effectiveBucketMs),
       posSum: 0,
+      enforcedPosSum: 0,
+      guidedPosSum: 0,
       penSum: 0,
       calibratedTokens: 0,
       peakSavedTokens: 0,
+      peakEnforcedTokens: 0,
+      peakGuidedTokens: 0,
       turnCount: 0,
     };
   }
@@ -886,26 +1385,51 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
     return raw;
   };
 
-  for (const f of filtered) {
+  let mode4TotalDelta = 0;
+  let mode4TotalEnf = 0;
+  let mode4TotalGui = 0;
+  let mode4ActualPeakSum = 0;
+  let mode4CfPeakSum = 0;
+  const inWindowEvents = [];
+
+  for (const f of evalFiltered) {
     for (const u of f.turns) {
       if (!Number.isFinite(u.tsMs) || u.tsMs < startMs || u.tsMs > endMs) continue;
       acc[idxOf(u.tsMs)].turnCount += 1;
     }
 
-    const peakPts = engine.chartPoints([f], 4, { cachedWeight: params.cachedWeight });
-    for (const pt of peakPts) {
-      if (!Number.isFinite(pt.tsMs) || pt.tsMs < startMs || pt.tsMs > endMs) continue;
-      const b = acc[idxOf(pt.tsMs)];
-      if (pt.value > b.peakSavedTokens) b.peakSavedTokens = pt.value;
+    const split = getMode4SplitForTree(indexer, f, startMs, endMs, params.tier, isBoundedWindow);
+    mode4TotalDelta += split.full.deltaPeak;
+    if (split.full.deltaPeak > 0) {
+      const ts = (Number.isFinite(split.full.peakTsMs) && split.full.peakTsMs >= startMs && split.full.peakTsMs <= endMs)
+        ? split.full.peakTsMs
+        : firstValidInWindowTurnTs(f.turns, startMs, endMs);
+      const b = acc[idxOf(ts)];
+      b.peakSavedTokens += split.full.deltaPeak;
+      if (params.mode === 4) {
+        b.peakEnforcedTokens += split.enforcedDelta;
+        b.peakGuidedTokens += split.guidedDelta;
+      }
     }
 
-    if (params.mode !== 4) {
+    if (params.mode === 4) {
+      mode4TotalEnf += split.enforcedDelta;
+      mode4TotalGui += split.guidedDelta;
+      mode4ActualPeakSum += split.full.actualPeak;
+      mode4CfPeakSum += split.full.cfPeak;
+    } else {
       for (const e of f.events) {
         if (!Number.isFinite(e.tsMs) || e.tsMs < startMs || e.tsMs > endMs) continue;
+        inWindowEvents.push(e);
         const v = engine.savedValue(e, params.mode, params.cachedWeight);
         const b = acc[idxOf(e.tsMs)];
-        if (e.tier === '1c' || e.tier === '1e') b.penSum += v;
-        else b.posSum += v;
+        if (e.tier === '1c' || e.tier === '1e') {
+          b.penSum += v;
+        } else {
+          b.posSum += v;
+          if (isGuidedEvent(e)) b.guidedPosSum += v;
+          else b.enforcedPosSum += v;
+        }
       }
 
       const t2 = params.includeTier2 ? engine.tier2ForFiltered(f, params.mode, params.cachedWeight) : 0;
@@ -931,10 +1455,6 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
     }
   }
 
-  let sumSaved = 0;
-  let sumNegative = 0;
-  let sumNet = 0;
-  let sumVerified = 0;
   let sumCalibrated = 0;
   let maxPeak = 0;
   let totalTurns = 0;
@@ -945,9 +1465,13 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
     if (peak > maxPeak) maxPeak = peak;
 
     if (params.mode === 4) {
+      const enforcedDirectTokens = cleanZero(Math.min(peak, Math.max(0, b.peakEnforcedTokens)));
+      const guidedDirectTokens = cleanZero(Math.max(0, peak - enforcedDirectTokens));
       return {
         tsMs: b.tsMs,
         savedTokens: peak,
+        enforcedDirectTokens,
+        guidedDirectTokens,
         negativeTokens: 0,
         netTokens: peak,
         verifiedTokens: peak,
@@ -958,20 +1482,31 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
     }
 
     const verifiedTokens = cleanZero(b.posSum >= 0 ? b.posSum : 0);
+    const rawEnf = Math.max(0, b.enforcedPosSum);
+    const rawGui = Math.max(0, b.guidedPosSum);
+    const rawSum = rawEnf + rawGui;
+    let enforcedDirectTokens = 0;
+    let guidedDirectTokens = 0;
+    if (verifiedTokens > 0 && rawSum > 0) {
+      if (Math.abs(rawSum - verifiedTokens) < 1e-12) {
+        enforcedDirectTokens = cleanZero(Math.min(verifiedTokens, rawEnf));
+      } else {
+        enforcedDirectTokens = cleanZero(Math.min(verifiedTokens, verifiedTokens * (rawEnf / rawSum)));
+      }
+      guidedDirectTokens = cleanZero(Math.max(0, verifiedTokens - enforcedDirectTokens));
+    }
     const negativeTokens = cleanZero(b.posSum >= 0 ? b.penSum : b.penSum + b.posSum);
     const calibratedTokens = cleanZero(b.calibratedTokens);
     const savedTokens = cleanZero(verifiedTokens + calibratedTokens);
     const netTokens = cleanZero(verifiedTokens + calibratedTokens + negativeTokens);
 
-    sumVerified += verifiedTokens;
-    sumNegative += negativeTokens;
     sumCalibrated += calibratedTokens;
-    sumSaved += savedTokens;
-    sumNet += netTokens;
 
     return {
       tsMs: b.tsMs,
       savedTokens,
+      enforcedDirectTokens,
+      guidedDirectTokens,
       negativeTokens,
       netTokens,
       verifiedTokens,
@@ -981,9 +1516,50 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
     };
   });
 
-  const overall = summarizeGroup(filtered, '__overall__', 'Overall', params, convById);
-  const mode4Agg = engine.aggregate(filtered, 4, { cachedWeight: params.cachedWeight });
   const generatedAtMs = Math.floor(Number.isFinite(nowMs) ? nowMs : Date.now());
+
+  let summary;
+  if (params.mode === 4) {
+    const m4Total = cleanZero(mode4TotalDelta);
+    const m4Enf = cleanZero(Math.min(m4Total, Math.max(0, mode4TotalEnf)));
+    const m4Gui = cleanZero(Math.max(0, m4Total - m4Enf));
+    summary = {
+      savedTokens: m4Total,
+      enforcedDirectTokens: m4Enf,
+      guidedDirectTokens: m4Gui,
+      negativeTokens: 0,
+      netTokens: m4Total,
+      verifiedTokens: m4Total,
+      calibratedTokens: 0,
+      peakSavedTokens: cleanZero(maxPeak),
+      deltaPeakTokens: m4Total,
+      actualTokens: cleanZero(mode4ActualPeakSum),
+      savingsPct: cleanZero(mode4TotalDelta / Math.max(mode4CfPeakSum, 1) * 100),
+      turnCount: totalTurns,
+      treeCount: evalFiltered.length,
+    };
+  } else {
+    const tsAgg = engine.aggregate(evalFiltered, params.mode, {
+      cachedWeight: params.cachedWeight,
+      includeTier2: params.includeTier2,
+    });
+    const decomp = decomposeEvents(inWindowEvents, params.mode, params.cachedWeight, sumCalibrated, params.includeTier2);
+    summary = {
+      savedTokens: cleanZero(decomp.verifiedTokens + decomp.calibratedTokens),
+      enforcedDirectTokens: decomp.enforcedDirectTokens,
+      guidedDirectTokens: decomp.guidedDirectTokens,
+      negativeTokens: decomp.negativeTokens,
+      netTokens: decomp.netSavedTokens,
+      verifiedTokens: decomp.verifiedTokens,
+      calibratedTokens: decomp.calibratedTokens,
+      peakSavedTokens: cleanZero(maxPeak),
+      deltaPeakTokens: cleanZero(mode4TotalDelta),
+      actualTokens: cleanZero(tsAgg.actual),
+      savingsPct: cleanZero(tsAgg.rate),
+      turnCount: totalTurns,
+      treeCount: evalFiltered.length,
+    };
+  }
 
   return {
     generatedAt: new Date(generatedAtMs).toISOString(),
@@ -991,6 +1567,7 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
     version: indexer.getVersion(),
     mode: params.mode,
     tier: params.tier,
+    source: params.source,
     cachedWeight: params.cachedWeight,
     startMs,
     endMs,
@@ -998,33 +1575,27 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
     effectiveBucketMs,
     autoCoarsened,
     bucketCount: buckets.length,
-    summary: {
-      savedTokens: cleanZero(params.mode === 4 ? mode4Agg.saved : sumSaved),
-      negativeTokens: cleanZero(params.mode === 4 ? 0 : sumNegative),
-      netTokens: cleanZero(params.mode === 4 ? mode4Agg.saved : sumNet),
-      verifiedTokens: cleanZero(params.mode === 4 ? mode4Agg.saved : sumVerified),
-      calibratedTokens: cleanZero(params.mode === 4 ? 0 : sumCalibrated),
-      peakSavedTokens: cleanZero(maxPeak),
-      deltaPeakTokens: cleanZero(mode4Agg.saved),
-      actualTokens: overall.actualTokens,
-      savingsPct: overall.savingsPct,
-      turnCount: totalTurns,
-      treeCount: filtered.length,
-    },
+    summary,
     buckets,
   };
 }
 
-function buildProjectsPayload(indexer, nowMs) {
-  const allTrees = indexer.getTrees();
+function buildProjectsPayload(indexer, nowMs, source = 'all') {
+  const { allTrees, convById, projMetaMap } = getIndexerDerived(indexer);
+  const wantSource = (source === 'antigravity' || source === 'claude') ? source : 'all';
+
   const map = new Map();
   for (const t of allTrees) {
+    if (wantSource !== 'all' && resolveTreeSource(t, convById) !== wantSource) continue;
     const projId = safeProjId(t.project && t.project.projId);
     const projName = safeProjName(t.project && t.project.projName);
+    const metaEntry = projMetaMap.get(projId);
+    const projLabel = metaEntry ? metaEntry.projLabel : projName;
+    const sources = metaEntry ? metaEntry.sources.slice() : [resolveTreeSource(t, convById)];
     const endMs = Number.isFinite(t.endMs) ? Math.floor(t.endMs) : 0;
     const prev = map.get(projId);
     if (!prev) {
-      map.set(projId, { projId, projName, treeCount: 1, lastActiveMs: endMs });
+      map.set(projId, { projId, projName, projLabel, sources, treeCount: 1, lastActiveMs: endMs });
     } else {
       prev.treeCount += 1;
       if (endMs > prev.lastActiveMs) prev.lastActiveMs = endMs;
@@ -1037,6 +1608,7 @@ function buildProjectsPayload(indexer, nowMs) {
     generatedAt: new Date(generatedAtMs).toISOString(),
     generatedAtMs,
     version: indexer.getVersion(),
+    source: wantSource,
     projects,
   };
 }
@@ -1312,7 +1884,8 @@ function createDashboardServer(options = {}) {
       return sendJson(res, 200, buildTimeseriesPayload(indexer, params, now()), isHead);
     }
     if (pathname === '/api/projects') {
-      return sendJson(res, 200, buildProjectsPayload(indexer, now()), isHead);
+      const params = parseQueryParams(parsedUrl.searchParams);
+      return sendJson(res, 200, buildProjectsPayload(indexer, now(), params.source), isHead);
     }
     if (pathname === '/api/events') {
       return handleSse(req, res, isHead);
@@ -1491,6 +2064,30 @@ async function runCli(argv = process.argv.slice(2)) {
   if (!args.once) indexerOptions.backgroundBackfill = true;
 
   if (args.once) {
+    const startWall = Date.now();
+    let lastProgressWrite = 0;
+    let printedProgress = false;
+    indexerOptions.onProgress = (info) => {
+      if (!info || typeof info !== 'object') return;
+      const nowWall = Date.now();
+      const elapsed = nowWall - startWall;
+      if (info.phase === 'done') {
+        if (printedProgress || elapsed >= 1000) {
+          process.stderr.write(
+            '[token-governor] indexed ' + (info.done || 0) + '/' + (info.total || 0) +
+            ' transcripts (' + (info.trees || 0) + ' trees) in ' + elapsed + 'ms\n'
+          );
+        }
+        return;
+      }
+      if (elapsed >= 1000 && (nowWall - lastProgressWrite >= 1000)) {
+        lastProgressWrite = nowWall;
+        printedProgress = true;
+        process.stderr.write(
+          '[token-governor] indexing ' + (info.done || 0) + '/' + (info.total || 0) + '...\n'
+        );
+      }
+    };
     const idx = createIndexer(indexerOptions);
     try {
       await idx.start();
@@ -1557,7 +2154,11 @@ module.exports = {
   alignedBucketCount,
   resolveBucketPlan,
   estimateTreeReadCount,
+  estimateFilteredReadCount,
   treeHasReads,
+  isGuidedEvent,
+  resolveTreeSource,
+  buildProjectMetaMap,
   parseQueryParams,
   buildSnapshotPayload,
   buildTimeseriesPayload,

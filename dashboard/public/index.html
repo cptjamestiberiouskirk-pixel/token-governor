@@ -54,9 +54,15 @@
         <span class="zone-strip-label" data-tip-title="Context Firewall Zones" data-tip-body="Every AI turn re-sends prior chat history (context replay). Firewall zones track active Coordinator session size over the last 2 hours relative to the 60K, 80K, and 135K milestones.">FIREWALL ZONE</span>
         <div class="zone-pills" role="status" aria-label="Firewall Zone">
           <span id="zone-pill-cold" class="zone-pill zone-cold" tabindex="0" data-tip-title="COLD Zone (&lt; 60K Context)" data-tip-body="Healthy main-session size. Every turn re-sends prior chat history (context replay), so staying below 60,000 tokens keeps turns fast and low-cost. Handle &lt;= 5-turn tasks inline with &lt;= 600-line reads.">COLD &lt; 60K</span>
-          <span id="zone-pill-warm" class="zone-pill zone-warm hidden" tabindex="0" data-tip-title="WARM Zone (60K-80K Context)" data-tip-body="Main-session history is growing (60,000 to 79,999 tokens replayed per turn). Prefer delegating multi-file edits or audits to lean-worker or lean-auditor. To return to green COLD &lt; 60K: Run /compact in the large chat to summarize history below 60K, or start a fresh chat tab for your next task.">WARM 60K-80K</span>
+          <span id="zone-pill-warm" class="zone-pill zone-warm" tabindex="0" data-tip-title="WARM Zone (60K-80K Context)" data-tip-body="Main-session history is growing (60,000 to 79,999 tokens replayed per turn). Prefer delegating multi-file edits or audits to lean-worker or lean-auditor. To return to green COLD &lt; 60K: Run /compact in the large chat to summarize history below 60K, or start a fresh chat tab for your next task.">WARM 60K-80K</span>
           <span id="zone-pill-delegate" class="zone-pill zone-delegate" tabindex="0" data-tip-title="DELEGATE Zone (80K-135K Context)" data-tip-body="Crossed the 80,000-token reminder milestone. Every main-session turn replays 80K+ tokens; delegate multi-file edits and reviews to lean-worker or lean-auditor. To return to green COLD &lt; 60K: Run /compact in the large chat to summarize history below 60K, or start a fresh chat tab for your next task.">DELEGATE &gt;= 80K</span>
           <span id="zone-pill-firewall" class="zone-pill zone-firewall" tabindex="0" data-tip-title="FIREWALL Zone (&gt;= 135K Context)" data-tip-body="An active Coordinator chat in the last 2 hours reached &gt;= 135,000 tokens (high context-replay cost per turn). Token Governor issues a one-time stage-split notice at 135K. To return to green COLD &lt; 60K: Run /compact in the large chat to summarize history below 60K, or start a fresh chat tab for your next task.">FIREWALL &gt;= 135K</span>
+        </div>
+        <div class="host-group" role="group" aria-label="Host Source Filter">
+          <span class="control-label">Host:</span>
+          <button type="button" class="pill-btn pill-sm active" data-source="all" aria-pressed="true" data-tip-title="Host: All" data-tip-body="Includes sessions from both Google Antigravity and Anthropic Claude Code.">All</button>
+          <button type="button" class="pill-btn pill-sm" data-source="antigravity" aria-pressed="false" data-tip-title="Host: Antigravity" data-tip-body="Filters to Google Antigravity editor and agy CLI sessions.">Antigravity</button>
+          <button type="button" class="pill-btn pill-sm" data-source="claude" aria-pressed="false" data-tip-title="Host: Claude Code" data-tip-body="Filters to Anthropic Claude Code CLI, IDE extension, and Claude Desktop Code tab sessions.">Claude Code</button>
         </div>
       </div>
 
@@ -99,7 +105,8 @@
         <span class="v-sep toolbar-sep" aria-hidden="true"></span>
 
         <div class="tier-group" role="group" aria-label="Attribution Tier">
-          <button type="button" class="tier-btn active" data-tier="verified" aria-pressed="true" data-tip-title="Verified Direct Only (Strict Default)" data-tip-body="Counts only directly measured per-session savings (duplicate-read blocks, line-range slicing, lean subagent header shedding) minus retry and cold over-delegation costs. Zero benchmark estimates.">Verified Direct Only</button>
+          <button type="button" class="tier-btn" data-tier="causal" aria-pressed="false" data-tip-title="Causal Enforced Only" data-tip-body="Counts ONLY causally hook-enforced savings (duplicate-read blocks 1a, post-denial slicing 1b, lean subagent header shedding 1d) minus retry and over-delegation penalties, excluding voluntary bounded reads.">Causal Enforced Only</button>
+          <button type="button" class="tier-btn active" data-tier="verified" aria-pressed="true" data-tip-title="Direct (Enforced + Guided)" data-tip-body="Counts directly measured per-session savings (duplicate-read blocks, enforced and rule-guided line-range slicing, lean subagent header shedding) minus retry and cold over-delegation costs. Zero benchmark estimates.">Direct (Enforced + Guided)</button>
           <button type="button" class="tier-btn" data-tier="all" aria-pressed="false" data-tip-title="Verified + Calibrated Routing" data-tip-body="Adds Tier-2 subagent routing savings ONLY when local A/B benchmark calibration summaries exist on disk (0 tokens when absent; never substitutes hardcoded constants).">Verified + Calibrated Routing</button>
         </div>
 
@@ -140,7 +147,7 @@
             <div id="kpi-saved-value" class="kpi-hero-num">0</div>
             <div id="kpi-saved-pill" class="kpi-pill pill-emerald">0 active convs / 0 trees (0 governed)</div>
           </div>
-          <div id="kpi-saved-sub" class="kpi-footnote">Actual context: 0 | Mode 1 (0.1x cached) | Verified only</div>
+          <div id="kpi-saved-sub" class="kpi-footnote">Actual context: 0 | Mode 1 (0.1x cached) | Direct (Enforced + Guided)</div>
         </article>
 
         <div class="reactor-stage" aria-label="Savings Rate Donut and Live Context Meter">
@@ -187,7 +194,7 @@
 
             <div class="reactor-center">
               <div id="reactor-donut-tip" class="reactor-donut-hit" tabindex="0" data-tip-title="Savings Donut: Overall Savings Rate" data-tip-body="Savings Donut: 0.0% saved (0 saved vs 0 counterfactual baseline; 0 actual).">
-                <div id="reactor-title" class="reactor-title">Token-Weighted<br>Savings %</div>
+                <div id="reactor-title" class="reactor-title">Token-Weighted <br>Savings %</div>
                 <div id="reactor-pct" class="reactor-pct">0.0%</div>
                 <div id="reactor-sub" class="reactor-sub">0 of 0</div>
               </div>
@@ -247,6 +254,8 @@
             </div>
           </div>
 
+          <div id="kpi-dist-sub" class="kpi-footnote kpi-dist-sub hidden"></div>
+
           <div id="kpi-ceiling-strip" class="ceiling-strip hidden" tabindex="0" data-tip-title="Ceiling Margin to 135K Firewall" data-tip-body="Remaining token headroom between your peak single-turn Coordinator context and the 135,000-token stage-split firewall ceiling.">
             <span class="ceiling-label">Ceiling Margin to 135K Firewall:</span>
             <span id="kpi-ceiling-value" class="ceiling-val">135,000 tokens</span>
@@ -274,23 +283,33 @@
           </div>
         </div>
 
-        <div class="proj-table-wrap">
-          <div class="proj-grid proj-grid-head" role="row">
-            <span class="col-proj" data-tip-title="Workspace / Project" data-tip-body="Derived from safe workspace folder basenames (never exposes user paths; masked as Project #1..N when Streamer Mode is enabled).">Project</span>
-            <span class="col-bars" data-tip-title="Live Saved Tokens (by Attribution Type)" data-tip-body="Horizontal bar stack showing Verified direct savings (emerald-cyan), optional Calibrated local A/B routing savings (striped teal), and negative retry/over-delegation costs (crimson).">Live Saved Tokens (by type)</span>
-            <span class="col-whiskers" data-tip-title="P50 / P90 Per-Tree Distribution" data-tip-body="Visualizes typical median session savings (cyan P50 diamond) versus top-10% heavy session savings (amber P90 diamond) on a shared scale.">P50 / P90 Scale</span>
-            <span id="chart1-head-p50" class="col-num" tabindex="0" data-tip-title="P50 (Median Session Savings)" data-tip-body="50th percentile per project: half of matching trees in that project saved at least this many tokens. Resists marathon outliers. If pre-plugin 0-saving chats outnumber governed chats in '&gt;= 1 read', P50 is truthfully 0 -- click 'Governed' to see typical governed savings.">P50</span>
-            <span id="chart1-head-p90" class="col-num" tabindex="0" data-tip-title="P90 (Heavy Session Savings)" data-tip-body="90th percentile per project: top-10% heavy multi-agent or multi-file sessions in that project saved at least this many tokens.">P90</span>
-            <span id="chart1-head-pct" class="col-pct" tabindex="0" data-tip-title="Project Savings %" data-tip-body="Token-weighted savings rate for each project: Net Saved / (Actual + Net Saved) across all matching trees.">Savings %</span>
+        <div class="proj-toolbar">
+          <button type="button" id="chart1-hide-zero" class="pill-btn pill-sm hidden" aria-pressed="false" data-tip-title="Hide Zero-Savings Projects" data-tip-body="Opt-in display toggle hiding projects with 0 saved tokens. Defaults to OFF so every matching project stays visible.">Hide 0-saved projects (0)</button>
+        </div>
+
+        <div class="proj-table-wrap" role="table" aria-label="Live Savings by Project">
+          <div role="rowgroup">
+            <div class="proj-grid proj-grid-head" role="row">
+              <span class="col-proj" role="columnheader" data-tip-title="Workspace / Project" data-tip-body="Derived from safe workspace folder basenames (never exposes user paths; masked as Project #1..N when Streamer Mode is enabled).">Project</span>
+              <span class="col-bars" role="columnheader" data-tip-title="Live Saved Tokens (by Attribution Type)" data-tip-body="Horizontal bar stack showing Enforced direct savings (emerald-cyan), Guided voluntary 1b savings (sky-blue), optional Calibrated local A/B routing savings (striped teal), and negative retry/over-delegation costs (crimson).">Live Saved Tokens (by type)</span>
+              <span class="col-whiskers" role="columnheader" data-tip-title="P50 / P90 Per-Tree Distribution" data-tip-body="Visualizes typical median session savings (cyan P50 diamond) versus top-10% heavy session savings (amber P90 diamond) on a shared scale.">P50 / P90 Scale</span>
+              <span id="chart1-head-p50" class="col-num" role="columnheader" tabindex="0" data-tip-title="P50 (Median Session Savings)" data-tip-body="50th percentile per project: half of matching trees in that project saved at least this many tokens. Resists marathon outliers. If pre-plugin 0-saving chats outnumber governed chats in '&gt;= 1 read', P50 is truthfully 0 -- click 'Governed' to see typical governed savings.">P50</span>
+              <span id="chart1-head-p90" class="col-num" role="columnheader" tabindex="0" data-tip-title="P90 (Heavy Session Savings)" data-tip-body="90th percentile per project: top-10% heavy multi-agent or multi-file sessions in that project saved at least this many tokens.">P90</span>
+              <span id="chart1-head-pct" class="col-pct" role="columnheader" tabindex="0" data-tip-title="Project Savings %" data-tip-body="Token-weighted savings rate for each project: Net Saved / (Actual + Net Saved) across all matching trees.">Savings %</span>
+            </div>
           </div>
           <div id="proj-rows" class="proj-rows" role="rowgroup"></div>
         </div>
 
         <div class="proj-footer">
           <div class="proj-legend" aria-label="Chart Legend">
-            <span class="legend-item" data-tip-title="Verified (Direct Savings)" data-tip-body="Directly measured per-session savings from duplicate-read blocks (1a), line-range slicing (1b), and lean subagent tool-header shedding (1d).">
+            <span class="legend-item" data-tip-title="Enforced (Causal Savings)" data-tip-body="Directly measured hook-enforced savings from duplicate-read blocks (1a), post-denial line-range slicing (1b), and lean subagent tool-header shedding (1d).">
               <span class="swatch swatch-verified" aria-hidden="true"></span>
-              <span>Verified (direct)</span>
+              <span>Enforced (causal)</span>
+            </span>
+            <span class="legend-item" data-tip-title="Guided (Voluntary 1b)" data-tip-body="Directly measured rule-guided savings from proactive bounded line-range reads in governed sessions without needing a hook denial first.">
+              <span class="swatch swatch-guided" aria-hidden="true"></span>
+              <span>Guided (voluntary 1b)</span>
             </span>
             <span class="legend-item" data-tip-title="Calibrated (Local A/B Routing)" data-tip-body="Optional Tier-2 routing savings derived strictly from local A/B benchmark calibration files when 'Verified + Calibrated Routing' is selected (0 when absent).">
               <span class="swatch swatch-calibrated" aria-hidden="true"></span>
@@ -367,7 +386,7 @@
 
         <div class="chart2-body">
           <div id="ts-canvas-wrap" class="ts-canvas-wrap">
-            <canvas id="timeseries-canvas" class="ts-canvas" aria-label="Token savings over time chart"></canvas>
+            <canvas id="timeseries-canvas" class="ts-canvas" role="img" tabindex="0" aria-label="Token savings over time chart"></canvas>
             <div id="timeseries-tooltip" class="ts-tooltip hidden" role="status" aria-live="polite"></div>
           </div>
 

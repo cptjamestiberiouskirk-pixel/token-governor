@@ -5434,3 +5434,1466 @@ test('server: /api/timeseries locks completed buckets to wall-clock boundaries a
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+
+// ---------------------------------------------------------------------------
+// Step 8 regressions: tiers, scoped metadata, source filter, WebGL & UI VM
+
+test('Step 8 T1: attribution tiers (causal/verified/all), mechanismsDetailed, and Mode 2 1b telescope expansion reconciliation', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-s8-t1-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  const abDir = path.join(tmp, 'ab-results');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+  fs.mkdirSync(path.join(abDir, 'run-01'), { recursive: true });
+  fs.writeFileSync(
+    path.join(abDir, 'run-01', 'ab-summary.json'),
+    JSON.stringify({ baselineTokens: 400000, governedTokens: 80000 }),
+  );
+
+  const CONV_ROOT = 'd1000001-0000-4000-8000-000000000001';
+  const CONV_SUB = 'd1000001-0000-4000-8000-000000000002';
+
+  const dupBody = listing(1, 50, 50, () => 'a'.repeat(40));
+  const dup = dupMsg('dup.md', '11223344', 2);
+  const enfBody = listing(1, 300, 1000, () => 'b'.repeat(55));
+  const rngEnf = rangeMsg('enf.md', 58000, 1000, 600);
+  const tele1 = listing(1, 500, 1000, () => 'x'.repeat(57));
+  const tele2 = listing(501, 1000, 1000, () => 'x'.repeat(57));
+  const rngTele = rangeMsg('tele.md', 58000, 1000, 600);
+  const guidedBody = listing(1, 200, 1000, () => 'g'.repeat(55));
+
+  writeTranscript(brain, CONV_ROOT, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'start' },
+    planner(1, 10, { input: 30000, cacheRead: 35000, output: 100, calls: [readCall('/w/dup.md', 1, 50)] }),
+    generic(2, 11, dupBody),
+    planner(3, 20, { input: 2000, cacheRead: 65000, output: 80, calls: [readCall('/w/dup.md', 1, 50)] }),
+    denied(4, 21, dup),
+    planner(5, 30, { input: 1500, cacheRead: 66000, output: 80, calls: [readCall('/w/enf.md')] }),
+    denied(6, 31, rngEnf),
+    planner(7, 40, { input: 2000, cacheRead: 66500, output: 80, calls: [readCall('/w/enf.md', 1, 300)] }),
+    generic(8, 41, enfBody),
+    planner(9, 45, { input: 1500, cacheRead: 68000, output: 80, calls: [readCall('/w/tele.md')] }),
+    denied(10, 46, rngTele),
+    planner(11, 50, { input: 2000, cacheRead: 68500, output: 80, calls: [readCall('/w/tele.md', 1, 500)] }),
+    generic(12, 51, tele1),
+    // Bucket 1 (60..119s): proactive 1b_guided slice + 1d lean-worker subagent
+    planner(13, 70, { input: 2000, cacheRead: 72000, output: 80, calls: [readCall('/w/guided.md', 1, 200)] }),
+    generic(14, 71, guidedBody),
+    planner(15, 90, {
+      input: 2000,
+      cacheRead: 76000,
+      output: 100,
+      calls: [{ name: 'invoke_subagent', args: { Model: 'm', Prompt: 'work', Role: 'worker', TypeName: 'lean-worker' } }],
+    }),
+    generic(16, 91, `Created the following subagent:\n{"conversationId": "${CONV_SUB}"}`),
+    // Bucket 2 (120..179s): interim turn
+    planner(17, 140, { input: 1500, cacheRead: 80000, output: 70 }),
+    // Bucket 3 (180..239s): second half of tele.md -> 100% coverage -> negative 1b uncached delta in Mode 2
+    planner(18, 190, { input: 2000, cacheRead: 82000, output: 80, calls: [readCall('/w/tele.md', 501, 1000)] }),
+    generic(19, 191, tele2),
+    planner(20, 210, { input: 1500, cacheRead: 86000, output: 60 }),
+  ]);
+  writeTranscript(brain, CONV_SUB, [
+    planner(1, 95, { input: 8000, output: 50 }),
+    planner(2, 105, { input: 1000, cacheRead: 8000, output: 50 }),
+  ]);
+
+  fs.writeFileSync(
+    path.join(tel, 'events-2026-12.jsonl'),
+    JSON.stringify({ v: 1, ts: TS0 + 15000, ev: 'confirm_read', convId: CONV_ROOT, projId: 't1proj', projName: 'T1 Project' }) + '\n',
+  );
+
+  const srv = S.createDashboardServer({
+    port: 0,
+    now: () => TS0 + 300000,
+    indexerOptions: {
+      brainRoots: [{ path: brain, env: 'ide' }],
+      telemetryDir: tel,
+      abResultsDir: abDir,
+      watchTelemetry: false,
+      baselines: { ide: { research: 40000, self: 40000 } },
+    },
+  });
+
+  try {
+    const info = await srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+
+    // tier=causal: zero guidedDirectTokens, zero calibratedTokens, mechanisms sum === totalSavedTokens
+    const causalSnap = (await httpReq(info.port, '/api/snapshot?mode=1&tier=causal&cohort=all&window=all', { headers: auth })).json;
+    assert.equal(causalSnap.overall.guidedDirectTokens, 0);
+    assert.equal(causalSnap.kpis.guidedDirectTokens, 0);
+    assert.equal(causalSnap.overall.calibratedTokens, 0);
+    assert.equal(causalSnap.mechanisms.find((m) => m.key === '2').tokens, 0, 'causal tier excludes Tier-2 calibrated routing');
+    assert.ok(causalSnap.overall.enforcedDirectTokens > 0);
+    const causalMechSum = causalSnap.mechanisms.reduce((s, m) => s + m.tokens, 0);
+    assert.ok(Math.abs(causalMechSum - causalSnap.kpis.totalSavedTokens) < 1e-6);
+
+    // tier=verified: enforced + guided reconciliation, mechanismsDetailed order, timeseries summary & buckets
+    const verSnap = (await httpReq(info.port, '/api/snapshot?mode=1&tier=verified&cohort=all&window=all', { headers: auth })).json;
+    assert.ok(verSnap.overall.enforcedDirectTokens > 0);
+    assert.ok(verSnap.overall.guidedDirectTokens > 0);
+    assert.ok(
+      Math.abs((verSnap.overall.enforcedDirectTokens + verSnap.overall.guidedDirectTokens) - verSnap.overall.verifiedTokens) < 1e-6,
+    );
+    assert.ok(
+      Math.abs((verSnap.kpis.enforcedDirectTokens + verSnap.kpis.guidedDirectTokens) - verSnap.overall.verifiedTokens) < 1e-6,
+    );
+    assert.deepEqual(
+      verSnap.mechanismsDetailed.map((m) => m.key),
+      ['1a', '1b_enforced', '1b_guided', '1d', '2', '1c_1e'],
+    );
+
+    const verTs = (await httpReq(
+      info.port,
+      `/api/timeseries?mode=1&tier=verified&cohort=all&startMs=${TS0}&endMs=${TS0 + 300000}&bucket=1m`,
+      { headers: auth },
+    )).json;
+    assert.ok(Math.abs(verTs.summary.enforcedDirectTokens - verSnap.overall.enforcedDirectTokens) < 1e-6);
+    assert.ok(Math.abs(verTs.summary.guidedDirectTokens - verSnap.overall.guidedDirectTokens) < 1e-6);
+    let verBucketVerified = 0;
+    let verBucketNet = 0;
+    for (const b of verTs.buckets) {
+      assert.equal(typeof b.enforcedDirectTokens, 'number');
+      assert.equal(typeof b.guidedDirectTokens, 'number');
+      assert.ok(Math.abs((b.enforcedDirectTokens + b.guidedDirectTokens) - b.verifiedTokens) < 1e-6);
+      verBucketVerified += b.verifiedTokens;
+      verBucketNet += b.netTokens;
+    }
+    assert.ok(Math.abs(verBucketVerified - verTs.summary.verifiedTokens) < 1e-6);
+    assert.ok(Math.abs(verBucketNet - verTs.summary.netTokens) < 1e-6);
+
+    // Pre-rollback sub-window [TS0, TS0 + 179999] has no cross-bucket 1b sign reversal: exact per-bucket reconciliation
+    const subSnap = (await httpReq(
+      info.port,
+      `/api/snapshot?mode=1&tier=verified&cohort=all&startMs=${TS0}&endMs=${TS0 + 179999}`,
+      { headers: auth },
+    )).json;
+    const subTs = (await httpReq(
+      info.port,
+      `/api/timeseries?mode=1&tier=verified&cohort=all&startMs=${TS0}&endMs=${TS0 + 179999}&bucket=1m`,
+      { headers: auth },
+    )).json;
+    const subBucketEnf = subTs.buckets.reduce((s, b) => s + b.enforcedDirectTokens, 0);
+    const subBucketGuid = subTs.buckets.reduce((s, b) => s + b.guidedDirectTokens, 0);
+    assert.ok(Math.abs(subBucketEnf - subTs.summary.enforcedDirectTokens) < 1e-6);
+    assert.ok(Math.abs(subTs.summary.enforcedDirectTokens - subSnap.kpis.enforcedDirectTokens) < 1e-6);
+    assert.ok(Math.abs(subBucketGuid - subTs.summary.guidedDirectTokens) < 1e-6);
+    assert.ok(Math.abs(subTs.summary.guidedDirectTokens - subSnap.kpis.guidedDirectTokens) < 1e-6);
+
+    // tier=all: Tier-2 calibration applies
+    const allSnap = (await httpReq(info.port, '/api/snapshot?mode=1&tier=all&cohort=all&window=all', { headers: auth })).json;
+    assert.ok(allSnap.overall.calibratedTokens > 0);
+
+    // Mode 2 telescope expansion: negative uncached 1b in bucket 3 reconciles with summary and snapshot
+    const m2Snap = (await httpReq(info.port, '/api/snapshot?mode=2&tier=verified&cohort=all&window=all', { headers: auth })).json;
+    const m2Ts = (await httpReq(
+      info.port,
+      `/api/timeseries?mode=2&tier=verified&cohort=all&startMs=${TS0}&endMs=${TS0 + 300000}&bucket=1m`,
+      { headers: auth },
+    )).json;
+    const b3 = m2Ts.buckets.find((b) => b.tsMs === TS0 + 180000);
+    assert.ok(b3 && b3.netTokens < 0, 'Mode 2 telescope expansion produces negative 1b bucket at t=180s');
+    assert.ok(Math.abs(m2Ts.summary.verifiedTokens - m2Snap.overall.verifiedTokens) < 1e-6);
+    assert.ok(Math.abs(m2Ts.summary.negativeTokens - m2Snap.overall.negativeTokens) < 1e-6);
+    assert.ok(Math.abs(m2Ts.summary.netTokens - m2Snap.overall.netSavedTokens) < 1e-6);
+    const m2BucketSum = m2Ts.buckets.reduce((s, b) => s + b.netTokens, 0);
+    assert.ok(Math.abs(m2BucketSum - m2Ts.summary.netTokens) < 1e-6);
+    assert.ok(Math.abs(m2Ts.summary.netTokens - m2Snap.kpis.totalSavedTokens) < 1e-6);
+  } finally {
+    await srv.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Step 8 T2: Mode 4 multi-tree peaking & bucket reconciliation across deltaPeak=0 and shared/distinct buckets', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-s8-t2-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const CONV_M0 = 'd2000001-0000-4000-8000-000000000001';
+  const CONV_M1 = 'd2000001-0000-4000-8000-000000000002';
+  const CONV_M2 = 'd2000001-0000-4000-8000-000000000003';
+  const CONV_M3 = 'd2000001-0000-4000-8000-000000000004';
+
+  const enfSlice = listing(1, 300, 1000, () => 'e'.repeat(55));
+  const guidedSlice = listing(1, 200, 1000, () => 'g'.repeat(55));
+  const smallBody = listing(1, 50, 50, () => 's'.repeat(40));
+
+  // Tree M0: deltaPeak === 0 in bucket 1
+  writeTranscript(brain, CONV_M0, [
+    planner(1, 70, { input: 20000, output: 50 }),
+    planner(2, 80, { input: 1000, cacheRead: 25000, output: 50 }),
+  ]);
+
+  // Tree M1: enforced 1b peaking at t=85s (bucket 1: 60..119s)
+  writeTranscript(brain, CONV_M1, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(60), content: 'm1' },
+    planner(1, 65, { input: 20000, output: 50, calls: [readCall('/w/m1.md')] }),
+    denied(2, 66, rangeMsg('m1.md', 58000, 1000, 600)),
+    planner(3, 75, { input: 5000, cacheRead: 25000, output: 50, calls: [readCall('/w/m1.md', 1, 300)] }),
+    generic(4, 76, enfSlice),
+    planner(5, 85, { input: 5000, cacheRead: 35000, output: 50 }),
+  ]);
+
+  // Tree M2: guided 1b peaking at t=105s (bucket 1: 60..119s, shared with M1)
+  writeTranscript(brain, CONV_M2, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(90), content: 'm2' },
+    { step_index: 1, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', created_at: iso(91), content: '[token-governor] active' },
+    planner(2, 95, { input: 5000, cacheRead: 35000, output: 50, calls: [readCall('/w/m2.md', 1, 200)] }),
+    generic(3, 96, guidedSlice),
+    planner(4, 105, { input: 5000, cacheRead: 40000, output: 50 }),
+  ]);
+
+  // Tree M3: enforced 1a peaking at t=210s (bucket 3: 180..239s, distinct bucket)
+  writeTranscript(brain, CONV_M3, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(185), content: 'm3' },
+    planner(1, 190, { input: 20000, output: 50, calls: [readCall('/w/m3.md', 1, 50)] }),
+    generic(2, 191, smallBody),
+    planner(3, 200, { input: 5000, cacheRead: 20000, output: 50, calls: [readCall('/w/m3.md', 1, 50)] }),
+    denied(4, 201, dupMsg('m3.md', 'abcd9999', 2)),
+    planner(5, 210, { input: 5000, cacheRead: 25000, output: 50 }),
+  ]);
+
+  const srv = S.createDashboardServer({
+    port: 0,
+    now: () => TS0 + 300000,
+    indexerOptions: {
+      brainRoots: [{ path: brain, env: 'ide' }],
+      telemetryDir: tel,
+      watchTelemetry: false,
+    },
+  });
+
+  try {
+    const info = await srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+
+    const m4Snap = (await httpReq(info.port, '/api/snapshot?mode=4&tier=verified&cohort=all&window=all', { headers: auth })).json;
+    const m4Ts = (await httpReq(
+      info.port,
+      `/api/timeseries?mode=4&tier=verified&cohort=all&startMs=${TS0}&endMs=${TS0 + 300000}&bucket=1m`,
+      { headers: auth },
+    )).json;
+
+    const bucketPeakSum = m4Ts.buckets.reduce((s, b) => s + b.peakSavedTokens, 0);
+    assert.ok(m4Snap.kpis.peakSavedTokens > 0);
+    assert.ok(Math.abs(bucketPeakSum - m4Ts.summary.deltaPeakTokens) < 1e-6);
+    assert.ok(Math.abs(m4Ts.summary.deltaPeakTokens - m4Snap.kpis.peakSavedTokens) < 1e-6);
+
+    const b1 = m4Ts.buckets.find((b) => b.tsMs === TS0 + 60000);
+    const b3 = m4Ts.buckets.find((b) => b.tsMs === TS0 + 180000);
+    assert.ok(b1 && b1.enforcedDirectTokens > 0 && b1.guidedDirectTokens > 0, 'bucket 1 combines M1 enforced + M2 guided peaks');
+    assert.ok(b3 && b3.enforcedDirectTokens > 0 && b3.peakSavedTokens > 0, 'bucket 3 captures M3 peak');
+    for (const b of m4Ts.buckets) {
+      assert.ok(
+        Math.abs((b.enforcedDirectTokens + b.guidedDirectTokens) - b.peakSavedTokens) < 1e-6,
+        'bucket enforced + guided === peakSavedTokens',
+      );
+    }
+
+    const m4CausalSnap = (await httpReq(info.port, '/api/snapshot?mode=4&tier=causal&cohort=all&window=all', { headers: auth })).json;
+    const m4CausalTs = (await httpReq(
+      info.port,
+      `/api/timeseries?mode=4&tier=causal&cohort=all&startMs=${TS0}&endMs=${TS0 + 300000}&bucket=1m`,
+      { headers: auth },
+    )).json;
+    assert.equal(m4CausalSnap.overall.guidedDirectTokens, 0);
+    const causalBucketSum = m4CausalTs.buckets.reduce((s, b) => s + b.peakSavedTokens, 0);
+    assert.ok(Math.abs(causalBucketSum - m4CausalSnap.kpis.peakSavedTokens) < 1e-6);
+    assert.ok(m4CausalSnap.kpis.peakSavedTokens < m4Snap.kpis.peakSavedTokens);
+  } finally {
+    await srv.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Step 8 T3 & T4: scoped metadata, liveContext isolation, window=all start, and governed P50/P90', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-s8-t34-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const NOW = TS0 + 3 * 3600 * 1000;
+  const smallFile = listing(1, 5, 5, () => 'u'.repeat(20));
+  const telLines = [];
+
+  // Project beta: 25 earlier ungoverned has_reads trees (0 saved tokens, diluting P50/P90 to 0)
+  for (let i = 1; i <= 25; i++) {
+    const cid = `d3000001-0000-4000-8000-${String(i).padStart(12, '0')}`;
+    const sec = (i - 1) * 10;
+    const fp = writeTranscript(brain, cid, [
+      planner(1, sec, { input: 5000, output: 30, calls: [readCall('/b/small.txt', 1, 5)] }),
+      generic(2, sec + 1, smallFile),
+    ]);
+    const mt = new Date(TS0 + (sec + 1) * 1000);
+    fs.utimesSync(fp, mt, mt);
+    // No telemetry: any telemetry event marks a tree governed (hasTelemetry), so these stay
+    // ungoverned pre-plugin trees (unassigned project) that dilute unfiltered has_reads P50/P90.
+  }
+
+  // Project beta: 1 older governed tree (so global governedTrees === 2 vs filteredGovernedTrees === 1)
+  const CONV_B_GOV = 'd3000002-0000-4000-8000-000000000001';
+  const bGovPath = writeTranscript(brain, CONV_B_GOV, [
+    planner(1, 300, { input: 20000, output: 50, calls: [readCall('/b/dup.txt', 1, 5)] }),
+    generic(2, 301, smallFile),
+    planner(3, 310, { input: 5000, cacheRead: 20000, output: 50, calls: [readCall('/b/dup.txt', 1, 5)] }),
+    denied(4, 311, dupMsg('dup.txt', 'bbbb1111', 2)),
+    planner(5, 320, { input: 5000, cacheRead: 25000, output: 50 }),
+  ]);
+  fs.utimesSync(bGovPath, new Date(TS0 + 320000), new Date(TS0 + 320000));
+  telLines.push(JSON.stringify({ v: 1, ts: TS0 + 305000, ev: 'confirm_read', convId: CONV_B_GOV, projId: 'beta', projName: 'Project Beta' }));
+
+  // Project alpha: governed tree starting AFTER all beta turns (t=615s)
+  const CONV_A_GOV = 'd3000003-0000-4000-8000-000000000001';
+  const aBody = listing(1, 40, 40, () => 'a'.repeat(50));
+  const aGovPath = writeTranscript(brain, CONV_A_GOV, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(615), content: 'alpha' },
+    planner(1, 620, { input: 20000, output: 60, calls: [readCall('/a/mod.js', 1, 40)] }),
+    generic(2, 621, aBody),
+    planner(3, 640, { input: 5000, cacheRead: 25000, output: 60, calls: [readCall('/a/mod.js', 1, 40)] }),
+    denied(4, 641, dupMsg('mod.js', 'aaaa2222', 2)),
+    planner(5, 660, { input: 5000, cacheRead: 30000, output: 60 }),
+  ]);
+  fs.utimesSync(aGovPath, new Date(TS0 + 660000), new Date(TS0 + 660000));
+  telLines.push(JSON.stringify({ v: 1, ts: TS0 + 625000, ev: 'confirm_read', convId: CONV_A_GOV, projId: 'alpha', projName: 'Project Alpha' }));
+
+  // Active 0-read chat in project alpha (near NOW) + active larger chat in project beta (most recent overall)
+  const CONV_A_ACT = 'd3000003-0000-4000-8000-000000000002';
+  const aActSec = Math.floor((NOW - TS0 - 60000) / 1000);
+  const aActPath = writeTranscript(brain, CONV_A_ACT, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(aActSec - 5), content: 'chat' },
+    planner(1, aActSec, { input: 25000, cacheRead: 0, output: 50 }),
+  ]);
+  fs.utimesSync(aActPath, new Date(NOW - 60000), new Date(NOW - 60000));
+  telLines.push(JSON.stringify({ v: 1, ts: NOW - 60000, ev: 'noop', convId: CONV_A_ACT, projId: 'alpha', projName: 'Project Alpha' }));
+
+  const CONV_B_ACT = 'd3000002-0000-4000-8000-000000000002';
+  const bActSec = Math.floor((NOW - TS0 - 30000) / 1000);
+  const bActPath = writeTranscript(brain, CONV_B_ACT, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(bActSec - 5), content: 'big' },
+    planner(1, bActSec, { input: 85000, cacheRead: 0, output: 50 }),
+  ]);
+  fs.utimesSync(bActPath, new Date(NOW - 30000), new Date(NOW - 30000));
+  telLines.push(JSON.stringify({ v: 1, ts: NOW - 30000, ev: 'noop', convId: CONV_B_ACT, projId: 'beta', projName: 'Project Beta' }));
+
+  fs.writeFileSync(path.join(tel, 'events-2026-12.jsonl'), telLines.join('\n') + '\n');
+
+  const srv = S.createDashboardServer({
+    port: 0,
+    now: () => NOW,
+    indexerOptions: {
+      brainRoots: [{ path: brain, env: 'ide' }],
+      telemetryDir: tel,
+      watchTelemetry: false,
+      now: () => NOW,
+    },
+  });
+
+  try {
+    const info = await srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+
+    const allSnap = (await httpReq(info.port, '/api/snapshot?cohort=has_reads&window=all', { headers: auth })).json;
+    assert.equal(allSnap.kpis.p50Tokens, 0, 'ungoverned beta trees dilute unfiltered has_reads P50 to 0');
+    assert.equal(allSnap.kpis.p90Tokens, 0, 'ungoverned beta trees dilute unfiltered has_reads P90 to 0');
+    assert.ok(allSnap.meta.governedP50Tokens > 0, 'governedP50Tokens stays positive');
+    assert.ok(allSnap.meta.governedP90Tokens > 0, 'governedP90Tokens stays positive');
+    // Governed: beta gov + alpha gov + 2 active chats carrying telemetry (hasTelemetry => governed).
+    assert.equal(allSnap.meta.governedTrees, 4);
+    assert.equal(allSnap.meta.activeConversations, 2);
+    assert.equal(allSnap.meta.liveContextTokens, 85000);
+    assert.equal(allSnap.meta.liveContextProjName, 'Project Beta');
+
+    const alphaSnap = (await httpReq(info.port, '/api/snapshot?projects=alpha&cohort=has_reads&window=all', { headers: auth })).json;
+    assert.equal(alphaSnap.meta.governedTrees, 4, 'global governedTrees remains global');
+    assert.equal(alphaSnap.meta.filteredGovernedTrees, 1, 'filteredGovernedTrees scopes to alpha has_reads trees');
+    assert.equal(alphaSnap.meta.activeConversations, 2, 'global activeConversations remains global');
+    assert.equal(alphaSnap.meta.filteredActiveConversations, 0, 'alpha 0-read active chat is outside the has_reads filtered trees');
+    const alphaAllSnap = (await httpReq(info.port, '/api/snapshot?projects=alpha&cohort=all&window=all', { headers: auth })).json;
+    assert.equal(alphaAllSnap.meta.filteredGovernedTrees, 2, 'cohort=all alpha includes the governed active chat');
+    assert.equal(alphaAllSnap.meta.filteredActiveConversations, 1, 'filteredActiveConversations scopes to alpha active chat');
+    assert.equal(alphaSnap.meta.liveContextTokens, 25000, 'alpha 0-read active chat populates liveContext even under cohort=has_reads');
+    assert.equal(alphaSnap.meta.mostRecentContextTokens, 25000);
+    assert.equal(alphaSnap.meta.maxActiveContextTokens, 25000, 'excludes beta 85K active chat');
+    assert.equal(alphaSnap.meta.liveContextProjName, 'Project Alpha');
+    assert.equal(alphaSnap.meta.firewallZone, 'COLD');
+    assert.ok(alphaSnap.meta.governedP50Tokens > 0);
+    assert.ok(alphaSnap.meta.governedP90Tokens > 0);
+
+    const alphaTs = (await httpReq(
+      info.port,
+      '/api/timeseries?projects=alpha&cohort=has_reads&window=all&bucket=1m',
+      { headers: auth },
+    )).json;
+    assert.ok(alphaTs.startMs >= TS0 + 600000, `window=all startMs (${alphaTs.startMs}) starts at alpha earliest turn, after beta TS0 (${TS0})`);
+  } finally {
+    await srv.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Step 8 T5: host source filter, disambiguated duplicate projName, safe projParentHint, and Mode 4 peakCoordSource', async () => {
+  const crypto = require('crypto');
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-s8-t5-'));
+  const brain = path.join(tmp, 'brain');
+  const claude = path.join(tmp, 'claude');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(path.join(claude, 'cl-proj'), { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const wsA = path.join(tmp, 'teamA', 'dup-app');
+  const wsB = path.join(tmp, 'teamB', 'dup-app');
+  const wsTemp = path.join(tmp, 'temp', 'dup-app');
+  const wsDot = path.join(tmp, '.hidden', 'dup-app');
+  for (const w of [wsA, wsB, wsTemp, wsDot]) fs.mkdirSync(path.join(w, '.git'), { recursive: true });
+
+  const smallBody = listing(1, 30, 30, () => 'd'.repeat(40));
+
+  // Antigravity tree under teamA/dup-app
+  const CONV_AG_A = 'd5000001-0000-4000-8000-000000000001';
+  writeTranscript(brain, CONV_AG_A, [
+    planner(1, 10, { input: 20000, output: 50, calls: [readCall(path.join(wsA, 'a.js'), 1, 30)] }),
+    generic(2, 11, smallBody),
+    planner(3, 20, { input: 5000, cacheRead: 20000, output: 50, calls: [readCall(path.join(wsA, 'a.js'), 1, 30)] }),
+    denied(4, 21, dupMsg('a.js', '1111aaaa', 2)),
+    planner(5, 30, { input: 5000, cacheRead: 25000, output: 50 }),
+  ]);
+
+  // Antigravity tree under generic parent temp/dup-app
+  const CONV_AG_TMP = 'd5000001-0000-4000-8000-000000000002';
+  writeTranscript(brain, CONV_AG_TMP, [
+    planner(1, 40, { input: 10000, output: 40, calls: [readCall(path.join(wsTemp, 't.js'), 1, 30)] }),
+    generic(2, 41, smallBody),
+  ]);
+
+  // Antigravity tree under dot parent .hidden/dup-app
+  const CONV_AG_DOT = 'd5000001-0000-4000-8000-000000000003';
+  writeTranscript(brain, CONV_AG_DOT, [
+    planner(1, 50, { input: 10000, output: 40, calls: [readCall(path.join(wsDot, 'h.js'), 1, 30)] }),
+    generic(2, 51, smallBody),
+  ]);
+
+  // Claude Code tree under teamB/dup-app with coordPeak > 200K
+  const clFile = path.join(wsB, 'big.js');
+  const clRead = Array.from({ length: 100 }, (_, i) => `${i + 1}\t${'c'.repeat(50)}`).join('\n');
+  fs.writeFileSync(
+    path.join(claude, 'cl-proj', 'cl-dup-b.jsonl'),
+    [
+      { type: 'attachment', timestamp: iso(60), attachment: { type: 'hook_additional_context', content: '[token-governor] SessionStart' } },
+      {
+        type: 'assistant',
+        timestamp: iso(61),
+        cwd: wsB,
+        message: {
+          id: 'cl_m1',
+          usage: { input_tokens: 5000, cache_creation_input_tokens: 0, cache_read_input_tokens: 205000, output_tokens: 100 },
+          content: [{ type: 'tool_use', id: 'tu_cl_b', name: 'Read', input: { file_path: clFile, offset: 1, limit: 100 } }],
+        },
+      },
+      {
+        type: 'user',
+        timestamp: iso(62),
+        cwd: wsB,
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_cl_b', content: clRead }] },
+        toolUseResult: { file: { startLine: 1, numLines: 100, totalLines: 1200 } },
+      },
+      {
+        type: 'assistant',
+        timestamp: iso(63),
+        cwd: wsB,
+        message: {
+          id: 'cl_m2',
+          usage: { input_tokens: 2000, cache_creation_input_tokens: 0, cache_read_input_tokens: 215000, output_tokens: 60 },
+          content: [{ type: 'text', text: 'done' }],
+        },
+      },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n',
+  );
+
+  const idx = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    claudeProjectsRoots: [claude],
+    telemetryDir: tel,
+    watchTelemetry: false,
+    now: () => TS0 + 300000,
+    resolveIdentity(ws) {
+      if (!ws) return { ...E.UNASSIGNED };
+      return {
+        projId: crypto.createHash('sha256').update(String(ws)).digest('hex').slice(0, 12),
+        projName: path.basename(String(ws)),
+      };
+    },
+  });
+
+  const srv = S.createDashboardServer({
+    indexer: idx,
+    port: 0,
+    now: () => TS0 + 300000,
+  });
+
+  try {
+    const info = await srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+
+    const trees = idx.getTrees();
+    assert.equal(trees.length, 4);
+    for (const t of trees) {
+      assert.deepEqual(Object.keys(t.project).sort(), ['projId', 'projName'], 'tree.project stays strictly { projId, projName }');
+    }
+    const tA = trees.find((t) => t.rootId === CONV_AG_A);
+    const tB = trees.find((t) => t.source === 'claude');
+    const tTmp = trees.find((t) => t.rootId === CONV_AG_TMP);
+    const tDot = trees.find((t) => t.rootId === CONV_AG_DOT);
+    assert.equal(tA.projParentHint, 'teamA');
+    assert.equal(tB.projParentHint, 'teamB');
+    assert.equal(Boolean(tTmp.projParentHint), false, 'generic temp parent rejected from projParentHint');
+    assert.equal(Boolean(tDot.projParentHint), false, 'dot .hidden parent rejected from projParentHint');
+
+    // 2-arg S.buildProjectsPayload(idx, now) works and disambiguates duplicate projNames
+    const twoArg = S.buildProjectsPayload(idx, TS0 + 300000);
+    const labels = twoArg.projects.map((p) => p.projLabel);
+    assert.equal(new Set(labels).size, twoArg.projects.length, 'duplicate projName produces distinct projLabels');
+    for (const lbl of labels) {
+      assert.equal(/[\\/]/.test(lbl), false, 'projLabel never contains raw path separators');
+      assert.ok(lbl.length > 0 && lbl.length <= 64);
+    }
+
+    // ?source=antigravity | claude | all across /api/snapshot, /api/timeseries, /api/projects
+    const pAg = (await httpReq(info.port, '/api/projects?source=antigravity', { headers: auth })).json;
+    const pCl = (await httpReq(info.port, '/api/projects?source=claude', { headers: auth })).json;
+    const pAll = (await httpReq(info.port, '/api/projects?source=all', { headers: auth })).json;
+    assert.equal(pAg.projects.length, 3);
+    assert.equal(pCl.projects.length, 1);
+    assert.equal(pAll.projects.length, 4);
+
+    const sAg = (await httpReq(info.port, '/api/snapshot?source=antigravity&cohort=all&window=all', { headers: auth })).json;
+    const sCl = (await httpReq(info.port, '/api/snapshot?source=claude&cohort=all&window=all', { headers: auth })).json;
+    const sAll = (await httpReq(info.port, '/api/snapshot?source=all&cohort=all&window=all', { headers: auth })).json;
+    assert.equal(sAg.overall.treeCount, 3);
+    assert.equal(sCl.overall.treeCount, 1);
+    assert.equal(sAll.overall.treeCount, 4);
+
+    const tsAg = (await httpReq(info.port, `/api/timeseries?source=antigravity&cohort=all&startMs=${TS0}&endMs=${TS0 + 300000}&bucket=1m`, { headers: auth })).json;
+    const tsCl = (await httpReq(info.port, `/api/timeseries?source=claude&cohort=all&startMs=${TS0}&endMs=${TS0 + 300000}&bucket=1m`, { headers: auth })).json;
+    assert.ok(Math.abs(tsAg.summary.netTokens - sAg.kpis.totalSavedTokens) < 1e-6);
+    assert.ok(Math.abs(tsCl.summary.netTokens - sCl.kpis.totalSavedTokens) < 1e-6);
+
+    // Mode 4 sets meta.peakCoordTokens and meta.peakCoordSource === 'claude'
+    const m4All = (await httpReq(info.port, '/api/snapshot?mode=4&source=all&cohort=all&window=all', { headers: auth })).json;
+    assert.ok(m4All.meta.peakCoordTokens > 200000);
+    assert.equal(m4All.meta.peakCoordSource, 'claude');
+  } finally {
+    await srv.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Step 8 T6: bounded-window readCount/duration/depth, Mode 1-2 guardedRate floor, and indexer onProgress', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-s8-t6-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const CONV_W = 'd6000001-0000-4000-8000-000000000001';
+  const CONV_W2 = 'd6000001-0000-4000-8000-000000000002';
+  const small = listing(1, 20, 20, () => 'w'.repeat(40));
+
+  // CONV_W: 6 earlier turns with reads in [0..100s], plus 2 read-free turns in [620..640s]
+  writeTranscript(brain, CONV_W, [
+    planner(1, 0, { input: 5000, output: 30, calls: [readCall('/w/old.md', 1, 20)] }),
+    generic(2, 1, small),
+    planner(3, 20, { input: 1000, cacheRead: 5000, output: 30 }),
+    planner(4, 40, { input: 1000, cacheRead: 6000, output: 30 }),
+    planner(5, 60, { input: 1000, cacheRead: 7000, output: 30 }),
+    planner(6, 80, { input: 1000, cacheRead: 8000, output: 30 }),
+    planner(7, 100, { input: 1000, cacheRead: 9000, output: 30 }),
+    planner(8, 620, { input: 1000, cacheRead: 10000, output: 30 }),
+    planner(9, 640, { input: 1000, cacheRead: 11000, output: 30 }),
+  ]);
+
+  // CONV_W2: 1 earlier read at t=10s + 1 in-window read at t=630s (same project 'winp')
+  writeTranscript(brain, CONV_W2, [
+    planner(1, 10, { input: 5000, output: 30, calls: [readCall('/w/old2.md', 1, 20)] }),
+    generic(2, 11, small),
+    planner(3, 630, { input: 1000, cacheRead: 5000, output: 30, calls: [readCall('/w/new2.md', 1, 20)] }),
+    generic(4, 631, small),
+  ]);
+
+  fs.writeFileSync(
+    path.join(tel, 'events-2026-12.jsonl'),
+    [
+      JSON.stringify({ v: 1, ts: TS0 + 5000, ev: 'confirm_read', convId: CONV_W, projId: 'winp', projName: 'Win Proj' }),
+      JSON.stringify({ v: 1, ts: TS0 + 15000, ev: 'confirm_read', convId: CONV_W2, projId: 'winp', projName: 'Win Proj' }),
+    ].join('\n') + '\n',
+  );
+
+  const progress = [];
+  const idx = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    telemetryDir: tel,
+    watchTelemetry: false,
+    now: () => TS0 + 900000,
+    onProgress: (ev) => progress.push(ev),
+  });
+  const srv = S.createDashboardServer({ indexer: idx, port: 0, now: () => TS0 + 900000 });
+
+  try {
+    const info = await srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+
+    assert.ok(progress.length > 0, 'onProgress emits events during start()');
+    assert.equal(progress[progress.length - 1].phase, 'done', 'onProgress finishes with phase: done');
+
+    // Unbounded window=all sees whole-tree turns, duration, and both reads
+    const fullAll = (await httpReq(info.port, '/api/snapshot?cohort=all&window=all', { headers: auth })).json;
+    assert.equal(fullAll.projects[0].readCount, 3, 'window=all counts all 3 reads across CONV_W + CONV_W2');
+    const fullDeep = (await httpReq(info.port, '/api/snapshot?cohort=all&window=all&depth=deep&duration=5to20m', { headers: auth })).json;
+    assert.equal(fullDeep.overall.treeCount, 1, 'CONV_W is deep + 5to20m over full window');
+
+    // Bounded window [600s, 900s] excludes outside-window turns and reads
+    const wq = `startMs=${TS0 + 600000}&endMs=${TS0 + 900000}`;
+    const bReads = (await httpReq(info.port, `/api/snapshot?cohort=has_reads&${wq}`, { headers: auth })).json;
+    assert.equal(bReads.overall.treeCount, 1, 'only CONV_W2 has an in-window read');
+    assert.equal(bReads.projects[0].readCount, 1, 'bounded window counts only the 1 in-window read');
+
+    const bDeep = (await httpReq(info.port, `/api/snapshot?cohort=all&depth=deep&${wq}`, { headers: auth })).json;
+    const bCold = (await httpReq(info.port, `/api/snapshot?cohort=all&depth=cold&${wq}`, { headers: auth })).json;
+    const bDurLong = (await httpReq(info.port, `/api/snapshot?cohort=all&duration=5to20m&${wq}`, { headers: auth })).json;
+    const bDurShort = (await httpReq(info.port, `/api/snapshot?cohort=all&duration=lt1m&${wq}`, { headers: auth })).json;
+    assert.equal(bDeep.overall.treeCount, 0, 'bounded window sees only 2 turns in CONV_W (not deep)');
+    assert.equal(bCold.overall.treeCount, 2, 'bounded window classifies both trees as cold');
+    assert.equal(bDurLong.overall.treeCount, 0, 'bounded window sees < 1m elapsed (not 5to20m)');
+    assert.equal(bDurShort.overall.treeCount, 2, 'bounded window classifies both trees as lt1m');
+
+    // Mode 1-2 guardedRate floor scales turn1 floor with actualValue(t1, mode, cw) when turn1 is mostly cached
+    const t1 = { convId: 'r', turnIdx: 0, tsMs: TS0 + 1000, input: 5000, cacheRead: 95000, output: 100, retryOutput: 0, ctx: 100000, isRoot: true };
+    const t2 = { convId: 'r', turnIdx: 1, tsMs: TS0 + 2000, input: 2000, cacheRead: 98000, output: 100, retryOutput: 0, ctx: 100000, isRoot: true };
+    const synFiltered = [{
+      tree: { turn1Ctx: 100000 },
+      turns: [t1, t2],
+      events: [{ convId: 'r', turnIdx: 1, tier: '1b', tsMs: TS0 + 2000, uncached: 5000, cached: 500 }],
+    }];
+    const agg1 = E.aggregate(synFiltered, 1, 0.1);
+    const agg2 = E.aggregate(synFiltered, 2);
+    const agg3 = E.aggregate(synFiltered, 3);
+    assert.ok(agg1.rate > (agg1.saved / (agg1.actual + agg1.saved + 100000)) * 100);
+    assert.ok(agg1.rate > (agg1.saved / Math.max(agg1.actual + agg1.saved, 100000, 1)) * 100, 'Mode 1 scales turn1 floor below raw turn1Ctx');
+    assert.ok(agg2.rate > (agg2.saved / Math.max(agg2.actual + agg2.saved, 100000, 1)) * 100, 'Mode 2 scales turn1 floor below raw turn1Ctx');
+    assert.equal(agg3.rate, agg3.saved / Math.max(agg3.actual + agg3.saved, 100000, 1) * 100, 'Mode 3 retains turn1Ctx floor');
+  } finally {
+    await srv.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Step 8 F1: stage-webgl.js handles webglcontextlost and webglcontextrestored without 2D fallback', () => {
+  const vm = require('node:vm');
+  const code = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'stage-webgl.js'), 'utf8');
+
+  let called2d = false;
+  const classes = new Set();
+  const canvasListeners = {};
+  const mockGl = {
+    VERTEX_SHADER: 1,
+    FRAGMENT_SHADER: 2,
+    COMPILE_STATUS: 3,
+    LINK_STATUS: 4,
+    TRIANGLES: 5,
+    createShader() { return {}; },
+    shaderSource() {},
+    compileShader() {},
+    getShaderParameter() { return true; },
+    deleteShader() {},
+    createProgram() { return {}; },
+    attachShader() {},
+    linkProgram() {},
+    getProgramParameter() { return true; },
+    deleteProgram() {},
+    createVertexArray() { return {}; },
+    getUniformLocation() { return {}; },
+    viewport() {},
+    useProgram() {},
+    bindVertexArray() {},
+    uniform2f() {},
+    uniform1f() {},
+    uniform3fv() {},
+    drawArrays() {},
+  };
+
+  const canvas = {
+    width: 0,
+    height: 0,
+    classList: {
+      add(n) { classes.add(n); },
+      remove(n) { classes.delete(n); },
+      contains(n) { return classes.has(n); },
+    },
+    addEventListener(n, fn) { (canvasListeners[n] ||= []).push(fn); },
+    getContext(kind) {
+      if (kind === '2d') { called2d = true; return null; }
+      if (kind === 'webgl2') return mockGl;
+      return null;
+    },
+  };
+
+  const sandbox = {
+    window: {
+      matchMedia() { return { matches: false }; },
+      devicePixelRatio: 1,
+      innerWidth: 1280,
+      innerHeight: 800,
+      addEventListener() {},
+    },
+    document: {
+      hidden: false,
+      getElementById(id) { return id === 'stage-webgl' ? canvas : null; },
+      addEventListener() {},
+    },
+    requestAnimationFrame() { return 1; },
+    cancelAnimationFrame() {},
+  };
+  vm.runInNewContext(code, sandbox);
+
+  assert.equal(sandbox.window.TGStage.isWebGL2(), true);
+  assert.equal(called2d, false);
+  assert.equal(classes.has('stage-webgl-fallback'), false);
+
+  let prevented = false;
+  for (const fn of canvasListeners.webglcontextlost || []) {
+    fn({ preventDefault() { prevented = true; } });
+  }
+  assert.equal(prevented, true, 'webglcontextlost calls ev.preventDefault()');
+  assert.equal(classes.has('stage-webgl-fallback'), true, 'webglcontextlost adds stage-webgl-fallback');
+  assert.equal(sandbox.window.TGStage.isWebGL2(), false);
+  assert.equal(called2d, false, 'webglcontextlost must NOT call getContext("2d")');
+
+  for (const fn of canvasListeners.webglcontextrestored || []) fn({});
+  assert.equal(sandbox.window.TGStage.isWebGL2(), true, 'webglcontextrestored restores isWebGL2()');
+  assert.equal(classes.has('stage-webgl-fallback'), false, 'webglcontextrestored clears stage-webgl-fallback');
+  assert.equal(called2d, false);
+});
+
+test('Step 8 F2-F4 & D1-D5: app.js VM behavior and index.html/styles.css accessibility/CSS checks', async () => {
+  const vm = require('node:vm');
+  const pubDir = path.join(__dirname, '..', 'dashboard', 'public');
+  const html = fs.readFileSync(path.join(pubDir, 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(pubDir, 'styles.css'), 'utf8');
+  const appCode = fs.readFileSync(path.join(pubDir, 'app.js'), 'utf8');
+
+  // Static checks on index.html & styles.css
+  assert.match(html, /class="proj-table-wrap"[^>]*role="table"/);
+  assert.match(html, /role="columnheader"/);
+  assert.match(html, /<canvas[^>]*id="timeseries-canvas"[^>]*role="img"[^>]*tabindex="0"/);
+  assert.match(html, /id="reactor-title"[^>]*>[^<]*\s<br>/);
+  assert.match(css, /\.proj-table-wrap\s*\{[^}]*overflow-x:\s*auto/);
+  assert.match(css, /@media\s*\(max-width:\s*1359px\)/);
+
+  // Rich queryable DOM mock
+  const byId = new Map();
+  const docListeners = {};
+  const allEls = [];
+
+  function parseSelector(sel) {
+    return sel.trim().split(/\s+/).map((part) => {
+      const mId = part.match(/#([A-Za-z0-9_-]+)/);
+      const mTag = part.match(/^([A-Za-z0-9_-]+)/);
+      const classes = [...part.matchAll(/\.([A-Za-z0-9_-]+)/g)].map((m) => m[1]);
+      const attrs = [...part.matchAll(/\[([A-Za-z0-9_-]+)(?:="([^"]*)")?\]/g)].map((m) => [m[1], m[2]]);
+      return { id: mId ? mId[1] : null, tag: mTag ? mTag[1].toUpperCase() : null, classes, attrs };
+    });
+  }
+
+  function matchSimple(el, spec) {
+    if (!el || typeof el !== 'object') return false;
+    if (spec.id && el.id !== spec.id) return false;
+    if (spec.tag && el.tagName !== spec.tag) return false;
+    for (const c of spec.classes) {
+      if (!el.classList || !el.classList.contains(c)) return false;
+    }
+    for (const [k, v] of spec.attrs) {
+      const got = el.getAttribute(k);
+      if (got === null || got === '') {
+        if (!el._hasAttr || !el._hasAttr(k)) return false;
+      }
+      if (v !== undefined && got !== v) return false;
+    }
+    return true;
+  }
+
+  function matchComplex(el, parts) {
+    if (!matchSimple(el, parts[parts.length - 1])) return false;
+    let cur = el.parentElement;
+    for (let i = parts.length - 2; i >= 0; i--) {
+      while (cur && !matchSimple(cur, parts[i])) cur = cur.parentElement;
+      if (!cur) return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  }
+
+  function queryInside(root, sel) {
+    const out = [];
+    const groups = sel.split(',').map(parseSelector);
+    const seen = new Set();
+    const visit = (node) => {
+      for (const parts of groups) {
+        if (matchComplex(node, parts) && !seen.has(node)) {
+          seen.add(node);
+          out.push(node);
+        }
+      }
+      for (const ch of node.children || []) visit(ch);
+    };
+    for (const ch of root.children || []) visit(ch);
+    return out;
+  }
+
+  const gradStops = [];
+  const mockCtx2d = {
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    font: '',
+    textAlign: 'left',
+    textBaseline: 'alphabetic',
+    globalAlpha: 1,
+    shadowColor: '',
+    shadowBlur: 0,
+    save() {},
+    restore() {},
+    scale() {},
+    setTransform() {},
+    clearRect() {},
+    fillRect() {},
+    strokeRect() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    bezierCurveTo() {},
+    quadraticCurveTo() {},
+    arc() {},
+    closePath() {},
+    fill() {},
+    stroke() {},
+    setLineDash() {},
+    fillText() {},
+    measureText(t) { return { width: String(t || '').length * 7 }; },
+    createLinearGradient() {
+      return {
+        addColorStop(off, col) { gradStops.push([off, col]); },
+      };
+    },
+  };
+
+  function makeEl(tag = 'div', id = '', initAttrs = {}, initClasses = []) {
+    const attrs = new Map();
+    const classes = new Set(initClasses);
+    const listeners = {};
+    const dataset = {};
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      id,
+      style: {},
+      textContent: '',
+      value: id === 'filter-duration' || id === 'filter-depth' ? 'all' : '',
+      type: '',
+      checked: false,
+      disabled: false,
+      width: 640,
+      height: 240,
+      tabIndex: 0,
+      focusCount: 0,
+      parentNode: null,
+      parentElement: null,
+      firstChild: null,
+      children: [],
+      dataset,
+      _hasAttr(k) { return attrs.has(k); },
+      get className() { return [...classes].join(' '); },
+      set className(v) {
+        classes.clear();
+        for (const c of String(v || '').trim().split(/\s+/)) if (c) classes.add(c);
+      },
+      classList: {
+        add(...names) { for (const n of names) if (n) classes.add(n); },
+        remove(...names) { for (const n of names) classes.delete(n); },
+        toggle(name, force) {
+          const next = force === undefined ? !classes.has(name) : !!force;
+          if (next) classes.add(name);
+          else classes.delete(name);
+          return next;
+        },
+        contains(name) { return classes.has(name); },
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k.startsWith('data-')) {
+          const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+          dataset[camel] = String(v);
+        }
+      },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : ''; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(n, fn) { (listeners[n] ||= []).push(fn); },
+      removeEventListener(n, fn) {
+        if (listeners[n]) listeners[n] = listeners[n].filter((f) => f !== fn);
+      },
+      trigger(n, ev = {}) {
+        const evt = {
+          target: el,
+          currentTarget: el,
+          preventDefault() {},
+          stopPropagation() {},
+          ...ev,
+        };
+        for (const fn of listeners[n] || []) fn(evt);
+        return evt;
+      },
+      focus() { el.focusCount++; },
+      appendChild(child) {
+        if (child && typeof child === 'object') {
+          child.parentNode = el;
+          child.parentElement = el;
+          el.children.push(child);
+          el.firstChild = el.children[0] || null;
+        }
+        return child;
+      },
+      removeChild(child) {
+        const i = el.children.indexOf(child);
+        if (i >= 0) el.children.splice(i, 1);
+        el.firstChild = el.children[0] || null;
+      },
+      replaceChildren(...nodes) {
+        el.children.length = 0;
+        el.firstChild = null;
+        for (const n of nodes) el.appendChild(n);
+      },
+      querySelectorAll(sel) { return queryInside(el, sel); },
+      querySelector(sel) { return queryInside(el, sel)[0] || null; },
+      closest(sel) {
+        const groups = sel.split(',').map(parseSelector);
+        let cur = el;
+        while (cur) {
+          for (const parts of groups) if (matchComplex(cur, parts)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      getBoundingClientRect() { return { width: 640, height: 240, left: 0, top: 0 }; },
+      getContext(kind) { return id === 'timeseries-canvas' && kind === '2d' ? mockCtx2d : null; },
+    };
+    for (const [k, v] of Object.entries(initAttrs)) el.setAttribute(k, v);
+    if (id) byId.set(id, el);
+    allEls.push(el);
+    return el;
+  }
+
+  const bodyEl = makeEl('body', 'doc-body');
+  const htmlEl = makeEl('html', 'doc-html', { 'data-theme': 'astral-teal' });
+  htmlEl.appendChild(bodyEl);
+
+  function getEl(id) {
+    if (!byId.has(id)) {
+      const initCls = id === 'hud-tooltip' || id === 'project-popover' || id === 'timeseries-tooltip' || id === 'kpi-dist-sub' || id === 'kpi-ceiling-strip' || id === 'auth-banner' || id === 'coarsen-badge'
+        ? ['hidden']
+        : [];
+      const el = makeEl(id === 'timeseries-canvas' ? 'canvas' : 'div', id, {}, initCls);
+      bodyEl.appendChild(el);
+    }
+    return byId.get(id);
+  }
+
+  // Register button groups expected by app.js
+  for (const w of ['15m', '1h', '6h', '24h', '7d', '30d', 'all']) {
+    const b = makeEl('button', `btn-win-${w}`, { 'data-window': w, 'aria-pressed': w === 'all' ? 'true' : 'false' }, w === 'all' ? ['pill-btn', 'active'] : ['pill-btn']);
+    bodyEl.appendChild(b);
+  }
+  for (const bkt of ['auto', '1m', '5m', '1h', '1d']) {
+    const b = makeEl('button', `btn-bkt-${bkt}`, { 'data-bucket': bkt, 'aria-pressed': bkt === 'auto' ? 'true' : 'false' }, bkt === 'auto' ? ['pill-btn', 'active'] : ['pill-btn']);
+    bodyEl.appendChild(b);
+  }
+  for (const m of ['1', '2', '3', '4']) {
+    const b = makeEl('button', `btn-mode-${m}`, { 'data-mode': m, 'aria-pressed': m === '1' ? 'true' : 'false' }, m === '1' ? ['mode-btn', 'active'] : ['mode-btn']);
+    bodyEl.appendChild(b);
+  }
+  for (const t of ['causal', 'verified', 'all']) {
+    const b = makeEl('button', `btn-tier-${t}`, { 'data-tier': t, 'aria-pressed': t === 'verified' ? 'true' : 'false' }, t === 'verified' ? ['tier-btn', 'active'] : ['tier-btn']);
+    bodyEl.appendChild(b);
+  }
+  for (const c of ['has_reads', 'governed', 'all', 'cold', 'deep']) {
+    const b = makeEl('button', `btn-cohort-${c}`, { 'data-cohort': c, 'aria-pressed': c === 'has_reads' ? 'true' : 'false' }, c === 'has_reads' ? ['pill-btn', 'active'] : ['pill-btn']);
+    bodyEl.appendChild(b);
+  }
+  for (const s of ['all', 'antigravity', 'claude']) {
+    const b = makeEl('button', `btn-src-${s}`, { 'data-source': s, 'aria-pressed': s === 'all' ? 'true' : 'false' }, s === 'all' ? ['pill-btn', 'active'] : ['pill-btn']);
+    bodyEl.appendChild(b);
+  }
+  for (const cw of ['0.1', '0.25']) {
+    const b = makeEl('button', `btn-cw-${cw}`, { 'data-cw': cw, 'aria-pressed': cw === '0.1' ? 'true' : 'false' }, cw === '0.1' ? ['cw-btn', 'active'] : ['cw-btn']);
+    bodyEl.appendChild(b);
+  }
+  for (const th of ['astral-teal', 'obsidian-razor']) {
+    const b = makeEl('button', `btn-th-${th}`, { 'data-theme-choice': th, 'aria-pressed': th === 'astral-teal' ? 'true' : 'false' }, th === 'astral-teal' ? ['theme-btn', 'active'] : ['theme-btn']);
+    bodyEl.appendChild(b);
+  }
+  for (const id of ['zone-pill-cold', 'zone-pill-warm', 'zone-pill-delegate', 'zone-pill-firewall', 'kpi-saved-pill', 'kpi-dist-sub', 'chart1-hide-zero', 'proj-rows', 'proj-total-label', 'proj-total-saved', 'proj-total-pct', 'mech-bar', 'mech-list', 'health-list', 'health-count', 'ts-canvas-wrap', 'timeseries-canvas', 'timeseries-tooltip', 'filter-start', 'filter-end', 'project-filter-btn', 'project-filter-label', 'project-popover', 'proj-select-all', 'proj-select-none', 'project-checklist', 'toggle-streamer', 'sse-pill', 'sse-label', 'hud-tooltip', 'hud-tooltip-title', 'hud-tooltip-body']) {
+    getEl(id);
+  }
+
+  let currentSnap = {
+    generatedAtMs: TS0 + 120000,
+    meta: {
+      mode: 1,
+      tier: 'verified',
+      cachedWeight: 0.1,
+      firewallZone: 'COLD',
+      liveContextTokens: 12000,
+      mostRecentContextTokens: 12000,
+      mostRecentFirewallZone: 'COLD',
+      maxActiveContextTokens: 12000,
+      liveContextProjName: 'dup-app (teamA)',
+      activeConversations: 3,
+      filteredActiveConversations: 1,
+      totalTrees: 6,
+      governedTrees: 5,
+      filteredGovernedTrees: 2,
+      governedP50Tokens: 12000,
+      governedP90Tokens: 45000,
+    },
+    overall: {
+      treeCount: 3,
+      netSavedTokens: 15000,
+      verifiedTokens: 15000,
+      enforcedDirectTokens: 10000,
+      guidedDirectTokens: 5000,
+      negativeTokens: 0,
+      calibratedTokens: 0,
+      actualTokens: 85000,
+      savingsPct: 15.0,
+      p50Tokens: 0,
+      p90Tokens: 0,
+    },
+    kpis: {
+      totalSavedTokens: 15000,
+      totalActualTokens: 85000,
+      savingsPct: 15.0,
+      p50Tokens: 0,
+      p90Tokens: 0,
+      enforcedDirectTokens: 10000,
+      guidedDirectTokens: 5000,
+      calibratedTokens: 0,
+      peakSavedTokens: 0,
+      ceilingMarginTokens: 123000,
+    },
+    projects: [
+      { projId: 'dup-a', projName: 'dup-app', projLabel: 'dup-app (teamA)', treeCount: 1, netSavedTokens: 10000, verifiedTokens: 10000, enforcedDirectTokens: 10000, guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 50000, savingsPct: 16.7, p50Tokens: 10000, p90Tokens: 10000 },
+      { projId: 'dup-b', projName: 'dup-app', projLabel: 'dup-app (teamB)', treeCount: 1, netSavedTokens: 5000, verifiedTokens: 5000, enforcedDirectTokens: 0, guidedDirectTokens: 5000, negativeTokens: 0, calibratedTokens: 0, actualTokens: 30000, savingsPct: 14.3, p50Tokens: 5000, p90Tokens: 5000 },
+      { projId: 'zero-p', projName: 'zero-proj', projLabel: 'zero-proj', treeCount: 1, netSavedTokens: 0, verifiedTokens: 0, enforcedDirectTokens: 0, guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 5000, savingsPct: 0, p50Tokens: 0, p90Tokens: 0 },
+    ],
+    mechanisms: [
+      { key: '1a', label: 'Duplicate-read blocks', tokens: 10000, pct: 66.7 },
+      { key: '1b', label: 'Range slicing', tokens: 5000, pct: 33.3 },
+    ],
+    mechanismsDetailed: [
+      { key: '1a', label: 'Duplicate-read blocks', tokens: 10000, pct: 66.7 },
+      { key: '1b_enforced', label: 'Range slicing (hook-enforced)', tokens: 0, pct: 0 },
+      { key: '1b_guided', label: 'Bounded range reads (rule / voluntary)', tokens: 5000, pct: 33.3 },
+      { key: '1d', label: 'Lean subagent shedding', tokens: 0, pct: 0 },
+      { key: '2', label: 'Calibrated routing (local A/B)', tokens: 0, pct: 0 },
+      { key: '1c_1e', label: 'Retry & over-delegation', tokens: 0, pct: 0 },
+    ],
+    gateHealth: [],
+  };
+
+  let currentTs = {
+    startMs: TS0,
+    endMs: TS0 + 180000,
+    effectiveBucketMs: 60000,
+    autoCoarsened: false,
+    summary: { savedTokens: 15000, verifiedTokens: 15000, enforcedDirectTokens: 10000, guidedDirectTokens: 5000, calibratedTokens: 0, negativeTokens: 0, netTokens: 15000, deltaPeakTokens: 0 },
+    buckets: [
+      // 100% calibrated bucket (cal === pos) and negative bucket
+      { tsMs: TS0, savedTokens: 10000, verifiedTokens: 0, enforcedDirectTokens: 0, guidedDirectTokens: 0, calibratedTokens: 10000, negativeTokens: 0, netTokens: 10000, peakSavedTokens: 0, turnCount: 1 },
+      { tsMs: TS0 + 60000, savedTokens: 5000, verifiedTokens: 5000, enforcedDirectTokens: 3000, guidedDirectTokens: 2000, calibratedTokens: 0, negativeTokens: -4000, netTokens: 1000, peakSavedTokens: 0, turnCount: 1 },
+      { tsMs: TS0 + 120000, savedTokens: 0, verifiedTokens: 0, enforcedDirectTokens: 0, guidedDirectTokens: 0, calibratedTokens: 0, negativeTokens: -2500, netTokens: -2500, peakSavedTokens: 0, turnCount: 1 },
+    ],
+  };
+
+  const currentProjects = {
+    projects: [
+      { projId: 'dup-a', projName: 'dup-app', projLabel: 'dup-app (teamA)', treeCount: 1 },
+      { projId: 'dup-b', projName: 'dup-app', projLabel: 'dup-app (teamB)', treeCount: 1 },
+      { projId: 'zero-p', projName: 'zero-proj', projLabel: 'zero-proj', treeCount: 1 },
+    ],
+  };
+
+  let openEs = null;
+  function CapturingES() {
+    this.readyState = 1;
+    this.listeners = {};
+    openEs = this;
+  }
+  CapturingES.prototype.addEventListener = function (n, fn) { this.listeners[n] = fn; };
+  CapturingES.prototype.close = function () { this.readyState = 2; };
+
+  let failFetchOnce = false;
+  const timers = [];
+  const sandbox = {
+    window: {
+      localStorage: { getItem() { return null; }, setItem() {} },
+      matchMedia() { return { matches: false }; },
+      EventSource: CapturingES,
+      devicePixelRatio: 1,
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    location: { search: '', pathname: '/' },
+    history: { replaceState() {} },
+    document: {
+      hidden: false,
+      documentElement: htmlEl,
+      body: bodyEl,
+      getElementById: getEl,
+      querySelectorAll(sel) { return queryInside(htmlEl, sel); },
+      querySelector(sel) { return queryInside(htmlEl, sel)[0] || null; },
+      createElement(tag) { return makeEl(tag); },
+      createElementNS(_ns, tag) { return makeEl(tag); },
+      createTextNode(s) { return { textContent: s }; },
+      addEventListener(n, fn) { (docListeners[n] ||= []).push(fn); },
+    },
+    getComputedStyle() { return { getPropertyValue() { return ''; } }; },
+    EventSource: CapturingES,
+    URLSearchParams,
+    setTimeout(fn) { timers.push(fn); return timers.length; },
+    clearTimeout() {},
+    setInterval() { return 1; },
+    clearInterval() {},
+    fetch: async (url) => {
+      if (failFetchOnce) {
+        failFetchOnce = false;
+        throw new Error('offline sim');
+      }
+      const u = String(url);
+      if (u.startsWith('/api/snapshot')) return { status: 200, ok: true, json: async () => currentSnap };
+      if (u.startsWith('/api/timeseries')) return { status: 200, ok: true, json: async () => currentTs };
+      return { status: 200, ok: true, json: async () => currentProjects };
+    },
+  };
+
+  vm.runInNewContext(appCode, sandbox);
+  await new Promise((r) => setImmediate(r));
+
+  const flush = async () => {
+    while (timers.length > 0) {
+      const fn = timers.shift();
+      fn();
+      await new Promise((r) => setImmediate(r));
+    }
+    await new Promise((r) => setImmediate(r));
+  };
+
+  // (a) #zone-pill-warm has NO 'hidden' class
+  assert.equal(getEl('zone-pill-warm').classList.contains('hidden'), false, '#zone-pill-warm must not be hidden');
+
+  // (b) #kpi-saved-pill uses filteredGovernedTrees (2 governed, not 5)
+  assert.match(getEl('kpi-saved-pill').textContent, /\b2 governed\b/);
+
+  // (c) #kpi-dist-sub shows governed P50/P90 note when kpis.p50Tokens === 0
+  assert.equal(getEl('kpi-dist-sub').classList.contains('hidden'), false);
+  assert.match(getEl('kpi-dist-sub').textContent, /12/);
+  assert.match(getEl('kpi-dist-sub').textContent, /45/);
+
+  // (d) #chart1-hide-zero defaults OFF (0-saved row visible) and clicking toggles hiding 0-saved rows
+  const hideZeroBtn = getEl('chart1-hide-zero');
+  assert.equal(hideZeroBtn.getAttribute('aria-pressed'), 'false');
+  assert.equal(getEl('proj-rows').children.length, 3, '0-saved project row shown when toggle defaults OFF');
+  hideZeroBtn.trigger('click');
+  assert.equal(hideZeroBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(getEl('proj-rows').children.length, 2, 'clicking #chart1-hide-zero hides 0-saved row');
+  hideZeroBtn.trigger('click');
+  assert.equal(getEl('proj-rows').children.length, 3, 'toggling back restores 0-saved row');
+
+  // (f) Chart 2 canvas renders 100% calibrated + negative areaGrad and responds to ArrowRight / Escape
+  assert.ok(gradStops.length > 0, 'Chart 2 canvas rendered gradient stops for calibrated/negative bars');
+  const tsCanvas = getEl('timeseries-canvas');
+  const tsTip = getEl('timeseries-tooltip');
+  tsCanvas.trigger('keydown', { key: 'ArrowRight' });
+  assert.equal(tsTip.classList.contains('hidden'), false, 'ArrowRight opens timeseries keyboard tooltip');
+  tsCanvas.trigger('keydown', { key: 'Escape' });
+  assert.equal(tsTip.classList.contains('hidden'), true, 'Escape closes timeseries tooltip');
+
+  // (g) & (i) Popover Escape closes & focuses #project-filter-btn; #proj-select-all clears selectedProjects -> 'All projects'
+  const popBtn = getEl('project-filter-btn');
+  const popover = getEl('project-popover');
+  popBtn.trigger('click');
+  assert.equal(popover.classList.contains('hidden'), false);
+  const checkInputs = queryInside(getEl('project-checklist'), 'input');
+  assert.ok(checkInputs.length >= 2);
+  checkInputs[0].checked = true;
+  checkInputs[0].trigger('change');
+  await flush();
+  assert.notEqual(getEl('project-filter-label').textContent, 'All projects');
+  getEl('proj-select-all').trigger('click');
+  await flush();
+  assert.equal(getEl('project-filter-label').textContent, 'All projects');
+
+  const focusBefore = popBtn.focusCount;
+  for (const fn of docListeners.keydown || []) fn({ key: 'Escape', target: popover, preventDefault() {} });
+  assert.equal(popover.classList.contains('hidden'), true, 'Escape closes #project-popover');
+  assert.ok(popBtn.focusCount > focusBefore, 'Escape calls focus() on #project-filter-btn');
+
+  // (h) Custom date clear restores [data-window="all"] aria-pressed="true" & 'active'
+  const winAllBtn = byId.get('btn-win-all');
+  const fStart = getEl('filter-start');
+  const fEnd = getEl('filter-end');
+  fStart.value = '2026-12-16T02:00';
+  fStart.trigger('change');
+  await flush();
+  assert.equal(winAllBtn.getAttribute('aria-pressed'), 'false');
+  assert.equal(winAllBtn.classList.contains('active'), false);
+  fStart.value = '';
+  fEnd.value = '';
+  fStart.trigger('change');
+  await flush();
+  assert.equal(winAllBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(winAllBtn.classList.contains('active'), true);
+
+  // (k) Streamer Mode masks duplicate projIds via distinct projLabels
+  getEl('toggle-streamer').trigger('click');
+  const streamerTexts = getEl('proj-rows').children.map((row) => {
+    const nameEl = queryInside(row, '.proj-name-text')[0];
+    return nameEl ? nameEl.textContent : '';
+  });
+  assert.ok(streamerTexts.some((t) => /^Project #\d+$/.test(t)), 'Streamer Mode masks project names');
+  assert.equal(new Set(streamerTexts).size, 3, 'duplicate projIds remain distinct under Streamer Mode');
+  getEl('toggle-streamer').trigger('click');
+
+  // (e) Negative totals & negative mechanism pct rendering
+  currentSnap = {
+    ...currentSnap,
+    overall: { ...currentSnap.overall, netSavedTokens: -5000, verifiedTokens: 0, enforcedDirectTokens: 0, guidedDirectTokens: 0, negativeTokens: -5000, actualTokens: 50000, savingsPct: -10.0 },
+    kpis: { ...currentSnap.kpis, totalSavedTokens: -5000, totalActualTokens: 50000, savingsPct: -10.0, enforcedDirectTokens: 0, guidedDirectTokens: 0 },
+    projects: [
+      { projId: 'dup-a', projName: 'dup-app', projLabel: 'dup-app (teamA)', treeCount: 1, netSavedTokens: -5000, verifiedTokens: 0, enforcedDirectTokens: 0, guidedDirectTokens: 0, negativeTokens: -5000, calibratedTokens: 0, actualTokens: 50000, savingsPct: -11.1, p50Tokens: -5000, p90Tokens: -5000 },
+    ],
+    mechanismsDetailed: [
+      { key: '1a', label: 'Duplicate-read blocks', tokens: 0, pct: 0 },
+      { key: '1c_1e', label: 'Retry & over-delegation', tokens: -5000, pct: -100 },
+    ],
+  };
+  openEs.listeners.update();
+  await flush();
+  assert.equal(getEl('proj-total-pct').classList.contains('is-neg'), true, '#proj-total-pct gets is-neg when negative');
+  const mechPcts = queryInside(getEl('mech-list'), '.mech-pct');
+  assert.ok(
+    mechPcts.some((el) => el.classList.contains('is-neg') && el.textContent.trim() === '-100.0%'),
+    'negative .mech-pct gets is-neg and renders signed percentage',
+  );
+
+  // (j) SSE 'offline' recovers to 'live' when readyState === 1 on successful refreshAll()
+  failFetchOnce = true;
+  if (openEs.listeners.error) openEs.listeners.error();
+  openEs.readyState = 2;
+  openEs.listeners.update();
+  await flush();
+  openEs.readyState = 1;
+  openEs.listeners.update();
+  await flush();
+  assert.equal(getEl('sse-pill').classList.contains('state-live'), true, 'SSE pill recovers to state-live when readyState === 1 on refreshAll()');
+  assert.equal(getEl('sse-label').textContent, 'LIVE');
+});
+
+test('PR #15 P2-1: clipped multi-agent peak cache key includes exact window bounds', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-pr15-p2-1-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const CONV_ROOT = 'e1500001-0000-4000-8000-000000000001';
+  const CONV_C1 = 'e1500001-0000-4000-8000-000000000002';
+  const CONV_C2 = 'e1500001-0000-4000-8000-000000000003';
+
+  const slice1 = listing(1, 300, 1000, () => 'x'.repeat(55));
+  const slice2 = listing(301, 700, 1000, () => 'y'.repeat(55));
+  const tiny = listing(1, 5, 5, () => 'z'.repeat(10));
+
+  writeTranscript(brain, CONV_ROOT, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(99), content: 'delegate' },
+    planner(1, 100, {
+      input: 65000,
+      output: 100,
+      calls: [
+        { id: 'c1', name: 'invoke_subagent', args: { Model: 'm', Prompt: 'child 1' } },
+        { id: 'c2', name: 'invoke_subagent', args: { Model: 'm', Prompt: 'child 2' } },
+      ],
+    }),
+    generic(2, 101, `Created the following subagent:\n{"conversationId": "${CONV_C1}"}`, { call_id: 'c1' }),
+    generic(3, 102, `Created the following subagent:\n{"conversationId": "${CONV_C2}"}`, { call_id: 'c2' }),
+  ]);
+
+  // child1 has an enforced 1b chain: high saving at t=50s, smaller positive saving at t=250s,
+  // with prior setup turns at t=-20s and t=-10s (outside both Window A and Window B).
+  writeTranscript(brain, CONV_C1, [
+    planner(1, -20, { input: 1000, output: 30, calls: [readCall('/w/big.md')] }),
+    denied(2, -19, rangeMsg('big.md', 58000, 1000, 800)),
+    planner(3, -10, { input: 1000, output: 30, calls: [readCall('/w/big.md', 1, 300)] }),
+    generic(4, -9, slice1),
+    planner(5, 50, { input: 2500, cacheRead: 62000, output: 30, calls: [readCall('/w/big.md', 301, 700)] }),
+    generic(6, 51, slice2),
+    planner(7, 250, { input: 2500, cacheRead: 62000, output: 30 }),
+  ]);
+
+  writeTranscript(brain, CONV_C2, [
+    planner(1, 150, { input: 5000, output: 30, calls: [readCall('/w/tiny.txt', 1, 5)] }),
+    generic(2, 151, tiny),
+  ]);
+
+  fs.writeFileSync(
+    path.join(tel, 'events-2026-12.jsonl'),
+    JSON.stringify({ v: 1, ts: TS0 + 105000, ev: 'noop', convId: CONV_ROOT, projId: 'clip-proj', projName: 'Clip Proj' }) + '\n',
+  );
+
+  const wAStart = TS0;
+  const wAEnd = TS0 + 200000;
+  const wBStart = TS0 + 80000;
+  const wBEnd = TS0 + 300000;
+
+  const idx1 = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    telemetryDir: tel,
+    watchTelemetry: false,
+    now: () => TS0 + 400000,
+  });
+  const srv1 = S.createDashboardServer({ indexer: idx1, port: 0, now: () => TS0 + 400000 });
+
+  const idx2 = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    telemetryDir: tel,
+    watchTelemetry: false,
+    now: () => TS0 + 400000,
+  });
+  const srv2 = S.createDashboardServer({ indexer: idx2, port: 0, now: () => TS0 + 400000 });
+
+  try {
+    const info1 = await srv1.start();
+    const auth1 = { Authorization: 'Bearer ' + info1.launchToken };
+    const info2 = await srv2.start();
+    const auth2 = { Authorization: 'Bearer ' + info2.launchToken };
+
+    // Confirm both clipped windows share identical turns.length, turns[0], turns[last], and events.length.
+    const fA = E.filterTrees(idx1.getTrees(), { windowStartMs: wAStart, windowEndMs: wAEnd })[0];
+    const fB = E.filterTrees(idx1.getTrees(), { windowStartMs: wBStart, windowEndMs: wBEnd })[0];
+    assert.equal(fA.turns.length, 3);
+    assert.equal(fB.turns.length, 3);
+    assert.equal(fA.turns[0].tsMs, TS0 + 100000);
+    assert.equal(fB.turns[0].tsMs, TS0 + 100000);
+    assert.equal(fA.turns[2].tsMs, TS0 + 150000);
+    assert.equal(fB.turns[2].tsMs, TS0 + 150000);
+    assert.equal(fA.events.length, 1);
+    assert.equal(fB.events.length, 1);
+
+    const qA = `mode=4&tier=verified&cohort=has_reads&startMs=${wAStart}&endMs=${wAEnd}`;
+    const qB = `mode=4&tier=verified&cohort=has_reads&startMs=${wBStart}&endMs=${wBEnd}`;
+
+    const snapA = (await httpReq(info1.port, `/api/snapshot?${qA}`, { headers: auth1 })).json;
+    await httpReq(info1.port, `/api/timeseries?${qA}&bucket=1m`, { headers: auth1 });
+
+    const snapB1 = (await httpReq(info1.port, `/api/snapshot?${qB}`, { headers: auth1 })).json;
+    const tsB1 = (await httpReq(info1.port, `/api/timeseries?${qB}&bucket=1m`, { headers: auth1 })).json;
+
+    const snapB2 = (await httpReq(info2.port, `/api/snapshot?${qB}`, { headers: auth2 })).json;
+    const tsB2 = (await httpReq(info2.port, `/api/timeseries?${qB}&bucket=1m`, { headers: auth2 })).json;
+
+    assert.ok(snapA.kpis.peakSavedTokens > snapB1.kpis.peakSavedTokens, 'Window A peak exceeds Window B peak');
+    assert.ok(snapB1.kpis.peakSavedTokens > 0, 'Window B retains positive deltaPeak');
+    assert.equal(snapB1.kpis.peakSavedTokens, snapB2.kpis.peakSavedTokens, 'Window B snapshot avoids stale Window A cache');
+    assert.equal(tsB1.summary.deltaPeakTokens, tsB2.summary.deltaPeakTokens, 'Window B timeseries avoids stale Window A cache');
+    assert.equal(snapB1.kpis.peakSavedTokens, tsB1.summary.deltaPeakTokens);
+  } finally {
+    await srv1.stop();
+    await srv2.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('PR #15 P2-2: replay-only cached 1a savings excluded from bounded-window read detection', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-pr15-p2-2-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const CONV_R = 'e1500002-0000-4000-8000-000000000001';
+  const docBody = listing(1, 50, 50, () => 'r'.repeat(40));
+
+  writeTranscript(brain, CONV_R, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'start' },
+    planner(1, 1, { input: 20000, output: 50, calls: [readCall('/r/doc.md', 1, 50)] }),
+    generic(2, 2, docBody),
+    planner(3, 10, { input: 2000, cacheRead: 20000, output: 50, calls: [readCall('/r/doc.md', 1, 50)] }),
+    denied(4, 11, dupMsg('doc.md', 'deadbeef', 2)),
+    planner(5, 20, { input: 1000, cacheRead: 21000, output: 50 }),
+    planner(6, 620, { input: 1000, cacheRead: 22000, output: 50 }),
+    planner(7, 640, { input: 1000, cacheRead: 23000, output: 50 }),
+  ]);
+
+  fs.writeFileSync(
+    path.join(tel, 'events-2026-12.jsonl'),
+    JSON.stringify({ v: 1, ts: TS0 + 11000, ev: 'deny_dup', convId: CONV_R, projId: 'replay-p', projName: 'Replay Proj' }) + '\n',
+  );
+
+  const idx = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    telemetryDir: tel,
+    watchTelemetry: false,
+    now: () => TS0 + 900000,
+  });
+  const srv = S.createDashboardServer({ indexer: idx, port: 0, now: () => TS0 + 900000 });
+
+  try {
+    const info = await srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+
+    const winStart = TS0 + 600000;
+    const winEnd = TS0 + 900000;
+    const inWin = E.filterTrees(idx.getTrees(), { windowStartMs: winStart, windowEndMs: winEnd });
+    assert.equal(inWin.length, 1);
+    assert.equal(inWin[0].events.length, 2);
+    assert.ok(inWin[0].events.every((e) => e.tier === '1a' && e.uncached === 0 && e.cached > 0), 'window carries replay-only 1a events');
+
+    const wq = `startMs=${winStart}&endMs=${winEnd}`;
+    const bReads = (await httpReq(info.port, `/api/snapshot?cohort=has_reads&${wq}`, { headers: auth })).json;
+    assert.equal(bReads.overall.treeCount, 0, 'bounded cohort=has_reads excludes replay-only turns');
+    assert.equal(bReads.projects.length, 0);
+
+    const bAll = (await httpReq(info.port, `/api/snapshot?cohort=all&${wq}`, { headers: auth })).json;
+    assert.equal(bAll.overall.treeCount, 1, 'bounded cohort=all retains the session');
+    assert.equal(bAll.overall.readCount, 0, 'bounded cohort=all reports readCount === 0');
+    assert.equal(bAll.projects[0].readCount, 0);
+
+    const fullReads = (await httpReq(info.port, '/api/snapshot?cohort=has_reads&window=all', { headers: auth })).json;
+    assert.equal(fullReads.overall.treeCount, 1, 'window=all + cohort=has_reads still includes the session');
+    assert.ok(fullReads.overall.readCount >= 2, 'window=all preserves full readCount >= 2');
+
+    // Synthetic mock tree lacking timestamp arrays must not count replay-only 1a events.
+    const mockFiltered = {
+      tree: { rootId: 'mock', members: [], turns: [{ tsMs: TS0 + 1000 }, { tsMs: TS0 + 620000 }] },
+      turns: [{ tsMs: TS0 + 620000 }],
+      events: [{ tier: '1a', tsMs: TS0 + 620000, uncached: 0, cached: 500 }],
+    };
+    assert.equal(S.estimateFilteredReadCount(mockFiltered, new Map(), winStart, winEnd, true), 0);
+  } finally {
+    await srv.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

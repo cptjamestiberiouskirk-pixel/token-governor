@@ -118,6 +118,8 @@ if (location.search) history.replaceState(null, '', location.pathname);
     endMs: null,
     duration: 'all',
     depth: 'all',
+    source: 'all',
+    hideZeroProjects: false,
     selectedProjects: new Set(),
     allProjects: [],
     maskIndex: new Map(),
@@ -126,6 +128,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     hoverIdx: -1,
     sseState: 'reconnecting',
     fetchSeq: 0,
+    activeAbort: null,
     refreshTimer: 0,
     fallbackTimer: 0,
     sse: null,
@@ -155,6 +158,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     kpiP50Value: document.getElementById('kpi-p50-value'),
     kpiP90Col: document.getElementById('kpi-p90-col'),
     kpiP90Value: document.getElementById('kpi-p90-value'),
+    kpiDistSub: document.getElementById('kpi-dist-sub'),
     kpiCeilingStrip: document.getElementById('kpi-ceiling-strip'),
     kpiCeilingValue: document.getElementById('kpi-ceiling-value'),
     reactorDonutWrap: document.getElementById('reactor-donut-wrap'),
@@ -174,6 +178,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     ctxSegDelegate: document.getElementById('ctx-seg-delegate'),
     ctxSegFirewall: document.getElementById('ctx-seg-firewall'),
     ctxBarMarker: document.getElementById('ctx-bar-marker'),
+    chart1HideZero: document.getElementById('chart1-hide-zero'),
     projRows: document.getElementById('proj-rows'),
     projTotalLabel: document.getElementById('proj-total-label'),
     projTotalSaved: document.getElementById('proj-total-saved'),
@@ -296,32 +301,36 @@ if (location.search) history.replaceState(null, '', location.pathname);
     return state.maskIndex.get(id);
   }
 
-  function displayProjName(projId, projName) {
+  function displayProjName(projId, projName, projLabel) {
     var idx = ensureMaskEntry(projId);
     if (state.streamerMode) {
       return 'Project #' + idx;
     }
-    return projName || 'General / No Workspace';
+    return projLabel || projName || 'General / No Workspace';
   }
 
-  function resolveLiveProjDisplay(rawProjName) {
+  function resolveLiveProjDisplay(rawProjName, rawProjId, rawProjLabel) {
     var raw = typeof rawProjName === 'string' ? rawProjName.trim() : '';
-    if (!raw) return '';
-    if (!state.streamerMode) return raw;
+    var lbl = typeof rawProjLabel === 'string' ? rawProjLabel.trim() : '';
+    if (!raw && !lbl && !rawProjId) return '';
+    if (!state.streamerMode) return lbl || raw;
+    if (rawProjId) {
+      return displayProjName(rawProjId, raw, lbl);
+    }
     var pool = state.allProjects || [];
     for (var i = 0; i < pool.length; i++) {
-      if (pool[i] && pool[i].projName === raw) {
-        return displayProjName(pool[i].projId, raw);
+      if (pool[i] && (pool[i].projName === raw || pool[i].projLabel === raw)) {
+        return displayProjName(pool[i].projId, raw, pool[i].projLabel);
       }
     }
     var snapProjs = state.snapshot && Array.isArray(state.snapshot.projects) ? state.snapshot.projects : [];
     for (var j = 0; j < snapProjs.length; j++) {
-      if (snapProjs[j] && snapProjs[j].projName === raw) {
-        return displayProjName(snapProjs[j].projId, raw);
+      if (snapProjs[j] && (snapProjs[j].projName === raw || snapProjs[j].projLabel === raw)) {
+        return displayProjName(snapProjs[j].projId, raw, snapProjs[j].projLabel);
       }
     }
     if (raw === 'General / No Workspace') {
-      return displayProjName('__unassigned__', raw);
+      return displayProjName('__unassigned__', raw, lbl);
     }
     return 'Masked Workspace';
   }
@@ -599,6 +608,9 @@ if (location.search) history.replaceState(null, '', location.pathname);
     sp.set('cohort', state.cohort);
     sp.set('duration', state.duration);
     sp.set('depth', state.depth);
+    if (state.source && state.source !== 'all') {
+      sp.set('source', state.source);
+    }
     if (state.selectedProjects.size > 0) {
       sp.set('projects', Array.from(state.selectedProjects).join(','));
     }
@@ -626,7 +638,6 @@ if (location.search) history.replaceState(null, '', location.pathname);
   function renderFirewallZone(zone) {
     var z = String(zone || 'COLD').toUpperCase();
     els.zoneCold.classList.toggle('active', z === 'COLD');
-    els.zoneWarm.classList.toggle('hidden', z !== 'WARM');
     els.zoneWarm.classList.toggle('active', z === 'WARM');
     els.zoneDelegate.classList.toggle('active', z === 'DELEGATE');
     els.zoneFirewall.classList.toggle('active', z === 'FIREWALL');
@@ -675,19 +686,35 @@ if (location.search) history.replaceState(null, '', location.pathname);
     els.kpiSavedValue.textContent = fmtInt(heroVal);
     els.kpiSavedValue.classList.toggle('is-negative', heroVal < 0);
 
-    var activeConvs = Number.isFinite(meta.activeConversations) ? meta.activeConversations : 0;
+    var activeConvs = Number.isFinite(meta.filteredActiveConversations)
+      ? meta.filteredActiveConversations
+      : (Number.isFinite(meta.activeConversations) ? meta.activeConversations : 0);
     var treeCount = snap.overall && Number.isFinite(snap.overall.treeCount) ? snap.overall.treeCount : 0;
-    var governedTrees = Number.isFinite(meta.governedTrees) ? meta.governedTrees : 0;
+    var governedTrees = Number.isFinite(meta.filteredGovernedTrees)
+      ? meta.filteredGovernedTrees
+      : (Number.isFinite(meta.governedTrees) ? meta.governedTrees : 0);
     els.kpiSavedPill.textContent =
       activeConvs + ' active convs / ' + treeCount + ' trees (' + governedTrees + ' governed)';
     els.kpiSavedPill.classList.remove('pill-emerald', 'pill-crimson');
     els.kpiSavedPill.classList.add(heroVal < 0 ? 'pill-crimson' : 'pill-emerald');
 
     var cwNote = state.mode === 1 ? ' (' + state.cachedWeight + 'x cached)' : '';
-    var tierNote = state.tier === 'verified' ? 'Verified only' : 'Verified + Calibrated';
+    var tierNote = state.tier === 'causal'
+      ? 'Causal enforced only'
+      : (state.tier === 'verified' ? 'Direct (Enforced + Guided)' : 'Direct + Calibrated');
+    var directSplitNote = '';
+    if (
+      state.tier !== 'causal' &&
+      Number.isFinite(kpis.enforcedDirectTokens) &&
+      Number.isFinite(kpis.guidedDirectTokens)
+    ) {
+      directSplitNote =
+        ' | Enforced: ' + fmtCompact(kpis.enforcedDirectTokens, false) +
+        ' / Guided: ' + fmtCompact(kpis.guidedDirectTokens, false);
+    }
     els.kpiSavedSub.textContent =
       'Actual context: ' + fmtCompact(kpis.totalActualTokens, false) + ' | ' +
-      modeInfo.short + cwNote + ' | ' + tierNote;
+      modeInfo.short + cwNote + ' | ' + tierNote + directSplitNote;
 
     setTipAttrs(
       els.kpiSavedCard,
@@ -700,7 +727,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     // Pure 360deg Savings Donut + Separate Docked Horizontal LIVE CTX Meter
     var lines = modeInfo.ringTitle.split('\n');
     while (els.reactorTitle.firstChild) els.reactorTitle.removeChild(els.reactorTitle.firstChild);
-    els.reactorTitle.appendChild(document.createTextNode(lines[0]));
+    els.reactorTitle.appendChild(document.createTextNode(lines[0] + ' '));
     els.reactorTitle.appendChild(document.createElement('br'));
     els.reactorTitle.appendChild(document.createTextNode(lines[1] || ''));
 
@@ -734,7 +761,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     var peakZone = peakActiveCtx >= 135000
       ? 'FIREWALL'
       : (peakActiveCtx >= 80000 ? 'DELEGATE' : (peakActiveCtx >= 60000 ? 'WARM' : 'COLD'));
-    var recentProj = resolveLiveProjDisplay(meta.liveContextProjName);
+    var recentProj = resolveLiveProjDisplay(meta.liveContextProjName, meta.liveContextProjId, meta.liveContextProjLabel);
     var projSuffix = recentProj ? ' (' + recentProj + ')' : '';
 
     els.reactorCtxVal.textContent = fmtCompact(liveCtx, false) + ' / 135K';
@@ -786,9 +813,34 @@ if (location.search) history.replaceState(null, '', location.pathname);
       'P90 Top-10%: ' + fmtInt(kpis.p90Tokens) + ' tokens / tree',
       P90_EXPLAIN
     );
+    if (els.kpiDistSub && els.kpiDistSub.classList) {
+      if (
+        state.cohort !== 'governed' &&
+        governedTrees > 0 &&
+        treeCount > governedTrees &&
+        Number.isFinite(meta.governedP50Tokens) &&
+        Number.isFinite(meta.governedP90Tokens)
+      ) {
+        var ungovPct = Math.round(((treeCount - governedTrees) / treeCount) * 100);
+        els.kpiDistSub.textContent =
+          '(' + ungovPct + '% ungoverned = 0) Governed (' + governedTrees + '): P50 ' +
+          fmtCompact(meta.governedP50Tokens, false) + ' / P90 ' + fmtCompact(meta.governedP90Tokens, false);
+        els.kpiDistSub.classList.remove('hidden');
+      } else {
+        els.kpiDistSub.classList.add('hidden');
+      }
+    }
     if (state.mode === 4) {
       els.kpiCeilingStrip.classList.remove('hidden');
-      els.kpiCeilingValue.textContent = fmtInt(kpis.ceilingMarginTokens) + ' tokens';
+      var ceilingText = fmtInt(kpis.ceilingMarginTokens) + ' tokens';
+      if (
+        (kpis.ceilingMarginTokens || 0) < 0 &&
+        meta.peakCoordSource === 'claude' &&
+        (meta.peakCoordTokens || 0) > 200000
+      ) {
+        ceilingText += ' (peak ' + fmtCompact(meta.peakCoordTokens, false) + ' in Claude Code 1M-window session)';
+      }
+      els.kpiCeilingValue.textContent = ceilingText;
     } else {
       els.kpiCeilingStrip.classList.add('hidden');
     }
@@ -806,13 +858,68 @@ if (location.search) history.replaceState(null, '', location.pathname);
     return seg;
   }
 
+  function projectDirectSplit(p) {
+    var ver = Math.max(0, (p && p.verifiedTokens) || 0);
+    var rawEnf = p && Number.isFinite(p.enforcedTokens)
+      ? p.enforcedTokens
+      : (p && Number.isFinite(p.enforcedDirectTokens) ? p.enforcedDirectTokens : NaN);
+    var rawGui = p && Number.isFinite(p.guidedTokens)
+      ? p.guidedTokens
+      : (p && Number.isFinite(p.guidedDirectTokens) ? p.guidedDirectTokens : NaN);
+    if (Number.isFinite(rawEnf) || Number.isFinite(rawGui)) {
+      return {
+        enf: Math.max(0, Number.isFinite(rawEnf) ? rawEnf : 0),
+        gui: Math.max(0, Number.isFinite(rawGui) ? rawGui : 0),
+      };
+    }
+    return { enf: ver, gui: 0 };
+  }
+
   function renderChart1(snap) {
     var projects = Array.isArray(snap.projects) ? snap.projects : [];
     var overall = snap.overall || {};
 
+    var zeroCount = 0;
+    for (var zIdx = 0; zIdx < projects.length; zIdx++) {
+      var pz = projects[zIdx];
+      if (
+        (pz.netSavedTokens || 0) === 0 &&
+        (pz.verifiedTokens || 0) === 0 &&
+        (pz.calibratedTokens || 0) === 0 &&
+        (pz.negativeTokens || 0) === 0
+      ) {
+        zeroCount += 1;
+      }
+    }
+
+    if (els.chart1HideZero && els.chart1HideZero.classList) {
+      if (zeroCount > 0 && zeroCount < projects.length) {
+        els.chart1HideZero.classList.remove('hidden');
+        els.chart1HideZero.textContent = state.hideZeroProjects
+          ? ('Show all projects (' + zeroCount + ' hidden)')
+          : ('Hide 0-saved projects (' + zeroCount + ')');
+        if (typeof els.chart1HideZero.setAttribute === 'function') {
+          els.chart1HideZero.setAttribute('aria-pressed', state.hideZeroProjects ? 'true' : 'false');
+        }
+      } else {
+        els.chart1HideZero.classList.add('hidden');
+      }
+    }
+
+    var displayList = state.hideZeroProjects && zeroCount > 0 && zeroCount < projects.length
+      ? projects.filter(function (px) {
+          return (
+            (px.netSavedTokens || 0) !== 0 ||
+            (px.verifiedTokens || 0) !== 0 ||
+            (px.calibratedTokens || 0) !== 0 ||
+            (px.negativeTokens || 0) !== 0
+          );
+        })
+      : projects;
+
     while (els.projRows.firstChild) els.projRows.removeChild(els.projRows.firstChild);
 
-    if (projects.length === 0) {
+    if (displayList.length === 0) {
       var empty = document.createElement('div');
       empty.className = 'empty-state';
       empty.textContent = 'No sessions match the current filters yet. Try switching Cohort to All or widening the time window.';
@@ -820,27 +927,28 @@ if (location.search) history.replaceState(null, '', location.pathname);
     } else {
       var maxBar = 1;
       var maxWhisker = 1;
-      for (var i = 0; i < projects.length; i++) {
-        var p0 = projects[i];
-        var mag = Math.max(0, p0.verifiedTokens) + Math.max(0, p0.calibratedTokens) + Math.abs(Math.min(0, p0.negativeTokens));
+      for (var i = 0; i < displayList.length; i++) {
+        var p0 = displayList[i];
+        var split0 = projectDirectSplit(p0);
+        var mag = split0.enf + split0.gui + Math.max(0, p0.calibratedTokens || 0) + Math.abs(Math.min(0, p0.negativeTokens || 0));
         if (mag > maxBar) maxBar = mag;
         var pMax = Math.max(Math.abs(p0.p50Tokens || 0), Math.abs(p0.p90Tokens || 0));
         if (pMax > maxWhisker) maxWhisker = pMax;
       }
 
       var hasNarrowNeg = false;
-      for (var nIdx = 0; nIdx < projects.length; nIdx++) {
-        var pn = Math.abs(Math.min(0, projects[nIdx].negativeTokens || 0));
-        if (pn > 0 && (pn / maxBar) * 96 < 12) {
+      for (var nIdx = 0; nIdx < displayList.length; nIdx++) {
+        var pn = Math.abs(Math.min(0, displayList[nIdx].negativeTokens || 0));
+        if (pn > 0 && (pn / maxBar) * 94 < 12) {
           hasNarrowNeg = true;
           break;
         }
       }
-      var barScale = hasNarrowNeg ? 84 : 96;
+      var barScale = hasNarrowNeg ? 82 : 94;
 
-      for (var j = 0; j < projects.length; j++) {
-        var p = projects[j];
-        var label = displayProjName(p.projId, p.projName);
+      for (var j = 0; j < displayList.length; j++) {
+        var p = displayList[j];
+        var label = displayProjName(p.projId, p.projName, p.projLabel);
 
         var row = document.createElement('div');
         row.className = 'proj-grid proj-row';
@@ -848,6 +956,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
 
         var nameCell = document.createElement('div');
         nameCell.className = 'proj-name-cell';
+        nameCell.setAttribute('role', 'cell');
         setTipAttrs(
           nameCell,
           label,
@@ -859,29 +968,46 @@ if (location.search) history.replaceState(null, '', location.pathname);
         var nameSpan = document.createElement('span');
         nameSpan.className = 'proj-name-text';
         nameSpan.textContent = label;
+        nameSpan.title = label;
         nameCell.appendChild(dot);
         nameCell.appendChild(nameSpan);
         row.appendChild(nameCell);
 
         var barLane = document.createElement('div');
         barLane.className = 'proj-bar-lane';
-        var ver = Math.max(0, p.verifiedTokens || 0);
+        barLane.setAttribute('role', 'cell');
+        var splitP = projectDirectSplit(p);
+        var enfTok = splitP.enf;
+        var guiTok = splitP.gui;
         var cal = Math.max(0, p.calibratedTokens || 0);
         var neg = Math.abs(Math.min(0, p.negativeTokens || 0));
         var shownAnyLabel = false;
         var shownNegOutside = false;
 
-        if (ver > 0) {
-          var vPct = (ver / maxBar) * barScale;
-          var vInside = vPct >= 11;
-          if (vInside) shownAnyLabel = true;
+        if (enfTok > 0) {
+          var ePct = (enfTok / maxBar) * barScale;
+          var eInside = ePct >= 11;
+          if (eInside) shownAnyLabel = true;
           barLane.appendChild(createBarSegment(
             'bar-seg-verified',
-            vPct,
-            fmtCompact(ver, false),
-            label + ' - Verified Direct Savings',
-            fmtInt(ver) + ' tokens avoided directly via duplicate-read blocks (1a), line-range slicing (1b), and lean subagent header shedding (1d).',
-            vInside
+            ePct,
+            fmtCompact(enfTok, false),
+            label + ' - Causal Enforced Savings',
+            fmtInt(enfTok) + ' tokens avoided directly via duplicate-read blocks (1a), hook-enforced line-range slicing (1b), and lean subagent header shedding (1d).',
+            eInside
+          ));
+        }
+        if (guiTok > 0) {
+          var gPct = (guiTok / maxBar) * barScale;
+          var gInside = gPct >= 11;
+          if (gInside) shownAnyLabel = true;
+          barLane.appendChild(createBarSegment(
+            'bar-seg-guided',
+            gPct,
+            fmtCompact(guiTok, false),
+            label + ' - Guided Direct Savings (Voluntary 1b)',
+            fmtInt(guiTok) + ' tokens avoided via voluntary bounded line-range reads in governed sessions.',
+            gInside
           ));
         }
         if (cal > 0) {
@@ -919,7 +1045,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
             setTipAttrs(negOut, negTipTitle, negTipBody);
             barLane.appendChild(negOut);
             shownNegOutside = true;
-            if (ver === 0 && cal === 0) shownAnyLabel = true;
+            if (enfTok === 0 && guiTok === 0 && cal === 0) shownAnyLabel = true;
           }
         }
         if (!shownAnyLabel && !shownNegOutside) {
@@ -938,6 +1064,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
         // Aligned P50/P90 Whisker Track
         var wLane = document.createElement('div');
         wLane.className = 'whisker-lane';
+        wLane.setAttribute('role', 'cell');
         var wBase = document.createElement('div');
         wBase.className = 'whisker-baseline';
         wLane.appendChild(wBase);
@@ -987,18 +1114,21 @@ if (location.search) history.replaceState(null, '', location.pathname);
 
         var p50Col = document.createElement('span');
         p50Col.className = 'proj-num-val';
+        p50Col.setAttribute('role', 'cell');
         p50Col.textContent = fmtInt(p.p50Tokens);
         setTipAttrs(p50Col, projP50Title, P50_EXPLAIN);
         row.appendChild(p50Col);
 
         var p90Col = document.createElement('span');
         p90Col.className = 'proj-num-val';
+        p90Col.setAttribute('role', 'cell');
         p90Col.textContent = fmtInt(p.p90Tokens);
         setTipAttrs(p90Col, projP90Title, P90_EXPLAIN);
         row.appendChild(p90Col);
 
         var pctCol = document.createElement('span');
         pctCol.className = 'proj-pct-val' + (p.savingsPct < 0 ? ' is-neg' : '');
+        pctCol.setAttribute('role', 'cell');
         pctCol.textContent = fmtPct(p.savingsPct);
         setTipAttrs(
           pctCol,
@@ -1012,9 +1142,19 @@ if (location.search) history.replaceState(null, '', location.pathname);
     }
 
     var noun = projects.length === 1 ? 'project' : 'projects';
-    els.projTotalLabel.textContent = 'Total (' + projects.length + ' ' + noun + ')';
+    if (state.hideZeroProjects && zeroCount > 0 && zeroCount < projects.length) {
+      els.projTotalLabel.textContent = 'Total (' + displayList.length + ' of ' + projects.length + ' projects)';
+    } else {
+      els.projTotalLabel.textContent = 'Total (' + projects.length + ' ' + noun + ')';
+    }
     els.projTotalSaved.textContent = fmtInt(overall.netSavedTokens || 0);
     els.projTotalPct.textContent = fmtPct(overall.savingsPct || 0);
+    if (els.projTotalSaved.classList) {
+      els.projTotalSaved.classList.toggle('is-neg', (overall.netSavedTokens || 0) < 0);
+    }
+    if (els.projTotalPct.classList) {
+      els.projTotalPct.classList.toggle('is-neg', (overall.savingsPct || 0) < 0);
+    }
   }
 
   function renderMechanisms(snap) {
@@ -1040,20 +1180,22 @@ if (location.search) history.replaceState(null, '', location.pathname);
 
     for (var r = 0; r < rows.length; r++) {
       var item = rows[r];
-      var share = gross > 0 ? (Math.abs(item.tokens || 0) / gross) * 100 : 0;
+      var tokVal = item.tokens || 0;
+      var absShare = gross > 0 ? (Math.abs(tokVal) / gross) * 100 : 0;
+      var signedShare = gross > 0 ? (tokVal / gross) * 100 : 0;
       var label = MECH_LABELS[item.key] || item.label || item.key;
-      var mechTipTitle = label + ' (' + fmtPct(share) + ' share)';
+      var mechTipTitle = label + ' (' + fmtPct(signedShare) + ' share)';
       var mechTipBody =
         (MECH_TIPS[item.key] || 'Measured mechanism attribution share.') +
-        '\nImpact: ' + fmtInt(item.tokens || 0) + ' tokens.';
+        '\nImpact: ' + fmtInt(tokVal) + ' tokens.';
 
-      if (share > 0.2) {
+      if (absShare > 0.2) {
         var seg = document.createElement('div');
         seg.className = 'mech-seg mech-seg-' + item.key;
-        seg.style.width = share.toFixed(2) + '%';
+        seg.style.width = absShare.toFixed(2) + '%';
         setTipAttrs(seg, mechTipTitle, mechTipBody);
-        if (share >= 9.5) {
-          seg.textContent = fmtPct(share);
+        if (absShare >= 9.5) {
+          seg.textContent = fmtPct(signedShare);
         }
         els.mechBar.appendChild(seg);
       }
@@ -1068,11 +1210,11 @@ if (location.search) history.replaceState(null, '', location.pathname);
       lbl.className = 'mech-label';
       lbl.textContent = label;
       var pct = document.createElement('span');
-      pct.className = 'mech-pct';
-      pct.textContent = fmtPct(share);
+      pct.className = 'mech-pct' + (tokVal < 0 ? ' is-neg' : '');
+      pct.textContent = fmtPct(signedShare);
       var tok = document.createElement('span');
-      tok.className = 'mech-tokens' + ((item.tokens || 0) < 0 ? ' is-neg' : '');
-      tok.textContent = fmtInt(item.tokens || 0);
+      tok.className = 'mech-tokens' + (tokVal < 0 ? ' is-neg' : '');
+      tok.textContent = fmtInt(tokVal);
 
       line.appendChild(sw);
       line.appendChild(lbl);
@@ -1123,7 +1265,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
       var sev = a.severity === 'critical' ? 'critical' : (a.severity === 'warn' ? 'warn' : 'info');
       var tagKey = a.tag || 'GATE';
       var tipInfo = HEALTH_TIPS[tagKey] || HEALTH_TIPS.GATE;
-      var projLabel = displayProjName(a.projId, a.projName);
+      var projLabel = displayProjName(a.projId, a.projName, a.projLabel);
       var row = document.createElement('div');
       row.className = 'health-row sev-' + sev;
       setTipAttrs(
@@ -1175,7 +1317,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     } else if (state.selectedProjects.size === 1) {
       var onlyId = Array.from(state.selectedProjects)[0];
       var found = list.find(function (x) { return x.projId === onlyId; });
-      btnTarget.textContent = displayProjName(onlyId, found ? found.projName : onlyId);
+      btnTarget.textContent = displayProjName(onlyId, found ? found.projName : onlyId, found ? found.projLabel : '');
     } else {
       btnTarget.textContent = state.selectedProjects.size + ' selected';
     }
@@ -1211,7 +1353,9 @@ if (location.search) history.replaceState(null, '', location.pathname);
 
         var nm = document.createElement('span');
         nm.className = 'project-check-name';
-        nm.textContent = displayProjName(item.projId, item.projName);
+        var itemLabel = displayProjName(item.projId, item.projName, item.projLabel);
+        nm.textContent = itemLabel;
+        nm.title = itemLabel;
 
         var cnt = document.createElement('span');
         cnt.className = 'project-check-count';
@@ -1274,6 +1418,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     var cs = getComputedStyle(document.documentElement);
     var colCyan = cs.getPropertyValue('--accent-cyan').trim() || '#2be3c6';
     var colEmerald = cs.getPropertyValue('--accent-emerald').trim() || '#34e89e';
+    var colGuided = cs.getPropertyValue('--accent-guided').trim() || '#4ea8f5';
     var colCal = cs.getPropertyValue('--accent-calibrated').trim() || '#38a8b8';
     var colCrimson = cs.getPropertyValue('--accent-crimson').trim() || '#e84b5f';
     var colText = cs.getPropertyValue('--text-secondary').trim() || '#8ba9b8';
@@ -1361,6 +1506,10 @@ if (location.search) history.replaceState(null, '', location.pathname);
     posGrad.addColorStop(0, colEmerald);
     posGrad.addColorStop(1, 'rgba(43, 227, 198, 0.24)');
 
+    var guidedGrad = ctx.createLinearGradient(0, padT, 0, zeroY);
+    guidedGrad.addColorStop(0, colGuided);
+    guidedGrad.addColorStop(1, 'rgba(78, 168, 245, 0.32)');
+
     var negGrad = ctx.createLinearGradient(0, zeroY, 0, padT + plotH);
     negGrad.addColorStop(0, 'rgba(232, 75, 95, 0.45)');
     negGrad.addColorStop(1, colCrimson);
@@ -1377,14 +1526,42 @@ if (location.search) history.replaceState(null, '', location.pathname);
       if (pos > 0) {
         var topY = yOf(pos);
         var hPos = Math.max(1, zeroY - topY);
-        ctx.fillStyle = posGrad;
-        ctx.fillRect(cx - barW / 2, topY, barW, hPos);
+        var rawEnf = state.mode === 4
+          ? NaN
+          : (Number.isFinite(bk.enforcedDirectTokens)
+            ? bk.enforcedDirectTokens
+            : (Number.isFinite(bk.enforcedTokens) ? bk.enforcedTokens : NaN));
+        var rawGui = state.mode === 4
+          ? NaN
+          : (Number.isFinite(bk.guidedDirectTokens)
+            ? bk.guidedDirectTokens
+            : (Number.isFinite(bk.guidedTokens) ? bk.guidedTokens : NaN));
+        var enf = Number.isFinite(rawEnf) || Number.isFinite(rawGui)
+          ? Math.max(0, Number.isFinite(rawEnf) ? rawEnf : 0)
+          : Math.max(0, pos - cal);
+        var gui = Number.isFinite(rawEnf) || Number.isFinite(rawGui)
+          ? Math.max(0, Number.isFinite(rawGui) ? rawGui : 0)
+          : 0;
+        var stackTotal = Math.max(pos, enf + gui + cal, 1);
+        var curBot = zeroY;
 
-        if (cal > 0 && cal < pos) {
-          var calH = (cal / pos) * hPos;
+        if (enf > 0) {
+          var enfH = Math.max(1, (enf / stackTotal) * hPos);
+          ctx.fillStyle = posGrad;
+          ctx.fillRect(cx - barW / 2, curBot - enfH, barW, enfH);
+          curBot -= enfH;
+        }
+        if (gui > 0) {
+          var guiH = Math.max(1, (gui / stackTotal) * hPos);
+          ctx.fillStyle = guidedGrad;
+          ctx.fillRect(cx - barW / 2, curBot - guiH, barW, guiH);
+          curBot -= guiH;
+        }
+        if (cal > 0 && cal <= pos) {
+          var calH = Math.max(1, (cal / stackTotal) * hPos);
           ctx.fillStyle = colCal;
-          ctx.globalAlpha = 0.55;
-          ctx.fillRect(cx - barW / 2, topY, barW, Math.max(1, calH));
+          ctx.globalAlpha = 0.78;
+          ctx.fillRect(cx - barW / 2, topY, barW, calH);
           ctx.globalAlpha = 1;
         }
       }
@@ -1419,9 +1596,12 @@ if (location.search) history.replaceState(null, '', location.pathname);
       ctx.lineTo(lastPt.x, zeroY);
       ctx.lineTo(points[0].x, zeroY);
       ctx.closePath();
-      var areaGrad = ctx.createLinearGradient(0, padT, 0, zeroY);
-      areaGrad.addColorStop(0, 'rgba(43, 227, 198, 0.20)');
-      areaGrad.addColorStop(1, 'rgba(43, 227, 198, 0.01)');
+      var zeroRatio = Math.max(0.01, Math.min(0.99, (zeroY - padT) / plotH));
+      var areaGrad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+      areaGrad.addColorStop(0, 'rgba(43, 227, 198, 0.22)');
+      areaGrad.addColorStop(zeroRatio, 'rgba(43, 227, 198, 0.02)');
+      areaGrad.addColorStop(Math.min(0.995, zeroRatio + 0.002), 'rgba(232, 75, 95, 0.03)');
+      areaGrad.addColorStop(1, 'rgba(232, 75, 95, 0.22)');
       ctx.fillStyle = areaGrad;
       ctx.fill();
       ctx.restore();
@@ -1530,6 +1710,44 @@ if (location.search) history.replaceState(null, '', location.pathname);
     r1.appendChild(v1);
     els.tsTooltip.appendChild(r1);
 
+    var enfB = Number.isFinite(b.enforcedDirectTokens)
+      ? b.enforcedDirectTokens
+      : (Number.isFinite(b.enforcedTokens) ? b.enforcedTokens : 0);
+    var guiB = Number.isFinite(b.guidedDirectTokens)
+      ? b.guidedDirectTokens
+      : (Number.isFinite(b.guidedTokens) ? b.guidedTokens : 0);
+    if (state.mode !== 4 && state.tier !== 'causal' && (enfB > 0 || guiB > 0)) {
+      var rEnf = document.createElement('div');
+      rEnf.className = 'tt-row';
+      var kEnf = document.createElement('span');
+      kEnf.className = 'tt-key';
+      var dEnf = document.createElement('span');
+      dEnf.className = 'tt-dot tt-dot-saved';
+      kEnf.appendChild(dEnf);
+      kEnf.appendChild(document.createTextNode('Enforced:'));
+      var vEnf = document.createElement('span');
+      vEnf.className = 'tt-val tt-val-pos';
+      vEnf.textContent = fmtCompact(enfB, true);
+      rEnf.appendChild(kEnf);
+      rEnf.appendChild(vEnf);
+      els.tsTooltip.appendChild(rEnf);
+
+      var rGui = document.createElement('div');
+      rGui.className = 'tt-row';
+      var kGui = document.createElement('span');
+      kGui.className = 'tt-key';
+      var dGui = document.createElement('span');
+      dGui.className = 'tt-dot tt-dot-guided';
+      kGui.appendChild(dGui);
+      kGui.appendChild(document.createTextNode('Guided:'));
+      var vGui = document.createElement('span');
+      vGui.className = 'tt-val';
+      vGui.textContent = fmtCompact(guiB, true);
+      rGui.appendChild(kGui);
+      rGui.appendChild(vGui);
+      els.tsTooltip.appendChild(rGui);
+    }
+
     if (state.mode !== 4) {
       var r2 = document.createElement('div');
       r2.className = 'tt-row';
@@ -1597,8 +1815,10 @@ if (location.search) history.replaceState(null, '', location.pathname);
 
   // --- Data Fetching & SSE ---
 
-  async function apiGet(url) {
-    var res = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+  async function apiGet(url, signal) {
+    var fetchOpts = { credentials: 'same-origin', cache: 'no-store' };
+    if (signal) fetchOpts.signal = signal;
+    var res = await fetch(url, fetchOpts);
     if (res.status === 401) {
       state.authFailed = true;
       setSseStatus('offline');
@@ -1612,19 +1832,31 @@ if (location.search) history.replaceState(null, '', location.pathname);
   }
 
   async function refreshAll() {
+    if (state.activeAbort && typeof state.activeAbort.abort === 'function') {
+      state.activeAbort.abort();
+    }
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    state.activeAbort = controller;
+    var signal = controller ? controller.signal : undefined;
+
     var seq = ++state.fetchSeq;
     var snapQuery = buildSharedParams(false);
     var tsQuery = buildSharedParams(true);
+    var projQuery = state.source && state.source !== 'all' ? ('?source=' + encodeURIComponent(state.source)) : '';
     try {
       var results = await Promise.all([
-        apiGet('/api/snapshot?' + snapQuery),
-        apiGet('/api/timeseries?' + tsQuery),
-        apiGet('/api/projects'),
+        apiGet('/api/snapshot?' + snapQuery, signal),
+        apiGet('/api/timeseries?' + tsQuery, signal),
+        apiGet('/api/projects' + projQuery, signal),
       ]);
       if (seq !== state.fetchSeq) return;
+      state.activeAbort = null;
 
       state.authFailed = false;
       showBanner('');
+      if (state.sse && state.sse.readyState === 1 && state.sseState !== 'live') {
+        setSseStatus('live');
+      }
 
       state.snapshot = results[0];
       state.timeseries = results[1];
@@ -1645,6 +1877,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
       hideTooltip();
       drawTimeseries();
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
       if (seq !== state.fetchSeq) return;
       if (!state.authFailed) {
         setSseStatus('offline');
@@ -1739,7 +1972,8 @@ if (location.search) history.replaceState(null, '', location.pathname);
     var tierBtns = document.querySelectorAll('.tier-btn');
     for (var t = 0; t < tierBtns.length; t++) {
       tierBtns[t].addEventListener('click', function (ev) {
-        var tier = ev.currentTarget.getAttribute('data-tier') === 'verified' ? 'verified' : 'all';
+        var rawTier = ev.currentTarget.getAttribute('data-tier');
+        var tier = rawTier === 'causal' ? 'causal' : (rawTier === 'all' ? 'all' : 'verified');
         state.tier = tier;
         for (var k = 0; k < tierBtns.length; k++) {
           var act = tierBtns[k].getAttribute('data-tier') === tier;
@@ -1747,6 +1981,30 @@ if (location.search) history.replaceState(null, '', location.pathname);
           tierBtns[k].setAttribute('aria-pressed', act ? 'true' : 'false');
         }
         refreshAll();
+      });
+    }
+
+    // Host source filter pills
+    var srcBtns = document.querySelectorAll('[data-source]');
+    for (var sc = 0; sc < srcBtns.length; sc++) {
+      srcBtns[sc].addEventListener('click', function (ev) {
+        var rawSrc = ev.currentTarget.getAttribute('data-source');
+        var src = rawSrc === 'antigravity' ? 'antigravity' : (rawSrc === 'claude' ? 'claude' : 'all');
+        state.source = src;
+        for (var k = 0; k < srcBtns.length; k++) {
+          var act = srcBtns[k].getAttribute('data-source') === src;
+          srcBtns[k].classList.toggle('active', act);
+          srcBtns[k].setAttribute('aria-pressed', act ? 'true' : 'false');
+        }
+        refreshAll();
+      });
+    }
+
+    // Chart 1 hide-zero-savings toggle
+    if (els.chart1HideZero && typeof els.chart1HideZero.addEventListener === 'function') {
+      els.chart1HideZero.addEventListener('click', function () {
+        state.hideZeroProjects = !state.hideZeroProjects;
+        if (state.snapshot) renderChart1(state.snapshot);
       });
     }
 
@@ -1770,17 +2028,20 @@ if (location.search) history.replaceState(null, '', location.pathname);
 
     // Window presets
     var winBtns = document.querySelectorAll('[data-window]');
+    function syncWindowButtons() {
+      for (var k = 0; k < winBtns.length; k++) {
+        var act = !state.customRange && winBtns[k].getAttribute('data-window') === state.window;
+        winBtns[k].classList.toggle('active', act);
+        winBtns[k].setAttribute('aria-pressed', act ? 'true' : 'false');
+      }
+    }
     for (var w = 0; w < winBtns.length; w++) {
       winBtns[w].addEventListener('click', function (ev) {
         state.window = ev.currentTarget.getAttribute('data-window') || 'all';
         state.customRange = false;
         state.startMs = null;
         state.endMs = null;
-        for (var k = 0; k < winBtns.length; k++) {
-          var act = winBtns[k].getAttribute('data-window') === state.window;
-          winBtns[k].classList.toggle('active', act);
-          winBtns[k].setAttribute('aria-pressed', act ? 'true' : 'false');
-        }
+        syncWindowButtons();
         refreshAll();
       });
     }
@@ -1806,12 +2067,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
       state.startMs = Number.isFinite(sVal) ? sVal : null;
       state.endMs = Number.isFinite(eVal) ? eVal : null;
       state.customRange = state.startMs !== null || state.endMs !== null;
-      if (state.customRange) {
-        for (var k = 0; k < winBtns.length; k++) {
-          winBtns[k].classList.remove('active');
-          winBtns[k].setAttribute('aria-pressed', 'false');
-        }
-      }
+      syncWindowButtons();
       refreshAll();
     }
     els.filterStart.addEventListener('change', onDateInputChange);
@@ -1828,9 +2084,17 @@ if (location.search) history.replaceState(null, '', location.pathname);
     });
 
     // Project multi-select popover
-    function closePopover() {
-      els.projectPopover.classList.add('hidden');
-      els.projectFilterBtn.setAttribute('aria-expanded', 'false');
+    function closePopover(restoreFocus) {
+      var wasOpen = els.projectPopover && els.projectPopover.classList && !els.projectPopover.classList.contains('hidden');
+      if (els.projectPopover && els.projectPopover.classList) {
+        els.projectPopover.classList.add('hidden');
+      }
+      if (els.projectFilterBtn && typeof els.projectFilterBtn.setAttribute === 'function') {
+        els.projectFilterBtn.setAttribute('aria-expanded', 'false');
+      }
+      if (restoreFocus && wasOpen && els.projectFilterBtn && typeof els.projectFilterBtn.focus === 'function') {
+        els.projectFilterBtn.focus();
+      }
     }
 
     els.projectFilterBtn.addEventListener('click', function (ev) {
@@ -1846,9 +2110,6 @@ if (location.search) history.replaceState(null, '', location.pathname);
 
     els.projSelectAll.addEventListener('click', function () {
       state.selectedProjects.clear();
-      for (var p = 0; p < state.allProjects.length; p++) {
-        state.selectedProjects.add(state.allProjects[p].projId);
-      }
       renderProjectFilter();
       refreshAll();
     });
@@ -1859,10 +2120,12 @@ if (location.search) history.replaceState(null, '', location.pathname);
       refreshAll();
     });
 
-    document.addEventListener('click', closePopover);
+    document.addEventListener('click', function () {
+      closePopover(false);
+    });
     document.addEventListener('keydown', function (ev) {
       if (ev && ev.key === 'Escape') {
-        closePopover();
+        closePopover(true);
         hideHudTooltip();
       }
     });
@@ -1918,6 +2181,42 @@ if (location.search) history.replaceState(null, '', location.pathname);
     els.tsCanvas.addEventListener('touchmove', function (ev) {
       if (ev.touches && ev.touches[0]) handleCanvasMove(ev.touches[0].clientX);
     }, { passive: true });
+    els.tsCanvas.addEventListener('keydown', function (ev) {
+      var buckets = tsPlot.buckets;
+      if (!buckets || buckets.length === 0 || !ev) return;
+      var key = ev.key;
+      if (key === 'Escape') {
+        if (state.hoverIdx !== -1) {
+          state.hoverIdx = -1;
+          drawTimeseries();
+          hideTooltip();
+        }
+        return;
+      }
+      var nextIdx = state.hoverIdx;
+      if (key === 'ArrowRight') {
+        nextIdx = nextIdx < 0 ? 0 : Math.min(buckets.length - 1, nextIdx + 1);
+      } else if (key === 'ArrowLeft') {
+        nextIdx = nextIdx < 0 ? buckets.length - 1 : Math.max(0, nextIdx - 1);
+      } else if (key === 'Home') {
+        nextIdx = 0;
+      } else if (key === 'End') {
+        nextIdx = buckets.length - 1;
+      } else {
+        return;
+      }
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      state.hoverIdx = nextIdx;
+      drawTimeseries();
+      showTooltip(nextIdx);
+    });
+    els.tsCanvas.addEventListener('blur', function () {
+      if (state.hoverIdx !== -1) {
+        state.hoverIdx = -1;
+        drawTimeseries();
+        hideTooltip();
+      }
+    });
 
     if (typeof window.ResizeObserver === 'function') {
       var ro = new ResizeObserver(function () {
