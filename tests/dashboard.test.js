@@ -5521,3 +5521,100 @@ test('Tier 2 calibrates from ab-summary.json written by scratch/run-ab-benchmark
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Tier 2 row is labeled when a negative pooled local A/B rate is clamped to 0 (measured values, no fallback)', async () => {
+  // Token totals equal the two local runs on the dev PC (2026-12-13): pooled TG=ON used 8.05% more context.
+  const realShaped = (off, on) => ({
+    generatedAtUtc: '2026-12-13T13:25:47.000Z',
+    tgOff: { rootConversationId: 'off', combinedTotal: { cumCtx: off } },
+    tgOn: { rootConversationId: 'on', combinedTotal: { cumCtx: on } },
+    observedDeltasCombined: {},
+  });
+  const runs = [realShaped(301443, 861942), realShaped(1306221, 875107)];
+
+  const st = E.tier2CalibrationStatus(runs);
+  assert.equal(st.summaryCount, 2);
+  assert.equal(st.baselineTokens, 1607664);
+  assert.equal(st.governedTokens, 1737049);
+  assert.ok(Math.abs(st.rawRate - (1607664 - 1737049) / 1607664) < 1e-12, 'rawRate is the measured pooled rate');
+  assert.equal(st.savingsRate, 0);
+  assert.equal(st.clamped, true);
+  assert.deepEqual(E.calibrateTier2(runs), { savingsRate: 0 }, 'calibrated rate stays clamped at 0');
+  const pos = E.tier2CalibrationStatus([realShaped(1306221, 875107)]);
+  assert.equal(pos.clamped, false);
+  assert.ok(pos.savingsRate > 0.33 && pos.savingsRate < 0.331);
+  const none = E.tier2CalibrationStatus([]);
+  assert.equal(none.rawRate, null, 'no token data reports rawRate null, not a substituted value');
+  assert.equal(none.clamped, false);
+
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-t2clamp-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  const abDir = path.join(tmp, 'ab-results');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+  fs.mkdirSync(path.join(abDir, 'run-a'), { recursive: true });
+  fs.mkdirSync(path.join(abDir, 'run-b'), { recursive: true });
+  fs.writeFileSync(path.join(abDir, 'run-a', 'ab-summary.json'), JSON.stringify(runs[0]));
+  fs.writeFileSync(path.join(abDir, 'run-b', 'ab-summary.json'), JSON.stringify(runs[1]));
+
+  const ID_LEAN_ROOT = '55555555-0000-4000-8000-000000000001';
+  const ID_LEAN_SUB = '55555555-0000-4000-8000-000000000002';
+  writeTranscript(brain, ID_LEAN_ROOT, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'build' },
+    planner(1, 10, { input: 20000, cacheRead: 45000, output: 200, calls: [readCall('/w/mod.js', 1, 50)] }),
+    generic(2, 11, listing(1, 50, 50, () => 'm'.repeat(40))),
+    planner(3, 30, { input: 5000, cacheRead: 65000, output: 150, calls: [readCall('/w/mod.js', 1, 50)] }),
+    denied(4, 31, dupMsg('mod.js', '1234abcd', 2)),
+    planner(5, 60, {
+      input: 4000, cacheRead: 72000, output: 150,
+      calls: [{ name: 'invoke_subagent', args: { TypeName: 'lean-worker', Prompt: 'edit' } }],
+    }),
+    generic(6, 61, `{"conversationId": "${ID_LEAN_SUB}"}`),
+    planner(7, 120, { input: 3000, cacheRead: 76000, output: 180 }),
+  ]);
+  writeTranscript(brain, ID_LEAN_SUB, [
+    planner(1, 70, { input: 15000, cacheRead: 0, output: 120 }),
+    planner(2, 85, { input: 3000, cacheRead: 15000, output: 120 }),
+    planner(3, 100, { input: 2000, cacheRead: 18000, output: 120 }),
+  ]);
+
+  const expectedNote = 'Clamped to 0: pooled local A/B raw rate -8.05% (2 summaries, ' +
+    'TG=OFF 1,607,664 vs TG=ON 1,737,049 cumulative input tokens)';
+  let srv = null;
+  try {
+    srv = S.createDashboardServer({
+      port: 0,
+      now: () => TS0 + 400000,
+      indexerOptions: { brainRoots: [{ path: brain, env: 'ide' }], telemetryDir: tel, abResultsDir: abDir, watchTelemetry: false },
+    });
+    const info = await srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+    const q = (mode, tier) =>
+      `/api/snapshot?mode=${mode}&cachedWeight=0.1&tier=${tier}&cohort=governed&startMs=${TS0}&endMs=${TS0 + 400000}&bucket=1m`;
+
+    const snap = (await httpReq(info.port, q(3, 'all'), { headers: auth })).json;
+    const cal = snap.meta.tier2Calibration;
+    assert.equal(cal.source, 'ab-results');
+    assert.equal(cal.clamped, true);
+    assert.equal(cal.summaryCount, 2);
+    assert.equal(cal.baselineTokens, 1607664);
+    assert.equal(cal.governedTokens, 1737049);
+    for (const list of [snap.mechanisms, snap.mechanismsDetailed]) {
+      const row = list.find((m) => m.key === '2');
+      assert.equal(row.tokens, 0, 'clamped calibration keeps Tier 2 at 0 tokens');
+      assert.equal(row.note, expectedNote, 'Tier 2 row carries the clamp label with the measured raw rate');
+      for (const other of list.filter((m) => m.key !== '2')) assert.equal(other.note, undefined);
+    }
+    assert.equal(snap.overall.calibratedTokens, 0);
+
+    // The label only explains a clamped 0 where Tier 2 is in scope.
+    const verifiedOnly = (await httpReq(info.port, q(3, 'verified'), { headers: auth })).json;
+    assert.equal(verifiedOnly.mechanisms.find((m) => m.key === '2').note, undefined, 'no label when Tier 2 is not selected');
+    const peak = (await httpReq(info.port, q(4, 'all'), { headers: auth })).json;
+    assert.equal(peak.mechanisms.find((m) => m.key === '2').note, undefined, 'no label in Mode 4');
+  } finally {
+    if (srv) await srv.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

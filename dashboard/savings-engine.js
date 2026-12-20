@@ -1658,15 +1658,31 @@ function abSummaryTokens(s, flatKey, legacyKey, treeKey) {
   return total && typeof total === 'object' ? num(total.cumCtx ?? NaN, NaN) : NaN;
 }
 
-function calibrateTier2(summaries) {
+// Pooled Tier 2 calibration with its measured inputs, so a clamped 0 can be labeled.
+// rawRate is null when no summary carries token data; clamped is true only when the
+// measured pooled rate was negative (TG=ON used more context) and savingsRate was set to 0.
+function tier2CalibrationStatus(summaries) {
   let base = 0;
   let gov = 0;
+  let summaryCount = 0;
   for (const s of Array.isArray(summaries) ? summaries : []) {
     const b = abSummaryTokens(s, 'baselineTokens', 'baseline', 'tgOff');
     const g = abSummaryTokens(s, 'governedTokens', 'governed', 'tgOn');
-    if (Number.isFinite(b) && Number.isFinite(g) && b > 0) { base += b; gov += g; }
+    if (Number.isFinite(b) && Number.isFinite(g) && b > 0) { base += b; gov += g; summaryCount++; }
   }
-  return base > 0 ? { savingsRate: Math.max(0, (base - gov) / base) } : { savingsRate: 0 };
+  const rawRate = base > 0 ? (base - gov) / base : null;
+  return {
+    summaryCount,
+    baselineTokens: base,
+    governedTokens: gov,
+    rawRate,
+    savingsRate: rawRate === null ? 0 : Math.max(0, rawRate),
+    clamped: rawRate !== null && rawRate < 0,
+  };
+}
+
+function calibrateTier2(summaries) {
+  return { savingsRate: tier2CalibrationStatus(summaries).savingsRate };
 }
 
 // Assemble a tree analysis from analyzed conversations.
@@ -1994,6 +2010,7 @@ module.exports = {
   tier2Estimate,
   tier2ForFiltered,
   calibrateTier2,
+  tier2CalibrationStatus,
   analyzeTree,
   filterTrees,
   savedValue,

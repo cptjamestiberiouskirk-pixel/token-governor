@@ -348,6 +348,8 @@ function createIndexer(options = {}) {
             readSummaryFile(path.join(abDir, d.name));
           }
         }
+        // Keep the measured pooled inputs so a clamped 0 can be labeled in the dashboard.
+        tier2CalibrationStatus = { source: 'ab-results', ...engine.tier2CalibrationStatus(summaries) };
         if (summaries.length > 0) {
           const cal = engine.calibrateTier2(summaries);
           if (cal && cal.savingsRate > 0) return cal;
@@ -357,9 +359,14 @@ function createIndexer(options = {}) {
     return null;
   }
 
+  // source: 'option' (caller-supplied calibration), 'ab-results' (read from abResultsDir), 'none' (no directory).
+  let tier2CalibrationStatus = { source: 'none', summaryCount: 0, rawRate: null, clamped: false };
   const effectiveTier2Calibration = options.tier2Calibration !== undefined
     ? options.tier2Calibration
     : loadDefaultTier2Calibration();
+  if (options.tier2Calibration !== undefined) {
+    tier2CalibrationStatus = { source: 'option', summaryCount: 0, rawRate: null, clamped: false };
+  }
 
   // lstat every hop; reject symlinks; return the transcript path + stat or null.
   function safeTranscript(rootPath, convId) {
@@ -1852,6 +1859,7 @@ function createIndexer(options = {}) {
     isRunning: () => !stopped,
     getVersion: () => version,
     getActiveConvIds: () => [...activeConvSet],
+    getTier2CalibrationStatus: () => ({ ...tier2CalibrationStatus }),
     hasWatcher: () => !!watcher,
     _readLines: readLines,
   };
