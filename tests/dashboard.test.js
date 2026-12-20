@@ -5434,3 +5434,90 @@ test('server: /api/timeseries locks completed buckets to wall-clock boundaries a
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Tier 2 calibrates from ab-summary.json written by scratch/run-ab-benchmark.ps1 (tgOff/tgOn combinedTotal.cumCtx)', async () => {
+  // Shape mirrors the real benchmark output: run-ab-benchmark.ps1 writes { generatedAtUtc, suite,
+  // symmetryChecks, tgOff, tgOn, observedDeltasCombined }, where tgOff/tgOn are run trees whose
+  // combinedTotal.cumCtx is cumulative input context (cumUncachedIn + cumCacheRead) for coordinator + subagents.
+  const runTree = (cumUncachedIn, cumCacheRead) => ({
+    rootConversationId: '00000000-0000-4000-8000-0000000000aa',
+    wallSeconds: 100,
+    nodeCount: 3,
+    subagentCount: 2,
+    coordinator: {},
+    subagents: [],
+    subagentsAggregate: { count: 2 },
+    combinedTotal: {
+      conversations: 3, userPrompts: 4, turns: 20,
+      cumCtx: cumUncachedIn + cumCacheRead, cumUncachedIn, cumCacheRead, cumOut: 5000,
+    },
+  });
+  const realShaped = {
+    generatedAtUtc: '2026-12-13T14:01:07.000Z',
+    suite: 'fixture',
+    symmetryChecks: { sameUserPromptCount: true, sameSubagentCount: true, warnings: [] },
+    tgOff: runTree(200000, 800000), // cumCtx 1,000,000
+    tgOn: runTree(160000, 640000), // cumCtx 800,000
+    observedDeltasCombined: { cumCtxPct: -20 },
+  };
+  const cal = E.calibrateTier2([realShaped]);
+  assert.ok(Math.abs(cal.savingsRate - 0.2) < 1e-9,
+    `real-shaped ab-summary.json yields savingsRate 0.20 from tgOff/tgOn cumCtx (got ${cal.savingsRate})`);
+  // Pooled by tokens across summaries, same as the baselineTokens/governedTokens shape.
+  const pooled = E.calibrateTier2([realShaped, { baselineTokens: 1000000, governedTokens: 1000000 }]);
+  assert.ok(Math.abs(pooled.savingsRate - 0.1) < 1e-9, `pooled savingsRate 0.10 (got ${pooled.savingsRate})`);
+  // A tgOff/tgOn summary without combinedTotal.cumCtx carries no token data and is ignored.
+  assert.deepEqual(E.calibrateTier2([{ tgOff: {}, tgOn: {} }]), { savingsRate: 0 });
+
+  // End to end: the indexer loads the real-shaped file from abResultsDir.
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-t2ab-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  const abDir = path.join(tmp, 'ab-results');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+  fs.mkdirSync(path.join(abDir, '20261213-140107-fixture'), { recursive: true });
+  fs.writeFileSync(path.join(abDir, '20261213-140107-fixture', 'ab-summary.json'), JSON.stringify(realShaped, null, 2));
+
+  const ID_LEAN_ROOT = '44444444-0000-4000-8000-000000000001';
+  const ID_LEAN_SUB = '44444444-0000-4000-8000-000000000002';
+  const body = listing(1, 50, 50, () => 'm'.repeat(40));
+  const dup = dupMsg('mod.js', '1234abcd', 2);
+  writeTranscript(brain, ID_LEAN_ROOT, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'build' },
+    planner(1, 10, { input: 20000, cacheRead: 45000, output: 200, calls: [readCall('/w/mod.js', 1, 50)] }),
+    generic(2, 11, body),
+    planner(3, 30, { input: 5000, cacheRead: 65000, output: 150, calls: [readCall('/w/mod.js', 1, 50)] }),
+    denied(4, 31, dup),
+    planner(5, 60, {
+      input: 4000, cacheRead: 72000, output: 150,
+      calls: [{ name: 'invoke_subagent', args: { TypeName: 'lean-worker', Prompt: 'edit' } }],
+    }),
+    generic(6, 61, `{"conversationId": "${ID_LEAN_SUB}"}`),
+    planner(7, 120, { input: 3000, cacheRead: 76000, output: 180 }),
+  ]);
+  writeTranscript(brain, ID_LEAN_SUB, [
+    planner(1, 70, { input: 15000, cacheRead: 0, output: 120 }),
+    planner(2, 85, { input: 3000, cacheRead: 15000, output: 120 }),
+    planner(3, 100, { input: 2000, cacheRead: 18000, output: 120 }),
+  ]);
+
+  let idx = null;
+  try {
+    idx = createIndexer({
+      brainRoots: [{ path: brain, env: 'ide' }],
+      telemetryDir: tel,
+      abResultsDir: abDir,
+      watchTelemetry: false,
+    });
+    await idx.start();
+    const leanTree = idx.getTrees().find((t) => t.rootId === ID_LEAN_ROOT);
+    assert.equal(leanTree.hasLeanSubagent, true);
+    assert.ok(Math.abs(leanTree.tier2Rate - 0.2) < 1e-9,
+      `real-shaped ab-summary.json on disk calibrates tier2Rate=0.20 (got ${leanTree.tier2Rate})`);
+    assert.ok(leanTree.tier2 > 0, 'qualifying lean-worker tree earns positive Tier-2 tokens from a real-shaped ab-summary.json');
+  } finally {
+    if (idx) idx.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -1645,14 +1645,25 @@ function tier2ForFiltered(f, mode = 3, cachedWeight = MODE1_WEIGHTS.cached) {
   return Math.max(0, num(t.tier2, 0));
 }
 
-// Calibrate Tier 2 from ab-summary objects { baselineTokens, governedTokens }.
-// INFERRED field names; any summary missing both fields is ignored.
+// Calibrate Tier 2 from ab-summary objects. Each summary gives baseline/governed tokens as
+// { baselineTokens, governedTokens } when present, otherwise as the run trees that
+// scratch/run-ab-benchmark.ps1 writes: tgOff.combinedTotal.cumCtx / tgOn.combinedTotal.cumCtx
+// (cumulative input context, coordinator plus subagents). A summary with neither is ignored.
+function abSummaryTokens(s, flatKey, legacyKey, treeKey) {
+  if (!s || typeof s !== 'object') return NaN;
+  const flat = s[flatKey] ?? s[legacyKey];
+  if (flat !== undefined && flat !== null) return num(flat, NaN);
+  const tree = s[treeKey];
+  const total = tree && typeof tree === 'object' ? tree.combinedTotal : null;
+  return total && typeof total === 'object' ? num(total.cumCtx ?? NaN, NaN) : NaN;
+}
+
 function calibrateTier2(summaries) {
   let base = 0;
   let gov = 0;
   for (const s of Array.isArray(summaries) ? summaries : []) {
-    const b = num(s && (s.baselineTokens ?? s.baseline), NaN);
-    const g = num(s && (s.governedTokens ?? s.governed), NaN);
+    const b = abSummaryTokens(s, 'baselineTokens', 'baseline', 'tgOff');
+    const g = abSummaryTokens(s, 'governedTokens', 'governed', 'tgOn');
     if (Number.isFinite(b) && Number.isFinite(g) && b > 0) { base += b; gov += g; }
   }
   return base > 0 ? { savingsRate: Math.max(0, (base - gov) / base) } : { savingsRate: 0 };
