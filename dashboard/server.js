@@ -1357,7 +1357,105 @@ function countSequentialMultiSlicesForItem(f, startMs, endMs, isBoundedWindow) {
   return countInWindowTsList(t.sequentialMultiSliceTsMs, t.sequentialMultiSliceCount, f, startMs, endMs, isBoundedWindow);
 }
 
-function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, startMs, endMs, isBoundedWindow) {
+const QUOTA_BUCKET_SPECS = Object.freeze([
+  { bucketId: 'gemini-5h', label: 'Gemini 5h', source: 'antigravity', window: '5h', pool: 'antigravity-gemini' },
+  { bucketId: 'gemini-weekly', label: 'Gemini Weekly', source: 'antigravity', window: 'weekly', pool: 'antigravity-gemini' },
+  { bucketId: '3p-5h', label: 'Antigravity 3P 5h', source: 'antigravity', window: '5h', pool: 'antigravity-3p' },
+  { bucketId: '3p-weekly', label: 'Antigravity 3P Weekly', source: 'antigravity', window: 'weekly', pool: 'antigravity-3p' },
+  { bucketId: 'claude-5h', label: 'Claude Code 5h', source: 'claude', window: '5h', pool: 'claude' },
+  { bucketId: 'claude-7d', label: 'Claude Code 7d', source: 'claude', window: '7d', pool: 'claude' },
+]);
+
+function classifySubscriptionPool(source, modelKey) {
+  if (source === 'claude') return 'claude';
+  const m = typeof modelKey === 'string' ? modelKey.trim() : '';
+  if (/^gemini/i.test(m)) return 'antigravity-gemini';
+  if (m && m !== 'unknown') return 'antigravity-3p';
+  return 'unknown';
+}
+
+function normalizeModelKey(rawModel) {
+  return (typeof rawModel === 'string' && rawModel.trim()) ? rawModel.trim().slice(0, 120) : 'unknown';
+}
+
+function getPricingRate(pricingModels, modelKey) {
+  return (pricingModels && Object.prototype.hasOwnProperty.call(pricingModels, modelKey))
+    ? pricingModels[modelKey]
+    : null;
+}
+
+function computeRateUsd(uncachedTok, cacheWriteTok, cacheReadTok, outputTok, ctx, rate) {
+  if (!rate) return null;
+  const mult = (rate.longCtxThreshold !== null && Number.isFinite(rate.longCtxThreshold) && ctx >= rate.longCtxThreshold)
+    ? (Number.isFinite(rate.longCtxMultiplier) && rate.longCtxMultiplier >= 1 ? rate.longCtxMultiplier : 1)
+    : 1;
+  return ((uncachedTok * rate.inputPer1M +
+    cacheWriteTok * rate.cacheWritePer1M +
+    cacheReadTok * rate.cacheReadPer1M +
+    outputTok * rate.outputPer1M) / 1000000) * mult;
+}
+
+function computeTurnUsd(rawIn, cacheCr, cacheRd, outTok, ctx, rate) {
+  return computeRateUsd(rawIn, cacheCr, cacheRd, outTok, ctx, rate);
+}
+
+function computeEventSavedUsd(ev, ctx, rate, turn = null) {
+  if (!ev || !rate) return null;
+  let uncached = Number.isFinite(ev.uncached) ? ev.uncached : 0;
+  let cacheWrite = 0;
+  if (ev.tier === '1c') {
+    if (Number.isFinite(ev.retryRawInput) || Number.isFinite(ev.retryCacheCreate)) {
+      uncached = Number.isFinite(ev.retryRawInput) ? ev.retryRawInput : 0;
+      cacheWrite = Number.isFinite(ev.retryCacheCreate) ? ev.retryCacheCreate : 0;
+    } else if (turn && typeof turn === 'object') {
+      const tInputs = extractTurnPricingInputs(turn);
+      const turnInTotal = tInputs.rawIn + tInputs.cacheCr;
+      if (tInputs.cacheCr > 0 && turnInTotal > 0 && uncached < 0) {
+        const totalMag = Math.abs(uncached);
+        const cwMag = Math.min(totalMag, tInputs.cacheCr);
+        cacheWrite = -cwMag;
+        uncached = -(totalMag - cwMag);
+      }
+    }
+  }
+  const cached = Number.isFinite(ev.cached) ? ev.cached : 0;
+  const retryOutput = Number.isFinite(ev.retryOutput) ? ev.retryOutput : 0;
+  return computeRateUsd(uncached, cacheWrite, cached, retryOutput, ctx, rate);
+}
+
+function extractTurnPricingInputs(u) {
+  const rawIn = Number.isFinite(u && u.rawInput)
+    ? u.rawInput
+    : Math.max(0, (Number(u && u.input) || 0) - (Number(u && u.cacheCreate) || 0));
+  const cacheCr = Number.isFinite(u && u.cacheCreate) ? u.cacheCreate : 0;
+  const cacheRd = Number.isFinite(u && u.cacheRead) ? u.cacheRead : 0;
+  const outTok = Number.isFinite(u && u.output) ? u.output : 0;
+  const ctx = Number.isFinite(u && u.ctx) ? u.ctx : (rawIn + cacheCr + cacheRd);
+  const modelKey = normalizeModelKey(u && u.model);
+  return { rawIn, cacheCr, cacheRd, outTok, ctx, modelKey };
+}
+
+function ensureModelEntry(modelMap, modelKey, rate) {
+  let mEntry = modelMap.get(modelKey);
+  if (!mEntry) {
+    mEntry = {
+      model: modelKey,
+      turns: 0,
+      rawInputTokens: 0,
+      cacheCreateTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      longContextTurns200k: 0,
+      priced: Boolean(rate),
+      estimatedUsd: rate ? 0 : null,
+      savedUsd: rate ? 0 : null,
+    };
+    modelMap.set(modelKey, mEntry);
+  }
+  return mEntry;
+}
+
+function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, startMs, endMs, isBoundedWindow, convById = null) {
   const pricingModels = (pricingConfig && pricingConfig.models && typeof pricingConfig.models === 'object')
     ? pricingConfig.models
     : {};
@@ -1370,7 +1468,19 @@ function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, sta
   let compactionCount = 0;
   let userPrompts = 0;
   let sequentialMultiSliceCount = 0;
+  let pricedActualUsd = 0;
+  let grossSavedUsd = 0;
+  let frictionUsd = 0;
+  let pricedTokensTotal = 0;
+  let unpricedTokensTotal = 0;
   const retryTurnKeys = new Set();
+
+  const makePoolAcc = () => ({ actualUsd: 0, savedUsd: 0, grossSavedUsd: 0, frictionUsd: 0, pricedTurns: 0, totalTurns: 0 });
+  const poolTotals = {
+    'antigravity-gemini': makePoolAcc(),
+    'antigravity-3p': makePoolAcc(),
+    'claude': makePoolAcc(),
+  };
 
   const cohortAcc = {
     governed: { treeCount: 0, prompts: 0, turns: 0, output: 0, rawIn: 0, cacheCr: 0, cacheRd: 0 },
@@ -1380,6 +1490,7 @@ function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, sta
 
   for (const f of evalFiltered) {
     const t = f && f.tree;
+    const treeSource = resolveTreeSource(t, convById);
     const isGov = Boolean(t && t.isGoverned);
     const cAcc = isGov ? cohortAcc.governed : cohortAcc.ungoverned;
     cAcc.treeCount += 1;
@@ -1389,21 +1500,10 @@ function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, sta
     sequentialMultiSliceCount += countSequentialMultiSlicesForItem(f, startMs, endMs, isBoundedWindow);
     compactionCount += countCompactionsForItem(f, startMs, endMs, isBoundedWindow);
 
-    const rootTag = (t && typeof t.rootId === 'string') ? t.rootId : '';
-    for (const e of Array.isArray(f && f.events) ? f.events : []) {
-      if (e && e.tier === '1c') {
-        retryTurnKeys.add(rootTag + '|' + (e.convId || '') + '#' + e.turnIdx);
-      }
-    }
-
+    const turnByKey = new Map();
     for (const u of Array.isArray(f && f.turns) ? f.turns : []) {
-      const rawIn = Number.isFinite(u.rawInput)
-        ? u.rawInput
-        : Math.max(0, (Number(u.input) || 0) - (Number(u.cacheCreate) || 0));
-      const cacheCr = Number.isFinite(u.cacheCreate) ? u.cacheCreate : 0;
-      const cacheRd = Number.isFinite(u.cacheRead) ? u.cacheRead : 0;
-      const outTok = Number.isFinite(u.output) ? u.output : 0;
-      const ctx = Number.isFinite(u.ctx) ? u.ctx : (rawIn + cacheCr + cacheRd);
+      turnByKey.set((u.convId || '') + '#' + u.turnIdx, u);
+      const { rawIn, cacheCr, cacheRd, outTok, ctx, modelKey } = extractTurnPricingInputs(u);
       const isLong200k = ctx >= 200000;
 
       rawInputTokens += rawIn;
@@ -1419,35 +1519,61 @@ function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, sta
       cAcc.cacheCr += cacheCr;
       cAcc.cacheRd += cacheRd;
 
-      const modelKey = (typeof u.model === 'string' && u.model.trim()) ? u.model.trim().slice(0, 120) : 'unknown';
-      const hasRate = Object.prototype.hasOwnProperty.call(pricingModels, modelKey);
-      const rate = hasRate ? pricingModels[modelKey] : null;
-      let mEntry = modelMap.get(modelKey);
-      if (!mEntry) {
-        mEntry = {
-          model: modelKey,
-          turns: 0,
-          rawInputTokens: 0,
-          cacheCreateTokens: 0,
-          cacheReadTokens: 0,
-          outputTokens: 0,
-          longContextTurns200k: 0,
-          priced: Boolean(rate),
-          estimatedUsd: rate ? 0 : null,
-        };
-        modelMap.set(modelKey, mEntry);
-      }
+      const rate = getPricingRate(pricingModels, modelKey);
+      const mEntry = ensureModelEntry(modelMap, modelKey, rate);
       mEntry.turns += 1;
       mEntry.rawInputTokens += rawIn;
       mEntry.cacheCreateTokens += cacheCr;
       mEntry.cacheReadTokens += cacheRd;
       mEntry.outputTokens += outTok;
       if (isLong200k) mEntry.longContextTurns200k += 1;
+
+      const turnTokens = rawIn + cacheCr + cacheRd + outTok;
+      const pool = classifySubscriptionPool(treeSource, modelKey);
+      const pAcc = poolTotals[pool] || null;
+      if (pAcc) pAcc.totalTurns += 1;
       if (rate) {
-        const mult = (rate.longCtxThreshold !== null && ctx >= rate.longCtxThreshold) ? rate.longCtxMultiplier : 1;
-        const turnUsd = ((rawIn * rate.inputPer1M + cacheCr * rate.cacheWritePer1M +
-          cacheRd * rate.cacheReadPer1M + outTok * rate.outputPer1M) / 1000000) * mult;
+        const turnUsd = computeTurnUsd(rawIn, cacheCr, cacheRd, outTok, ctx, rate);
         mEntry.estimatedUsd += turnUsd;
+        pricedActualUsd += turnUsd;
+        pricedTokensTotal += turnTokens;
+        if (pAcc) {
+          pAcc.pricedTurns += 1;
+          pAcc.actualUsd += turnUsd;
+        }
+      } else {
+        unpricedTokensTotal += turnTokens;
+      }
+    }
+
+    const rootTag = (t && typeof t.rootId === 'string') ? t.rootId : '';
+    for (const e of Array.isArray(f && f.events) ? f.events : []) {
+      if (!e) continue;
+      if (e.tier === '1c') {
+        retryTurnKeys.add(rootTag + '|' + (e.convId || '') + '#' + e.turnIdx);
+      }
+      const turn = turnByKey.get((e.convId || '') + '#' + e.turnIdx) || null;
+      const rawEvModel = (typeof e.model === 'string' && e.model.trim())
+        ? e.model
+        : (turn && typeof turn.model === 'string' ? turn.model : '');
+      const evModelKey = normalizeModelKey(rawEvModel);
+      const rate = getPricingRate(pricingModels, evModelKey);
+      if (!rate) continue;
+      const evCtx = (typeof e.ctx === 'number' && Number.isFinite(e.ctx) && (e.ctx > 0 || !turn))
+        ? e.ctx
+        : (turn && Number.isFinite(turn.ctx) ? turn.ctx : 0);
+      const evUsd = computeEventSavedUsd(e, evCtx, rate, turn);
+      if (!Number.isFinite(evUsd)) continue;
+      const mEntry = ensureModelEntry(modelMap, evModelKey, rate);
+      mEntry.savedUsd += evUsd;
+      if (evUsd >= 0) grossSavedUsd += evUsd;
+      else frictionUsd += Math.abs(evUsd);
+      const evPool = classifySubscriptionPool(treeSource, evModelKey);
+      const epAcc = poolTotals[evPool] || null;
+      if (epAcc) {
+        epAcc.savedUsd += evUsd;
+        if (evUsd >= 0) epAcc.grossSavedUsd += evUsd;
+        else epAcc.frictionUsd += Math.abs(evUsd);
       }
     }
   }
@@ -1470,19 +1596,47 @@ function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, sta
     };
   };
 
-  const byModel = [...modelMap.values()].map((m) => ({
-    ...m,
-    rawInputTokens: cleanZero(m.rawInputTokens),
-    cacheCreateTokens: cleanZero(m.cacheCreateTokens),
-    cacheReadTokens: cleanZero(m.cacheReadTokens),
-    outputTokens: cleanZero(m.outputTokens),
-    estimatedUsd: m.priced ? cleanZero(m.estimatedUsd) : null,
-  }));
+  let pricedModelCount = 0;
+  let unpricedModelCount = 0;
+  const byModel = [...modelMap.values()].map((m) => {
+    if (m.priced) pricedModelCount += 1;
+    else unpricedModelCount += 1;
+    const estUsd = m.priced ? cleanZero(m.estimatedUsd) : null;
+    const savedUsd = m.priced ? cleanZero(m.savedUsd) : null;
+    const costSavingsPct = m.priced ? pctOfBaseline(estUsd, savedUsd) : null;
+    return {
+      ...m,
+      rawInputTokens: cleanZero(m.rawInputTokens),
+      cacheCreateTokens: cleanZero(m.cacheCreateTokens),
+      cacheReadTokens: cleanZero(m.cacheReadTokens),
+      outputTokens: cleanZero(m.outputTokens),
+      estimatedUsd: estUsd,
+      savedUsd,
+      costSavingsPct,
+    };
+  });
   byModel.sort((a, b) => {
     const totA = a.rawInputTokens + a.cacheCreateTokens + a.cacheReadTokens + a.outputTokens;
     const totB = b.rawInputTokens + b.cacheCreateTokens + b.cacheReadTokens + b.outputTokens;
     return (totB - totA) || a.model.localeCompare(b.model);
   });
+
+  const cleanPricedActualUsd = cleanZero(pricedActualUsd);
+  const cleanGrossSavedUsd = cleanZero(grossSavedUsd);
+  const cleanFrictionUsd = cleanZero(frictionUsd);
+  const cleanPricedSavedUsd = cleanZero(cleanGrossSavedUsd - cleanFrictionUsd);
+  const coverageDenom = pricedTokensTotal + unpricedTokensTotal;
+  const pricedCoveragePct = cleanZero(coverageDenom > 0 ? (pricedTokensTotal / coverageDenom) * 100 : 0);
+  const costWeightedSavingsPct = pricedModelCount > 0
+    ? pctOfBaseline(cleanPricedActualUsd, cleanPricedSavedUsd)
+    : null;
+
+  for (const p of Object.values(poolTotals)) {
+    p.actualUsd = cleanZero(p.actualUsd);
+    p.savedUsd = cleanZero(p.savedUsd);
+    p.grossSavedUsd = cleanZero(p.grossSavedUsd);
+    p.frictionUsd = cleanZero(p.frictionUsd);
+  }
 
   return {
     usageBreakdown: {
@@ -1513,6 +1667,208 @@ function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, sta
       },
     },
     byModel,
+    costWeighted: {
+      pricedActualUsd: cleanPricedActualUsd,
+      pricedSavedUsd: cleanPricedSavedUsd,
+      grossSavedUsd: cleanGrossSavedUsd,
+      frictionUsd: cleanFrictionUsd,
+      costWeightedSavingsPct,
+      pricedCoveragePct,
+      pricedModelCount,
+      unpricedModelCount,
+    },
+    poolTotals,
+  };
+}
+
+function pctOfBaseline(actual, saved) {
+  const base = actual + saved;
+  if (base > 0) return cleanZero((saved / base) * 100);
+  return saved < 0 ? null : 0;
+}
+
+function upperBoundTs(entries, targetTs) {
+  let lo = 0;
+  let hi = entries.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (entries[mid].tsMs <= targetTs) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function buildSubscriptionQuotaCalibration(allTrees, pricingConfig, quotaSnapshots, poolTotals, convById = null) {
+  const pricingModels = (pricingConfig && pricingConfig.models && typeof pricingConfig.models === 'object')
+    ? pricingConfig.models
+    : {};
+  const snaps = Array.isArray(quotaSnapshots) ? quotaSnapshots : [];
+  const turnsByPool = {
+    'antigravity-gemini': [],
+    'antigravity-3p': [],
+    'claude': [],
+  };
+
+  for (const tree of Array.isArray(allTrees) ? allTrees : []) {
+    const treeSource = resolveTreeSource(tree, convById);
+    for (const u of Array.isArray(tree && tree.turns) ? tree.turns : []) {
+      if (!Number.isFinite(u && u.tsMs)) continue;
+      const { rawIn, cacheCr, cacheRd, outTok, ctx, modelKey } = extractTurnPricingInputs(u);
+      const rate = getPricingRate(pricingModels, modelKey);
+      if (!rate) continue;
+      const pool = classifySubscriptionPool(treeSource, modelKey);
+      if (!Object.prototype.hasOwnProperty.call(turnsByPool, pool)) continue;
+      const usd = computeTurnUsd(rawIn, cacheCr, cacheRd, outTok, ctx, rate);
+      if (Number.isFinite(usd) && usd > 0) {
+        turnsByPool[pool].push({ tsMs: u.tsMs, usd });
+      }
+    }
+  }
+
+  const prefixByPool = {};
+  for (const [pool, list] of Object.entries(turnsByPool)) {
+    list.sort((a, b) => a.tsMs - b.tsMs);
+    const prefix = new Array(list.length + 1);
+    prefix[0] = 0;
+    for (let i = 0; i < list.length; i++) {
+      prefix[i + 1] = prefix[i] + list[i].usd;
+    }
+    prefixByPool[pool] = { list, prefix };
+  }
+
+  let calibratedBucketCount = 0;
+  const buckets = QUOTA_BUCKET_SPECS.map((spec) => {
+    const matching = [];
+    for (const s of snaps) {
+      if (!s || s.source !== spec.source || !Number.isFinite(s.ts)) continue;
+      if (!s.buckets || !Object.prototype.hasOwnProperty.call(s.buckets, spec.bucketId)) continue;
+      const b = s.buckets[spec.bucketId];
+      if (!b || !Number.isFinite(b.usedPct) || !Number.isFinite(b.remainingPct)) continue;
+      matching.push({ ts: s.ts, bucket: b });
+    }
+    matching.sort((a, b) => a.ts - b.ts);
+
+    const latest = matching.length > 0 ? matching[matching.length - 1] : null;
+    const poolIdx = prefixByPool[spec.pool];
+    let validIntervals = 0;
+    let totalDeltaPct = 0;
+    let totalIntervalUsd = 0;
+    let pendingZeroUsd = 0;
+    let pendingStartTs = null;
+
+    const maxWindowMs = spec.window === '5h'
+      ? 18e6
+      : ((spec.window === 'weekly' || spec.window === '7d') ? 6048e5 : 18e6);
+    for (let i = 1; i < matching.length; i++) {
+      const s1 = matching[i - 1];
+      const s2 = matching[i];
+      const b1 = s1.bucket;
+      const b2 = s2.bucket;
+      if (b1.disabled || b2.disabled || !(s2.ts > s1.ts)) {
+        pendingZeroUsd = 0;
+        pendingStartTs = null;
+        continue;
+      }
+      const r1 = b1.resetAt ? Date.parse(b1.resetAt) : NaN;
+      const r2 = b2.resetAt ? Date.parse(b2.resetAt) : NaN;
+      const hasR1 = Number.isFinite(r1);
+      const hasR2 = Number.isFinite(r2);
+      if (hasR1 && s2.ts >= r1) {
+        pendingZeroUsd = 0;
+        pendingStartTs = null;
+        continue;
+      }
+      let sameCycle = false;
+      if (hasR1 && hasR2) {
+        sameCycle = r1 === r2;
+      } else if (hasR1 !== hasR2) {
+        pendingZeroUsd = 0;
+        pendingStartTs = null;
+        continue;
+      } else {
+        sameCycle = b2.usedPct >= b1.usedPct && (s2.ts - s1.ts) <= maxWindowMs;
+      }
+      if (!sameCycle || !(b2.usedPct < 99.999)) {
+        pendingZeroUsd = 0;
+        pendingStartTs = null;
+        continue;
+      }
+      const deltaUsedPct = b2.usedPct - b1.usedPct;
+      if (deltaUsedPct < 0) {
+        pendingZeroUsd = 0;
+        pendingStartTs = null;
+        continue;
+      }
+      const loIdx = upperBoundTs(poolIdx.list, s1.ts);
+      const hiIdx = upperBoundTs(poolIdx.list, s2.ts);
+      const intervalUsd = poolIdx.prefix[hiIdx] - poolIdx.prefix[loIdx];
+      if (!hasR1 && !hasR2 && pendingStartTs !== null && (s2.ts - pendingStartTs) > maxWindowMs) {
+        pendingZeroUsd = 0;
+        pendingStartTs = null;
+      }
+      if (deltaUsedPct === 0) {
+        if (intervalUsd > 0) {
+          if (pendingStartTs === null) pendingStartTs = s1.ts;
+          pendingZeroUsd += intervalUsd;
+        }
+        continue;
+      }
+      const mergedUsd = pendingZeroUsd + intervalUsd;
+      pendingZeroUsd = 0;
+      pendingStartTs = null;
+      if (!(mergedUsd > 0)) continue;
+      validIntervals += 1;
+      totalDeltaPct += deltaUsedPct;
+      totalIntervalUsd += mergedUsd;
+    }
+
+    const pctPerUsd = (validIntervals >= 1 && totalDeltaPct > 0 && totalIntervalUsd > 0)
+      ? cleanZero(totalDeltaPct / totalIntervalUsd)
+      : null;
+    const impliedBudgetUsd = (pctPerUsd !== null && pctPerUsd > 0)
+      ? cleanZero(100 / pctPerUsd)
+      : null;
+
+    const pt = poolTotals && poolTotals[spec.pool]
+      ? poolTotals[spec.pool]
+      : { actualUsd: 0, savedUsd: 0, pricedTurns: 0 };
+    const windowActualUsd = cleanZero(pt.actualUsd);
+    const windowSavedUsd = cleanZero(pt.savedUsd);
+    const windowCostSavingsPct = pt.pricedTurns > 0
+      ? pctOfBaseline(windowActualUsd, windowSavedUsd)
+      : null;
+
+    const calibrated = pctPerUsd !== null;
+    if (calibrated) calibratedBucketCount += 1;
+
+    return {
+      bucketId: spec.bucketId,
+      label: spec.label,
+      source: spec.source,
+      window: spec.window,
+      pool: spec.pool,
+      snapshotCount: matching.length,
+      latestTs: latest ? latest.ts : null,
+      latestUsedPct: latest ? cleanZero(latest.bucket.usedPct) : null,
+      latestRemainingPct: latest ? cleanZero(latest.bucket.remainingPct) : null,
+      latestResetAt: latest ? (latest.bucket.resetAt || null) : null,
+      disabled: latest ? Boolean(latest.bucket.disabled) : false,
+      calibrated,
+      validIntervals,
+      pctPerUsd,
+      impliedBudgetUsd,
+      windowActualUsd,
+      windowSavedUsd,
+      windowCostSavingsPct,
+      estimatedActualQuotaPts: calibrated ? cleanZero(windowActualUsd * pctPerUsd) : null,
+      estimatedSavedQuotaPts: calibrated ? cleanZero(windowSavedUsd * pctPerUsd) : null,
+    };
+  });
+
+  return {
+    snapshotCount: snaps.length,
+    calibratedBucketCount,
+    buckets,
   };
 }
 
@@ -1599,7 +1955,12 @@ function buildSnapshotPayload(indexer, params, nowMs) {
     ? indexer.getPricingConfig()
     : { loaded: false, models: {} };
   const pricingConfigured = Boolean(pricingConfig && pricingConfig.loaded && pricingConfig.models && Object.keys(pricingConfig.models).length > 0);
-  const analytics = buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, startMs, endMs, isBoundedWindow);
+  const quotaSnapshots = typeof indexer.getQuotaSnapshots === 'function'
+    ? indexer.getQuotaSnapshots()
+    : [];
+  const quotaSnapshotsLoaded = Array.isArray(quotaSnapshots) && quotaSnapshots.length > 0;
+  const analytics = buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, startMs, endMs, isBoundedWindow, convById);
+  const quotaCalibration = buildSubscriptionQuotaCalibration(allTrees, pricingConfig, quotaSnapshots, analytics.poolTotals, convById);
   const tier2Note = tier2ClampNote(tier2Status, params);
   const gateHealthData = buildGateHealthData(evalFiltered, params, projMetaMap);
 
@@ -1616,6 +1977,7 @@ function buildSnapshotPayload(indexer, params, nowMs) {
       outputWeight: params.outputWeight,
       cacheWriteWeight: params.cacheWriteWeight,
       pricingConfigured,
+      quotaSnapshotsLoaded,
       cohort: params.cohort,
       duration: params.duration,
       depth: params.depth,
@@ -1657,6 +2019,10 @@ function buildSnapshotPayload(indexer, params, nowMs) {
     usageBreakdown: analytics.usageBreakdown,
     efficiency: analytics.efficiency,
     byModel: analytics.byModel,
+    subscriptionSavings: {
+      costWeighted: analytics.costWeighted,
+      quotaCalibration,
+    },
     abScorecard: tier2Status && tier2Status.scorecard ? tier2Status.scorecard : null,
     projects,
     mechanisms: withTier2Note(buildMechanisms(evalFiltered, params), tier2Note),
@@ -2809,6 +3175,11 @@ module.exports = {
   isGuidedEvent,
   resolveTreeSource,
   buildProjectMetaMap,
+  classifySubscriptionPool,
+  computeTurnUsd,
+  computeEventSavedUsd,
+  buildUsageEfficiencyAndModels,
+  buildSubscriptionQuotaCalibration,
   parseQueryParams,
   buildGateHealthData,
   buildSnapshotPayload,

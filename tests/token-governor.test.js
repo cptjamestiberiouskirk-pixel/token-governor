@@ -2250,16 +2250,71 @@ test('23. Telemetry: opt-out, os.tmpdir() suppression, PII-safe project identity
   const prevTel = process.env.TOKEN_GOVERNOR_TELEMETRY;
   const prevTelDir = process.env.TOKEN_GOVERNOR_TELEMETRY_DIR;
 
-  // Snapshot the real home telemetry dir so we can prove 0 bytes were written there.
+  // Snapshot byte offsets in the real home telemetry dir so we can prove 0 Test 23 synthetic
+  // events leaked there even if another live Antigravity/Claude session appends concurrently.
   const homeTelDir = path.join(os.homedir(), '.gemini', 'token-governor-telemetry');
-  const snapshotHome = () => {
+  const snapshotHomeSizes = () => {
+    const sizes = new Map();
     try {
-      return fs.readdirSync(homeTelDir).map(n => `${n}:${fs.statSync(path.join(homeTelDir, n)).size}`).sort().join('|');
-    } catch {
-      return '<absent>';
-    }
+      for (const n of fs.readdirSync(homeTelDir)) {
+        try {
+          const st = fs.statSync(path.join(homeTelDir, n));
+          if (st.isFile()) sizes.set(n, st.size);
+        } catch { /* ignore transient file race */ }
+      }
+    } catch { /* dir absent */ }
+    return sizes;
   };
-  const homeBefore = snapshotHome();
+  const ownConvRe = /^(?:conv-tel(?:-tmp|-spawn-\d+)?|conv-lat-(?:on|off)-\d+)$/;
+  const ownCallRe = /^(?:c_err|u_err|b1|b2|b3|b3_dup|r1|l\d+|s\d+|Q{64})$/;
+  const ownRawRe = /conv-tel|conv-lat-|"ev"\s*:\s*"x"/;
+  const findLeakedHomeEvents = beforeSizes => {
+    const leaked = [];
+    let names = [];
+    try { names = fs.readdirSync(homeTelDir).sort(); } catch { return leaked; }
+    for (const n of names) {
+      const full = path.join(homeTelDir, n);
+      let st;
+      try { st = fs.statSync(full); } catch { continue; }
+      if (!st.isFile()) continue;
+      const prevSize = beforeSizes.get(n) || 0;
+      if (st.size === prevSize) continue;
+      const start = st.size > prevSize ? prevSize : 0;
+      const len = st.size - start;
+      if (len <= 0) continue;
+      let fd = null;
+      let chunk = '';
+      try {
+        fd = fs.openSync(full, 'r');
+        const buf = Buffer.allocUnsafe(len);
+        const read = fs.readSync(fd, buf, 0, len, start);
+        chunk = buf.subarray(0, read).toString('utf8');
+      } catch {
+        continue;
+      } finally {
+        if (fd !== null) try { fs.closeSync(fd); } catch { /* ignore */ }
+      }
+      for (const rawLine of chunk.split('\n')) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        let parsed = null;
+        try { parsed = JSON.parse(line); } catch { /* inspect raw fallback */ }
+        if (parsed && typeof parsed === 'object') {
+          const isOwnConv = typeof parsed.convId === 'string' && ownConvRe.test(parsed.convId);
+          const isOwnCall = typeof parsed.callId === 'string' && ownCallRe.test(parsed.callId);
+          const isTestEv = parsed.ev === 'x';
+          const isSyntheticTs = typeof parsed.ts === 'number' && Number.isFinite(parsed.ts) && parsed.ts > 0 && parsed.ts < 1000000;
+          if (isOwnConv || isOwnCall || isTestEv || isSyntheticTs) {
+            leaked.push(`${n}:${line}`);
+          }
+        } else if (ownRawRe.test(line)) {
+          leaked.push(`${n}:${line}`);
+        }
+      }
+    }
+    return leaked;
+  };
+  const homeBeforeSizes = snapshotHomeSizes();
 
   t.after(() => {
     if (prevTel === undefined) delete process.env.TOKEN_GOVERNOR_TELEMETRY;
@@ -2654,7 +2709,11 @@ test('23. Telemetry: opt-out, os.tmpdir() suppression, PII-safe project identity
     assert.equal(readEvents(telDir).some(e => e.convId === 'conv-tel-spawn-3' && e.ev === 'confirm_read'), true);
   }
 
-  assert.equal(snapshotHome(), homeBefore, '0 bytes written under the real ~/.gemini telemetry dir');
+  assert.deepEqual(
+    findLeakedHomeEvents(homeBeforeSizes),
+    [],
+    '0 Test 23 synthetic events leaked into the real ~/.gemini telemetry dir'
+  );
 });
 
 test('24. Safe small-tail reads (<= 16 KB and <= maxSpan) and unknown-size agent prompt parity', t => {

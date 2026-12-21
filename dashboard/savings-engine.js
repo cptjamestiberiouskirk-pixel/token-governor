@@ -1488,7 +1488,17 @@ function analyzeConversation(records, opts = {}) {
   const events = [];
   const push = (tier, t, uncached, cached, retryOutput = 0, extra = null) => {
     if (!uncached && !cached && !retryOutput) return;
-    const ev = { convId: conv.convId, tier, tsMs: t.tsMs, turnIdx: t.idx, uncached, cached, retryOutput };
+    const ev = {
+      convId: conv.convId,
+      tier,
+      tsMs: t.tsMs,
+      turnIdx: t.idx,
+      model: typeof t.model === 'string' ? t.model : '',
+      ctx: num(t.ctx, 0),
+      uncached,
+      cached,
+      retryOutput,
+    };
     if (extra) Object.assign(ev, extra);
     events.push(ev);
   };
@@ -1570,7 +1580,14 @@ function analyzeConversation(records, opts = {}) {
     if (denied.size === 0 || t.calls.length === 0) continue;
     const retryOnly = t.calls.every((c) => READ_TOOLS.has(c.name) &&
       denied.has(normalizeTargetPath(c.args.Path || c.args.AbsolutePath || c.args.file_path || '')));
-    if (retryOnly) push('1c', t, -t.input, -t.cacheRead, -t.output);
+    if (retryOnly) {
+      const rRaw = num(t.rawInput, Math.max(0, t.input - num(t.cacheCreate, 0)));
+      const rCw = num(t.cacheCreate, 0);
+      push('1c', t, -t.input, -t.cacheRead, -t.output, {
+        retryRawInput: rRaw > 0 ? -rRaw : 0,
+        retryCacheCreate: rCw > 0 ? -rCw : 0,
+      });
+    }
   }
 
   conv.events = events;
@@ -1625,6 +1642,8 @@ function headerSheddingEvents(child, parentTurn1Ctx, baselines) {
   if (save <= 0) return [];
   return child.turns.map((t, k) => ({
     convId: child.convId, tier: '1d', tsMs: t.tsMs, turnIdx: t.idx,
+    model: typeof t.model === 'string' ? t.model : '',
+    ctx: num(t.ctx, 0),
     uncached: k === 0 ? save : 0, cached: k === 0 ? 0 : save, retryOutput: 0,
   }));
 }
@@ -1673,6 +1692,8 @@ function overDelegationEvents(root, subs, bpt = DEFAULT_BYTES_PER_TOKEN) {
   const per = excess / subTurns.length;
   return subTurns.map((x, i) => ({
     convId: x.conv.convId, tier: '1e', tsMs: x.t.tsMs, turnIdx: x.t.idx,
+    model: typeof x.t.model === 'string' ? x.t.model : '',
+    ctx: num(x.t.ctx, 0),
     uncached: i === 0 ? -Math.round(per) : 0, cached: i === 0 ? 0 : -Math.round(per), retryOutput: 0,
   }));
 }
@@ -1769,6 +1790,7 @@ function buildAbScorecard(summaries, rawRate) {
     }
   }
   if (paired.length === 0) return null;
+  const pctChange = (off, on) => (off > 0 ? ((on - off) / off) * 100 : null);
   const poolMetric = (getter) => {
     let off = 0;
     let on = 0;
@@ -1787,9 +1809,39 @@ function buildAbScorecard(summaries, rawRate) {
       off,
       on,
       delta: on - off,
-      deltaPct: off > 0 ? ((on - off) / off) * 100 : null,
+      deltaPct: pctChange(off, on),
     };
   };
+  const quotaAcc = new Map();
+  for (const s of paired) {
+    const offMap = s.tgOff.quota && s.tgOff.quota.deltaUsedPctByBucket;
+    const onMap = s.tgOn.quota && s.tgOn.quota.deltaUsedPctByBucket;
+    if (!offMap || typeof offMap !== 'object' || !onMap || typeof onMap !== 'object') continue;
+    for (const bucketId of Object.keys(offMap)) {
+      if (!Object.prototype.hasOwnProperty.call(onMap, bucketId)) continue;
+      const ov = offMap[bucketId];
+      const nv = onMap[bucketId];
+      if (typeof ov !== 'number' || !Number.isFinite(ov) || typeof nv !== 'number' || !Number.isFinite(nv)) continue;
+      let acc = quotaAcc.get(bucketId);
+      if (!acc) {
+        acc = { offPct: 0, onPct: 0, pairCount: 0 };
+        quotaAcc.set(bucketId, acc);
+      }
+      acc.offPct += ov;
+      acc.onPct += nv;
+      acc.pairCount += 1;
+    }
+  }
+  const quotaBuckets = [...quotaAcc.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([bucketId, acc]) => ({
+      bucketId,
+      offPct: acc.offPct,
+      onPct: acc.onPct,
+      deltaPct: acc.onPct - acc.offPct,
+      relativeDeltaPct: pctChange(acc.offPct, acc.onPct),
+      pairCount: acc.pairCount,
+    }));
   return {
     summaryCount: paired.length,
     rawSavingsRatePct: rawRate === null ? null : rawRate * 100,
@@ -1802,6 +1854,7 @@ function buildAbScorecard(summaries, rawRate) {
     wallSeconds: poolMetric((t, c) => (typeof t.wallSeconds === 'number' && Number.isFinite(t.wallSeconds)) ? t.wallSeconds : c.wallSeconds),
     totalReads: poolMetric((_, c) => c.totalReads),
     blockedReads: poolMetric((_, c) => c.blockedReads),
+    quotaBuckets,
   };
 }
 

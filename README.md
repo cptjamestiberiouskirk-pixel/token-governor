@@ -193,7 +193,8 @@ On macOS or Linux without `pwsh` (or when pointing at custom transcript folders 
 - **Gate Health & Friction filtering and grouping:** Filter the **Gate Health & Friction** panel by event type (**All**, **FIREWALL**, **DELEGATE**, **OVER_DELEGATE**, **RETRY_TAX**, **DENY_DUP**) with live counts, or toggle **Group by event** to inspect untruncated per-event totals, affected projects, and aggregate token impacts with expandable recent alerts even when older events exceed the 50-item chronological list cap.
 - **Real-time updates, Chart 2 breakdowns, compaction markers, and Global Filters:** The browser receives live updates over local Server-Sent Events on `127.0.0.1` as new turns and hook events are written to disk, and the Chart 2 timeseries canvas (`role="img"`, `tabindex="0"`) supports `ArrowLeft`, `ArrowRight`, `Home`, `End`, and `Escape` to inspect bucket tooltips via keyboard. Chart 2 adds a **`By Project` / `By Type`** color toggle (sharing deterministic per-project swatches with Chart 1 and the project filter), amber dashed compaction markers (`C` / `C<n>` badges, a `Compaction` legend item, and a `Compactions` tooltip row), a per-project hover tooltip breakdown (`Projects in bucket`), and an **Enforced / Guided** split in **Mode 4** `By Type` view. The **Global Filters** scope bar summarizes active filters with removable filter chips, a **`Reset filters`** button, and a non-blocking loading indicator (`Updating...`), while Chart 1 project rows and Chart 2 legend pills support click-to-filter and the Project filter popover displays `(in view / total)` tree counts with **`All projects`** and **`Clear`** actions.
 - **Anonymized Session Drill-Down drawer (`/api/sessions`):** Clicking **`Sessions`** on any Chart 1 project row or Gate Health alert/group opens an anonymized drill-down drawer (`Session #1`, `Session #2`, ...) scoped to that project and/or event without exposing raw conversation IDs or OS paths (keeping `.proj-name-cell` clicks isolated to project filtering). Open drawer rows mask project names when **Streamer Mode** is toggled, and closing via **`Close`**, backdrop click, or **`Escape`** restores focus to the trigger button.
-- **Token Mix & Turn Churn, Usage by Model & Paired A/B:** **Token Mix & Turn Churn** displays raw input, cache write, cache read, and output shares alongside cache hit rate, turns/prompt, output/prompt, hook-denial retry rate, friction loss, compactions, and `>= 200K`-token turns, plus an explicitly labeled **`Observational cohort split (not causal)`** box comparing governed vs ungoverned averages. **Usage by Model & Paired A/B** shows per-model token volume as **`Unpriced`** by default (copy `dashboard/pricing.example.json` to `dashboard/pricing.local.json` for opt-in local API-equivalent USD estimates) and renders the **Paired A/B Calibration Scorecard** (`Cum Context`, `Fresh Input`, `Cache Write` via `cumCacheCreate`, `Cache Read`, `Output`, `Turns`, `Wall Time`, `Total Reads`, and `Blocked Reads`) with paired `Off -> On` deltas and honest unclamped raw `%` alongside any Tier 2 `0%` clamp.
+- **Token Mix & Turn Churn, Usage by Model & Paired A/B:** **Token Mix & Turn Churn** displays raw input, cache write, cache read, and output shares alongside cache hit rate, turns/prompt, output/prompt, hook-denial retry rate, friction loss, compactions, and `>= 200K`-token turns, plus an explicitly labeled **`Observational cohort split (not causal)`** box comparing governed vs ungoverned averages. **Usage by Model & Paired A/B** shows per-model token volume, API-equivalent USD, and **Saved USD / %** as **`Unpriced`** / `--` by default (copy `dashboard/pricing.example.json` to `dashboard/pricing.local.json` for opt-in local API-equivalent USD estimates), summarizes **Cost-Weighted Quota Share (API-Equiv)** (`Cost-Weighted Savings %`, `Saved API-Equiv USD`, `Actual API-Equiv USD`, and `Priced Coverage %` denominator label), and renders the **Paired A/B Calibration Scorecard** (`Cum Context`, `Fresh Input`, `Cache Write` via `cumCacheCreate`, `Cache Read`, `Output`, `Turns`, `Wall Time`, `Total Reads`, and `Blocked Reads`, plus **Measured Paired A/B Quota Delta** by bucket when `quotaBuckets` exist in `ab-summary.json` from `scratch/run-ab-benchmark.ps1`) with paired `Off -> On` deltas and honest unclamped raw `%` alongside any Tier 2 `0%` clamp.
+- **Subscription Plan Quota Calibration (opt-in local snapshots):** Optionally collect local account-wide quota snapshots into `~/.gemini/token-governor-telemetry/quota-snapshots.jsonl` using `dashboard/quota-snapshot.js` (`pwsh -NoProfile -File ./dashboard.ps1 -SnapshotQuota` for Antigravity `agy usage --json`, or configure Claude Code's `statusLine` command in `~/.claude/settings.json` as `node <path-to-repo>/dashboard/quota-snapshot.js --claude-statusline` with a 5-minute identical-bucket debounce). `dashboard/server.js` reads these local JSONL snapshots directly and makes zero outbound network calls; buckets remain `Uncalibrated` until at least 2 non-reset snapshots span priced activity and carry the explicit caveat that proportional account-wide calibration is an estimate, not counterfactual ground truth.
 - **Theme toggle & Streamer Mode:** Switch between the **Astral Teal** and **Obsidian Razor** themes, or turn on **Streamer Mode** to mask distinct and disambiguated projects cleanly (`Project #1..N`) before taking screenshots or sharing your screen (conversation IDs are never displayed in the UI).
 
 ### Fail-open local telemetry & opt-out
@@ -401,6 +402,7 @@ token-governor/
 |-- dashboard/
 |   |-- indexer.js                           # Transcript & telemetry indexer (built-in Node only)
 |   |-- pricing.example.json                 # Opt-in local USD rate-card template (copy to pricing.local.json)
+|   |-- quota-snapshot.js                    # Opt-in local Antigravity & Claude Code quota snapshot collector
 |   |-- savings-engine.js                    # Pure savings math & 4 metric modes
 |   |-- server.js                            # Hardened 127.0.0.1 HTTP + SSE server
 |   +-- public/                              # Local dashboard web assets (themes, Streamer Mode)
@@ -422,7 +424,7 @@ token-governor/
 |-- tests/
 |   |-- token-governor.test.js               # 26 Antigravity hook, telemetry & concurrency tests
 |   |-- token-governor-claude.test.js        # 38 Claude Code hook, telemetry, CLI & concurrency tests
-|   +-- dashboard.test.js                    # 93 dashboard engine, dual-host indexer, SSE & UI tests
+|   +-- dashboard.test.js                    # 102 dashboard engine, dual-host indexer, SSE & UI tests
 +-- plugins/
     |-- token-governor/                      # Runtime bundle installed into Google Antigravity
     |   |-- plugin.json                      # Antigravity plugin manifest (v0.3.3)
@@ -453,7 +455,7 @@ token-governor/
 
 ## Working on this repository
 
-Run all `157` automated tests (`26` Antigravity tests + `38` Claude Code tests + `93` dashboard tests) on Windows, macOS, or Linux using Node.js 22 or newer:
+Run all `166` automated tests (`26` Antigravity tests + `38` Claude Code tests + `102` dashboard tests) on Windows, macOS, or Linux using Node.js 22 or newer:
 
 ```sh
 node --test ./tests/token-governor.test.js ./tests/token-governor-claude.test.js ./tests/dashboard.test.js
@@ -472,7 +474,7 @@ pwsh -NoProfile -File ./install.ps1 -Check -SkipAgy
 pwsh -NoProfile -File ./dashboard.ps1 -Check
 ```
 
-On GitHub, `.github/workflows/tests.yml` runs on every pull request and push to `main` across **Ubuntu Linux** and **Windows** on **Node.js 22, 24, and 26**, verifying pure ASCII bytes, strict `CRLF` on all `*.ps1` files and `LF` on `*.sh` files, all `157` automated tests (including `tests/token-governor.test.js`, which checks zero personal machine paths across non-ignored repository files), `dashboard.ps1 -Check` (dashboard ASCII, `dashboard.ps1` strict `CRLF`, JS syntax, and CSP checks), and `install.ps1 -Check -SkipAgy`.
+On GitHub, `.github/workflows/tests.yml` runs on every pull request and push to `main` across **Ubuntu Linux** and **Windows** on **Node.js 22, 24, and 26**, verifying pure ASCII bytes, strict `CRLF` on all `*.ps1` files and `LF` on `*.sh` files, all `166` automated tests (including `tests/token-governor.test.js`, which checks zero personal machine paths across non-ignored repository files), `dashboard.ps1 -Check` (dashboard ASCII, `dashboard.ps1` strict `CRLF`, JS syntax, and CSP checks), and `install.ps1 -Check -SkipAgy`.
 
 ## Troubleshooting
 
