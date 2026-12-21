@@ -284,6 +284,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     observationalCohortBox: document.getElementById('observational-cohort-box'),
     pricingStatusPill: document.getElementById('pricing-status-pill'),
     modelUsageTable: document.getElementById('model-usage-table'),
+    subscriptionQuotaBox: document.getElementById('subscription-quota-box'),
     abScorecard: document.getElementById('ab-scorecard'),
     sessionDrawer: document.getElementById('session-drawer'),
     sessionDrawerCard: document.getElementById('session-drawer-card'),
@@ -2017,6 +2018,20 @@ if (location.search) history.replaceState(null, '', location.pathname);
     return (val > 0 ? '+' : '') + val.toFixed(1) + '%';
   }
 
+  function fmtUsd(val, signed, fixedDigits) {
+    if (!Number.isFinite(val)) return '--';
+    var digits = Number.isFinite(fixedDigits) ? fixedDigits : (Math.abs(val) > 0 && Math.abs(val) < 1 ? 4 : 2);
+    var absStr = Math.abs(val).toFixed(digits);
+    var prefix = val < 0 ? '-$' : (signed && val > 0 ? '+$' : '$');
+    return prefix + absStr;
+  }
+
+  function fmtQuotaPts(val, signed) {
+    if (!Number.isFinite(val)) return '--';
+    var prefix = (signed && val > 0) ? '+' : '';
+    return prefix + val.toFixed(2) + '% pts';
+  }
+
   function renderDiagnostics(snap) {
     if (!snap) return;
     var ub = (snap && snap.usageBreakdown && typeof snap.usageBreakdown === 'object') ? snap.usageBreakdown : {};
@@ -2247,7 +2262,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
         mTable.className = 'diag-table';
         var mHead = document.createElement('thead');
         var mHeadRow = document.createElement('tr');
-        var mHeaders = ['Model', 'Turns', 'Raw In', 'Cache W / R', 'Output', '>=200K', 'API-Eq USD'];
+        var mHeaders = ['Model', 'Turns', 'Raw In', 'Cache W / R', 'Output', '>=200K', 'API-Eq USD', 'Saved USD / %'];
         for (var mh = 0; mh < mHeaders.length; mh++) {
           var th = document.createElement('th');
           th.textContent = mHeaders[mh];
@@ -2286,6 +2301,16 @@ if (location.search) history.replaceState(null, '', location.pathname);
           tdCost.className = isPriced ? 'cost-priced' : 'cost-unpriced';
           tdCost.textContent = isPriced ? ('$' + mod.estimatedUsd.toFixed(4)) : 'Unpriced';
 
+          var tdSaved = document.createElement('td');
+          var hasSaved = mod.priced === true && Number.isFinite(mod.savedUsd);
+          if (hasSaved) {
+            tdSaved.className = 'cost-saved-val' + (mod.savedUsd > 0 ? ' is-positive' : (mod.savedUsd < 0 ? ' is-negative' : ''));
+            tdSaved.textContent = fmtUsd(mod.savedUsd, true, 4) + (Number.isFinite(mod.costSavingsPct) ? (' (' + fmtSignedPct(mod.costSavingsPct) + ')') : ' (--)');
+          } else {
+            tdSaved.className = 'cost-saved-unpriced';
+            tdSaved.textContent = '--';
+          }
+
           tr.appendChild(tdName);
           tr.appendChild(tdTurns);
           tr.appendChild(tdRaw);
@@ -2293,11 +2318,307 @@ if (location.search) history.replaceState(null, '', location.pathname);
           tr.appendChild(tdOut);
           tr.appendChild(tdLong);
           tr.appendChild(tdCost);
+          tr.appendChild(tdSaved);
           mBody.appendChild(tr);
         }
         mTable.appendChild(mBody);
         els.modelUsageTable.appendChild(mTable);
       }
+    }
+
+    if (els.subscriptionQuotaBox) {
+      clearChildren(els.subscriptionQuotaBox);
+      var subSav = (snap && snap.subscriptionSavings && typeof snap.subscriptionSavings === 'object')
+        ? snap.subscriptionSavings
+        : null;
+      var cw = (subSav && subSav.costWeighted && typeof subSav.costWeighted === 'object')
+        ? subSav.costWeighted
+        : {};
+      var qc = (subSav && subSav.quotaCalibration && typeof subSav.quotaCalibration === 'object')
+        ? subSav.quotaCalibration
+        : {};
+
+      var pricedModels = Number.isFinite(cw.pricedModelCount) ? cw.pricedModelCount : 0;
+      var unpricedModels = Number.isFinite(cw.unpricedModelCount) ? cw.unpricedModelCount : 0;
+      var hasPricedModels = pricedModels > 0;
+      var cwPct = cw.costWeightedSavingsPct;
+      var cwSaved = cw.pricedSavedUsd;
+      var cwActual = cw.pricedActualUsd;
+      var cwCov = Number.isFinite(cw.pricedCoveragePct) ? cw.pricedCoveragePct : 0;
+      var cwFriction = Number.isFinite(cw.frictionUsd) ? cw.frictionUsd : 0;
+
+      var cwHead = document.createElement('div');
+      cwHead.className = 'sub-section-head';
+      var cwTitle = document.createElement('span');
+      cwTitle.className = 'sub-section-title';
+      cwTitle.textContent = 'Cost-Weighted Quota Share (API-Equiv)';
+      var cwBadge = document.createElement('span');
+      cwBadge.className = 'sub-quota-pill ' + (hasPricedModels ? 'is-calibrated' : 'is-uncalibrated');
+      cwBadge.textContent = hasPricedModels
+        ? (fmtPct(cwCov) + ' priced coverage')
+        : 'Unpriced';
+      cwHead.appendChild(cwTitle);
+      cwHead.appendChild(cwBadge);
+      els.subscriptionQuotaBox.appendChild(cwHead);
+
+      var cwGrid = document.createElement('div');
+      cwGrid.className = 'sub-cost-summary';
+      var cwItems = [
+        {
+          label: 'Cost-Weighted Savings %',
+          val: (hasPricedModels && Number.isFinite(cwPct)) ? fmtSignedPct(cwPct) : '--',
+          cls: (hasPricedModels && Number.isFinite(cwPct))
+            ? (cwPct > 0 ? ' is-positive' : (cwPct < 0 ? ' is-negative' : ''))
+            : ' is-unpriced',
+          sub: hasPricedModels ? 'API-equiv weighted' : 'Unpriced',
+        },
+        {
+          label: 'Saved API-Equiv USD',
+          val: (hasPricedModels && Number.isFinite(cwSaved)) ? fmtUsd(cwSaved, true) : 'Unpriced',
+          cls: (hasPricedModels && Number.isFinite(cwSaved))
+            ? (cwSaved > 0 ? ' is-positive' : (cwSaved < 0 ? ' is-negative' : ''))
+            : ' is-unpriced',
+          sub: hasPricedModels
+            ? (cwFriction > 0 ? ('Friction: -' + fmtUsd(cwFriction, false)) : 'Net of local friction')
+            : 'Configure pricing.local.json',
+        },
+        {
+          label: 'Actual API-Equiv USD',
+          val: (hasPricedModels && Number.isFinite(cwActual)) ? fmtUsd(cwActual, false) : 'Unpriced',
+          cls: (hasPricedModels && Number.isFinite(cwActual)) ? '' : ' is-unpriced',
+          sub: 'Priced window spend',
+        },
+        {
+          label: 'Priced Coverage %',
+          val: fmtPct(cwCov),
+          cls: hasPricedModels ? '' : ' is-unpriced',
+          sub: (pricedModels + unpricedModels) > 0
+            ? (pricedModels + ' priced / ' + unpricedModels + ' unpriced')
+            : 'Unpriced (0 models)',
+        },
+      ];
+      for (var ci = 0; ci < cwItems.length; ci++) {
+        var cIt = cwItems[ci];
+        var cCard = document.createElement('div');
+        cCard.className = 'sub-cost-item';
+        var cLbl = document.createElement('span');
+        cLbl.className = 'sub-cost-label';
+        cLbl.textContent = cIt.label;
+        var cVal = document.createElement('span');
+        cVal.className = 'sub-cost-value' + cIt.cls;
+        cVal.textContent = cIt.val;
+        var cSub = document.createElement('span');
+        cSub.className = 'sub-cost-sub';
+        cSub.textContent = cIt.sub;
+        cCard.appendChild(cLbl);
+        cCard.appendChild(cVal);
+        cCard.appendChild(cSub);
+        cwGrid.appendChild(cCard);
+      }
+      els.subscriptionQuotaBox.appendChild(cwGrid);
+
+      var totalSnapshots = Number.isFinite(qc.snapshotCount) ? qc.snapshotCount : 0;
+      var calBucketCount = Number.isFinite(qc.calibratedBucketCount) ? qc.calibratedBucketCount : 0;
+      var allBuckets = Array.isArray(qc.buckets) ? qc.buckets : [];
+      var activeBuckets = [];
+      for (var bi = 0; bi < allBuckets.length; bi++) {
+        var bk = allBuckets[bi];
+        if (!bk || typeof bk !== 'object') continue;
+        if ((bk.snapshotCount || 0) > 0 || (bk.windowActualUsd || 0) > 0 || (bk.windowSavedUsd || 0) !== 0) {
+          activeBuckets.push(bk);
+        }
+      }
+
+      var qcHead = document.createElement('div');
+      qcHead.className = 'sub-section-head';
+      var qcTitle = document.createElement('span');
+      qcTitle.className = 'sub-section-title';
+      qcTitle.textContent = 'Subscription Plan Quota Calibration';
+      var qcBadge = document.createElement('span');
+      qcBadge.className = 'sub-quota-pill ' + (calBucketCount > 0 ? 'is-calibrated' : 'is-uncalibrated');
+      qcBadge.textContent = calBucketCount > 0
+        ? ('Calibrated (' + calBucketCount + ' bucket' + (calBucketCount === 1 ? '' : 's') + ')')
+        : 'Uncalibrated';
+      qcHead.appendChild(qcTitle);
+      qcHead.appendChild(qcBadge);
+      els.subscriptionQuotaBox.appendChild(qcHead);
+
+      if (totalSnapshots === 0) {
+        var emptyPanel = document.createElement('div');
+        emptyPanel.className = 'sub-quota-empty';
+
+        var emptyTop = document.createElement('div');
+        emptyTop.className = 'sub-quota-empty-top';
+        var emptyPill = document.createElement('span');
+        emptyPill.className = 'sub-quota-pill is-uncalibrated';
+        emptyPill.textContent = 'Uncalibrated';
+        var emptyMsg = document.createElement('span');
+        emptyMsg.className = 'sub-quota-empty-msg';
+        emptyMsg.textContent = 'No local quota snapshots collected yet. Capture snapshots to calibrate subscription quota:';
+        emptyTop.appendChild(emptyPill);
+        emptyTop.appendChild(emptyMsg);
+        emptyPanel.appendChild(emptyTop);
+
+        var cmdList = document.createElement('div');
+        cmdList.className = 'sub-cmd-list';
+        var cmds = [
+          { label: 'Antigravity', cmd: 'pwsh -NoProfile -File ./dashboard.ps1 -SnapshotQuota' },
+          { label: 'Claude Code statusLine', cmd: 'node ./dashboard/quota-snapshot.js --claude-statusline' },
+        ];
+        for (var cm = 0; cm < cmds.length; cm++) {
+          var cmdRow = document.createElement('div');
+          cmdRow.className = 'sub-cmd-row';
+          var cmdLbl = document.createElement('span');
+          cmdLbl.className = 'sub-cmd-label';
+          cmdLbl.textContent = cmds[cm].label + ':';
+          var cmdCode = document.createElement('code');
+          cmdCode.className = 'sub-cmd';
+          cmdCode.textContent = cmds[cm].cmd;
+          cmdRow.appendChild(cmdLbl);
+          cmdRow.appendChild(cmdCode);
+          cmdList.appendChild(cmdRow);
+        }
+        emptyPanel.appendChild(cmdList);
+        els.subscriptionQuotaBox.appendChild(emptyPanel);
+      }
+      if (activeBuckets.length > 0) {
+        var bGrid = document.createElement('div');
+        bGrid.className = 'sub-bucket-grid';
+        for (var ab = 0; ab < activeBuckets.length; ab++) {
+          var bkt = activeBuckets[ab];
+          var bCard = document.createElement('div');
+          bCard.className = 'sub-bucket-card';
+
+          var bHead = document.createElement('div');
+          bHead.className = 'sub-bucket-head';
+          var bLbl = document.createElement('span');
+          bLbl.className = 'sub-bucket-label';
+          bLbl.textContent = bkt.label || bkt.bucketId || 'Bucket';
+
+          var bStatus = document.createElement('span');
+          if (bkt.disabled) {
+            bStatus.className = 'sub-quota-pill is-disabled';
+            bStatus.textContent = 'Disabled';
+          } else if (bkt.calibrated === true) {
+            bStatus.className = 'sub-quota-pill is-calibrated';
+            bStatus.textContent = 'Calibrated';
+          } else {
+            bStatus.className = 'sub-quota-pill is-uncalibrated';
+            bStatus.textContent = 'Uncalibrated';
+          }
+          bHead.appendChild(bLbl);
+          bHead.appendChild(bStatus);
+          bCard.appendChild(bHead);
+
+          var bSnaps = Number.isFinite(bkt.snapshotCount) ? bkt.snapshotCount : 0;
+          if (bSnaps > 0) {
+            var usedPct = Number.isFinite(bkt.latestUsedPct) ? bkt.latestUsedPct : 0;
+            var remPct = Number.isFinite(bkt.latestRemainingPct) ? bkt.latestRemainingPct : Math.max(0, 100 - usedPct);
+            var barWrap = document.createElement('div');
+            barWrap.className = 'sub-bucket-bar-wrap';
+
+            var barMeta = document.createElement('div');
+            barMeta.className = 'sub-bucket-bar-meta';
+            barMeta.textContent = 'Used ' + fmtPct(usedPct) + ' | Remaining ' + fmtPct(remPct);
+            barWrap.appendChild(barMeta);
+
+            var barTrack = document.createElement('div');
+            barTrack.className = 'sub-bucket-bar';
+            var barFill = document.createElement('div');
+            barFill.className = 'sub-bucket-bar-fill' +
+              (bkt.disabled ? ' is-disabled' : (usedPct >= 80 ? ' is-high' : ''));
+            if (barFill.style) {
+              barFill.style.width = Math.min(100, Math.max(0, usedPct)).toFixed(1) + '%';
+            }
+            barTrack.appendChild(barFill);
+            barWrap.appendChild(barTrack);
+            bCard.appendChild(barWrap);
+
+            var bMeta = document.createElement('div');
+            bMeta.className = 'sub-bucket-meta';
+            bMeta.textContent =
+              bSnaps + (bSnaps === 1 ? ' snapshot' : ' snapshots') +
+              ' | Reset: ' + (bkt.latestResetAt || '--');
+            bCard.appendChild(bMeta);
+          }
+
+          var bStats = document.createElement('div');
+          bStats.className = 'sub-bucket-stats';
+          if (bkt.calibrated === true) {
+            var stSaved = document.createElement('div');
+            stSaved.className = 'sub-bucket-stat';
+            var stSavedL = document.createElement('span');
+            stSavedL.className = 'sub-bucket-stat-label';
+            stSavedL.textContent = 'Est. Quota Saved';
+            var stSavedV = document.createElement('span');
+            var estSavedPts = Number.isFinite(bkt.estimatedSavedQuotaPts) ? bkt.estimatedSavedQuotaPts : 0;
+            stSavedV.className = 'sub-bucket-stat-val' + (estSavedPts > 0 ? ' is-positive' : (estSavedPts < 0 ? ' is-negative' : ''));
+            stSavedV.textContent = fmtQuotaPts(estSavedPts, true);
+            stSaved.appendChild(stSavedL);
+            stSaved.appendChild(stSavedV);
+
+            var stUsed = document.createElement('div');
+            stUsed.className = 'sub-bucket-stat';
+            var stUsedL = document.createElement('span');
+            stUsedL.className = 'sub-bucket-stat-label';
+            stUsedL.textContent = 'Est. Window Used';
+            var stUsedV = document.createElement('span');
+            stUsedV.className = 'sub-bucket-stat-val';
+            stUsedV.textContent = fmtQuotaPts(Number.isFinite(bkt.estimatedActualQuotaPts) ? bkt.estimatedActualQuotaPts : 0, false);
+            stUsed.appendChild(stUsedL);
+            stUsed.appendChild(stUsedV);
+
+            var stCap = document.createElement('div');
+            stCap.className = 'sub-bucket-stat sub-bucket-stat-wide';
+            var stCapL = document.createElement('span');
+            stCapL.className = 'sub-bucket-stat-label';
+            stCapL.textContent = 'Implied Capacity';
+            var stCapV = document.createElement('span');
+            stCapV.className = 'sub-bucket-stat-val';
+            var ivCount = Number.isFinite(bkt.validIntervals) ? bkt.validIntervals : 0;
+            stCapV.textContent = (Number.isFinite(bkt.impliedBudgetUsd) && bkt.impliedBudgetUsd > 0)
+              ? ('~' + fmtUsd(bkt.impliedBudgetUsd, false) + ' / 100% across ' + ivCount + ' interval' + (ivCount === 1 ? '' : 's'))
+              : ('-- across ' + ivCount + ' interval' + (ivCount === 1 ? '' : 's'));
+            stCap.appendChild(stCapL);
+            stCap.appendChild(stCapV);
+
+            bStats.appendChild(stSaved);
+            bStats.appendChild(stUsed);
+            bStats.appendChild(stCap);
+          } else {
+            var ivUncal = Number.isFinite(bkt.validIntervals) ? bkt.validIntervals : 0;
+            var uncalNote = document.createElement('div');
+            uncalNote.className = 'sub-bucket-uncal';
+            uncalNote.textContent =
+              'Uncalibrated (' + ivUncal + ' valid non-reset interval' + (ivUncal === 1 ? '' : 's') +
+              ' spanning priced activity)';
+            bStats.appendChild(uncalNote);
+
+            if ((bkt.windowActualUsd || 0) > 0 || (bkt.windowSavedUsd || 0) !== 0) {
+              var winUsdNote = document.createElement('div');
+              winUsdNote.className = 'sub-bucket-meta';
+              winUsdNote.textContent =
+                'Window API-equiv: ' + fmtUsd(bkt.windowActualUsd || 0, false) +
+                ' actual | ' + fmtUsd(bkt.windowSavedUsd || 0, true) + ' saved';
+              bStats.appendChild(winUsdNote);
+            }
+          }
+          bCard.appendChild(bStats);
+          bGrid.appendChild(bCard);
+        }
+        els.subscriptionQuotaBox.appendChild(bGrid);
+      } else if (totalSnapshots > 0) {
+        var noBucketPanel = document.createElement('div');
+        noBucketPanel.className = 'sub-quota-empty';
+        noBucketPanel.textContent = 'Uncalibrated: ' + totalSnapshots + ' snapshot(s) present, no matching quota buckets active.';
+        els.subscriptionQuotaBox.appendChild(noBucketPanel);
+      }
+
+      var qcDisclaimer = document.createElement('div');
+      qcDisclaimer.className = 'sub-quota-note';
+      qcDisclaimer.textContent =
+        'Calibrated locally from account-wide snapshots (Uncalibrated until 2+ non-reset snapshots span priced activity); proportional estimate, not counterfactual ground truth.';
+      els.subscriptionQuotaBox.appendChild(qcDisclaimer);
     }
 
     if (els.abScorecard) {
@@ -2307,11 +2628,29 @@ if (location.search) history.replaceState(null, '', location.pathname);
         ? snap.meta.tier2Calibration
         : null;
 
+      var makeInfoIcon = function () {
+        var icon = document.createElement('span');
+        icon.className = 'ab-info-icon';
+        icon.setAttribute('aria-hidden', 'true');
+        icon.textContent = '?';
+        return icon;
+      };
+
       var scHead = document.createElement('div');
       scHead.className = 'ab-score-head';
+      scHead.setAttribute('tabindex', '0');
+      setTipAttrs(
+        scHead,
+        'What is the Paired A/B Calibration Scorecard?',
+        'This compares side-by-side tests where the same coding task ran twice on your computer: once with Token Governor turned OFF and once with it turned ON. "Off -> On" shows the combined totals across all saved test pairs in scratch/ab-results/. "Delta" is On minus Off: green with a minus (-) means Token Governor used less (better); red with a plus (+) means it used more (worse), except Blocked Reads where blocking wasteful reads can help. "Unclamped raw" is the honest combined % saved across all test pairs (negative means ON used more total tokens overall). "Tier 2" is the extra bonus applied to your main dashboard; if the combined test result is negative, Tier 2 safely locks at 0.0% instead of guessing. Hover or focus any box below for a plain-English explanation.'
+      );
+      var scTitleWrap = document.createElement('span');
+      scTitleWrap.className = 'ab-score-title-wrap';
       var scTitle = document.createElement('span');
       scTitle.className = 'ab-score-title';
       scTitle.textContent = 'Paired A/B Calibration Scorecard';
+      scTitleWrap.appendChild(scTitle);
+      scTitleWrap.appendChild(makeInfoIcon());
       var scStatus = document.createElement('span');
       scStatus.className = 'ab-score-status';
 
@@ -2328,22 +2667,68 @@ if (location.search) history.replaceState(null, '', location.pathname);
           (rawPct !== null ? fmtSignedPct(rawPct) : '--') +
           ' | Tier 2: ' + tier2Pct.toFixed(1) + '%' +
           (isClamped ? ' (clamped to 0%)' : '');
-        scHead.appendChild(scTitle);
+        scHead.appendChild(scTitleWrap);
         scHead.appendChild(scStatus);
         els.abScorecard.appendChild(scHead);
 
         var abRows = document.createElement('div');
         abRows.className = 'ab-score-rows';
         var metricDefs = [
-          { key: 'cumCtx', label: 'Cum Context', lowerGood: true },
-          { key: 'cumUncachedIn', label: 'Fresh Input', lowerGood: true },
-          { key: 'cumCacheCreate', label: 'Cache Write', lowerGood: true },
-          { key: 'cumCacheRead', label: 'Cache Read', lowerGood: true },
-          { key: 'cumOut', label: 'Output', lowerGood: true },
-          { key: 'turns', label: 'Turns', lowerGood: true },
-          { key: 'wallSeconds', label: 'Wall Time', isSec: true, lowerGood: true },
-          { key: 'totalReads', label: 'Total Reads', lowerGood: true },
-          { key: 'blockedReads', label: 'Blocked Reads', lowerGood: false },
+          {
+            key: 'cumCtx',
+            label: 'Cum Context',
+            lowerGood: true,
+            tip: 'Total text (measured in tokens) sent into the AI across every step of the test, including helper subagents. Lower is better: a green minus (-) means Token Governor kept chats smaller.',
+          },
+          {
+            key: 'cumUncachedIn',
+            label: 'Fresh Input',
+            lowerGood: true,
+            tip: 'Brand-new text sent to the AI that was not reused from cache. Fresh input costs full price, so lower is better.',
+          },
+          {
+            key: 'cumCacheCreate',
+            label: 'Cache Write',
+            lowerGood: true,
+            tip: 'Text stored into the AI prompt cache so later steps can reuse it cheaply. Lower means less upfront cache setup cost.',
+          },
+          {
+            key: 'cumCacheRead',
+            label: 'Cache Read',
+            lowerGood: true,
+            tip: 'Earlier text reused from the AI prompt cache. Cached reads are much cheaper than fresh input, and lower still means smaller prompts overall.',
+          },
+          {
+            key: 'cumOut',
+            label: 'Output',
+            lowerGood: true,
+            tip: 'All text and reasoning the AI wrote in its replies. Output tokens are usually the most expensive part, so lower is better.',
+          },
+          {
+            key: 'turns',
+            label: 'Turns',
+            lowerGood: true,
+            tip: 'How many back-and-forth AI steps it took to finish the test tasks. Fewer turns usually means less waiting and lower cost.',
+          },
+          {
+            key: 'wallSeconds',
+            label: 'Wall Time',
+            isSec: true,
+            lowerGood: true,
+            tip: 'Total real-world clock time (in seconds) from start to finish. Lower means the task finished faster.',
+          },
+          {
+            key: 'totalReads',
+            label: 'Total Reads',
+            lowerGood: true,
+            tip: 'Total number of file-read calls the AI made during the tests. Fewer reads means less repeated file scanning.',
+          },
+          {
+            key: 'blockedReads',
+            label: 'Blocked Reads',
+            lowerGood: false,
+            tip: 'How many oversized or duplicate file reads Token Governor actively stopped. Zero means the AI stayed within read rules on its own without needing a hard block.',
+          },
         ];
         for (var md = 0; md < metricDefs.length; md++) {
           var mDef = metricDefs[md];
@@ -2352,6 +2737,8 @@ if (location.search) history.replaceState(null, '', location.pathname);
 
           var mCard = document.createElement('div');
           mCard.className = 'ab-metric-card';
+          mCard.setAttribute('tabindex', '0');
+          setTipAttrs(mCard, mDef.label, mDef.tip);
           var mName = document.createElement('span');
           mName.className = 'ab-metric-name';
           mName.textContent = mDef.label;
@@ -2382,6 +2769,65 @@ if (location.search) history.replaceState(null, '', location.pathname);
           abRows.appendChild(mCard);
         }
         els.abScorecard.appendChild(abRows);
+        if (Array.isArray(sc.quotaBuckets) && sc.quotaBuckets.length > 0) {
+          var qSec = document.createElement('div');
+          qSec.className = 'ab-quota-section';
+          var qHead = document.createElement('div');
+          qHead.className = 'ab-quota-head';
+          qHead.setAttribute('tabindex', '0');
+          setTipAttrs(
+            qHead,
+            'Measured Paired A/B Quota Delta',
+            'Actual percentage of your subscription plan limit used during the OFF vs ON benchmark runs. Lower (green minus) means Token Governor burned less of your subscription bar on the exact same task.'
+          );
+          qHead.textContent = 'Measured Paired A/B Quota Delta';
+          qSec.appendChild(qHead);
+
+          var qRows = document.createElement('div');
+          qRows.className = 'ab-score-rows';
+          for (var qb = 0; qb < sc.quotaBuckets.length; qb++) {
+            var qItem = sc.quotaBuckets[qb];
+            if (!qItem || typeof qItem !== 'object') continue;
+            var qCard = document.createElement('div');
+            qCard.className = 'ab-metric-card ab-quota-card';
+            qCard.setAttribute('tabindex', '0');
+            setTipAttrs(
+              qCard,
+              (qItem.bucketId || 'Quota bucket') + ' (A/B Quota Delta)',
+              'Direct subscription limit drop measured before and after each OFF and ON test run for this quota pool. Green minus (-) means Token Governor used less of your plan limit.'
+            );
+
+            var qName = document.createElement('span');
+            qName.className = 'ab-metric-name';
+            var qPairs = Number.isFinite(qItem.pairCount) ? qItem.pairCount : 0;
+            qName.textContent = (qItem.bucketId || 'bucket') + ' (' + qPairs + ' paired)';
+
+            var qVals = document.createElement('span');
+            qVals.className = 'ab-metric-vals';
+            var offP = Number.isFinite(qItem.offPct) ? qItem.offPct : 0;
+            var onP = Number.isFinite(qItem.onPct) ? qItem.onPct : 0;
+            qVals.textContent = 'Off ' + offP.toFixed(2) + '% -> On ' + onP.toFixed(2) + '%';
+
+            var qDelta = document.createElement('span');
+            var dPts = Number.isFinite(qItem.deltaPct) ? qItem.deltaPct : (onP - offP);
+            var qCls = 'delta-flat';
+            if (dPts < 0) qCls = 'delta-good';
+            else if (dPts > 0) qCls = 'delta-warn';
+            qDelta.className = 'ab-metric-delta ' + qCls;
+            var dPtsStr = (dPts > 0 ? '+' : '') + dPts.toFixed(2) + '% pts';
+            var relStr = Number.isFinite(qItem.relativeDeltaPct)
+              ? (' (' + fmtSignedPct(qItem.relativeDeltaPct) + ')')
+              : '';
+            qDelta.textContent = 'Delta ' + dPtsStr + relStr;
+
+            qCard.appendChild(qName);
+            qCard.appendChild(qVals);
+            qCard.appendChild(qDelta);
+            qRows.appendChild(qCard);
+          }
+          qSec.appendChild(qRows);
+          els.abScorecard.appendChild(qSec);
+        }
       } else if (t2 && t2.summaryCount > 0) {
         var rawT2 = Number.isFinite(t2.rawRate) ? t2.rawRate * 100 : null;
         var activeT2 = Number.isFinite(t2.savingsRate) ? t2.savingsRate * 100 : 0;
@@ -2390,12 +2836,12 @@ if (location.search) history.replaceState(null, '', location.pathname);
           (rawT2 !== null ? fmtSignedPct(rawT2) : '--') +
           ' | Tier 2: ' + activeT2.toFixed(1) + '%' +
           (t2.clamped ? ' (clamped to 0%)' : '');
-        scHead.appendChild(scTitle);
+        scHead.appendChild(scTitleWrap);
         scHead.appendChild(scStatus);
         els.abScorecard.appendChild(scHead);
       } else {
         scStatus.textContent = '0 local A/B summaries';
-        scHead.appendChild(scTitle);
+        scHead.appendChild(scTitleWrap);
         scHead.appendChild(scStatus);
         els.abScorecard.appendChild(scHead);
         var noAb = document.createElement('div');

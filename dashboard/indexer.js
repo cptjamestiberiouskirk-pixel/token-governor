@@ -7,6 +7,7 @@
 // - Symlinks are rejected at every hop; reads are 64 KB chunked with an
 //   8 MB per-line carry cap; the cursor advances only through the last LF.
 
+const crypto = require('crypto');
 const nodeFs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -249,6 +250,11 @@ function medianTokens(values) {
 
 const DEFAULT_PRICING_PATH = path.join(__dirname, 'pricing.local.json');
 const MAX_PRICING_BYTES = 1024 * 1024;
+const DEFAULT_QUOTA_SNAPSHOTS_FILE = 'quota-snapshots.jsonl';
+const MAX_QUOTA_SNAPSHOT_BYTES = 16 * 1024 * 1024;
+const MAX_QUOTA_SNAPSHOTS = 10000;
+const QUOTA_BUCKET_ID_RE = /^[a-zA-Z0-9._-]{1,48}$/;
+const BANNED_QUOTA_BUCKET_IDS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function isFiniteNonNeg(v) {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
@@ -311,6 +317,112 @@ function loadPricingConfig(pricingPath = DEFAULT_PRICING_PATH, fsImpl = nodeFs) 
   }
 }
 
+function quotaSnapshotsKey(list) {
+  if (!Array.isArray(list) || list.length === 0) return '';
+  return crypto.createHash('sha256').update(JSON.stringify(list), 'utf8').digest('hex');
+}
+
+function loadQuotaSnapshots(snapshotsPath, fsImpl = nodeFs) {
+  if (typeof snapshotsPath !== 'string' || !snapshotsPath.trim()) return [];
+  const targetPath = snapshotsPath.trim();
+  try {
+    if (typeof fsImpl.lstatSync === 'function') {
+      const st = fsImpl.lstatSync(targetPath);
+      if (!st ||
+        (typeof st.isSymbolicLink === 'function' && st.isSymbolicLink()) ||
+        (typeof st.isFile === 'function' && !st.isFile()) ||
+        !(Number(st.size) > 0 && Number(st.size) <= MAX_QUOTA_SNAPSHOT_BYTES)) {
+        return [];
+      }
+    }
+    let raw = '';
+    if (typeof fsImpl.openSync === 'function' &&
+      typeof fsImpl.readSync === 'function' &&
+      typeof fsImpl.fstatSync === 'function') {
+      const c = fsImpl.constants || nodeFs.constants || {};
+      const flags = typeof c.O_RDONLY === 'number'
+        ? (c.O_RDONLY | (c.O_NOFOLLOW || 0))
+        : (nodeFs.constants.O_RDONLY | (nodeFs.constants.O_NOFOLLOW || 0));
+      let fd = null;
+      try {
+        fd = fsImpl.openSync(targetPath, flags);
+        const fst = fsImpl.fstatSync(fd);
+        if (!fst ||
+          (typeof fst.isFile === 'function' && !fst.isFile()) ||
+          !(Number(fst.size) > 0 && Number(fst.size) <= MAX_QUOTA_SNAPSHOT_BYTES)) {
+          return [];
+        }
+        const chunkSize = 64 * 1024;
+        const buf = Buffer.allocUnsafe(chunkSize);
+        const chunks = [];
+        let total = 0;
+        while (true) {
+          const toRead = Math.min(chunkSize, MAX_QUOTA_SNAPSHOT_BYTES - total + 1);
+          const n = fsImpl.readSync(fd, buf, 0, toRead, null);
+          if (!(n > 0)) break;
+          total += n;
+          if (total > MAX_QUOTA_SNAPSHOT_BYTES) return [];
+          chunks.push(Buffer.from(buf.subarray(0, n)));
+        }
+        raw = Buffer.concat(chunks, total).toString('utf8');
+      } finally {
+        if (fd !== null && typeof fsImpl.closeSync === 'function') {
+          try { fsImpl.closeSync(fd); } catch { /* ignore */ }
+        }
+      }
+    } else {
+      raw = fsImpl.readFileSync(targetPath, 'utf8');
+    }
+    if (typeof raw !== 'string' || !raw) return [];
+    const out = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s) continue;
+      let obj;
+      try {
+        obj = JSON.parse(s);
+      } catch {
+        continue;
+      }
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
+      if (obj.v !== 1) continue;
+      if (typeof obj.ts !== 'number' || !Number.isFinite(obj.ts)) continue;
+      if (obj.source !== 'antigravity' && obj.source !== 'claude') continue;
+      if (!obj.buckets || typeof obj.buckets !== 'object' || Array.isArray(obj.buckets)) continue;
+      const buckets = Object.create(null);
+      let validCount = 0;
+      for (const [rawId, b] of Object.entries(obj.buckets)) {
+        if (typeof rawId !== 'string' || !QUOTA_BUCKET_ID_RE.test(rawId) || BANNED_QUOTA_BUCKET_IDS.has(rawId)) continue;
+        if (!b || typeof b !== 'object' || Array.isArray(b)) continue;
+        if (typeof b.usedPct !== 'number' || !Number.isFinite(b.usedPct) || b.usedPct < 0 || b.usedPct > 100) continue;
+        if (typeof b.remainingPct !== 'number' || !Number.isFinite(b.remainingPct) || b.remainingPct < 0 || b.remainingPct > 100) continue;
+        if (typeof b.disabled !== 'boolean') continue;
+        let resetAt = null;
+        if (b.resetAt !== null && b.resetAt !== undefined) {
+          if (typeof b.resetAt !== 'string' || !Number.isFinite(Date.parse(b.resetAt))) continue;
+          resetAt = b.resetAt;
+        }
+        buckets[rawId] = {
+          usedPct: b.usedPct,
+          remainingPct: b.remainingPct,
+          resetAt,
+          disabled: b.disabled,
+        };
+        validCount += 1;
+      }
+      if (validCount === 0) continue;
+      out.push({ v: 1, ts: obj.ts, source: obj.source, buckets });
+    }
+    out.sort((a, b) => a.ts - b.ts);
+    if (out.length > MAX_QUOTA_SNAPSHOTS) {
+      return out.slice(out.length - MAX_QUOTA_SNAPSHOTS);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 function createIndexer(options = {}) {
   const fs = options.fs || nodeFs;
   const pricingPath = options.pricingPath === undefined ? DEFAULT_PRICING_PATH : options.pricingPath;
@@ -330,6 +442,19 @@ function createIndexer(options = {}) {
     ? normClaudeRoots(options.claudeProjectsRoots)
     : (options.brainRoots !== undefined ? [] : normClaudeRoots(defaultClaudeProjectsRoots()));
   const telemetryDir = options.telemetryDir === undefined ? defaultTelemetryDir() : options.telemetryDir;
+  const quotaSnapshotsPath = options.quotaSnapshotsPath !== undefined
+    ? options.quotaSnapshotsPath
+    : (telemetryDir ? path.join(telemetryDir, DEFAULT_QUOTA_SNAPSHOTS_FILE) : '');
+  let quotaSnapshots = loadQuotaSnapshots(quotaSnapshotsPath, fs);
+  let quotaKey = quotaSnapshotsKey(quotaSnapshots);
+  function reloadQuotaSnapshots() {
+    const next = loadQuotaSnapshots(quotaSnapshotsPath, fs);
+    const nextKey = quotaSnapshotsKey(next);
+    if (nextKey === quotaKey) return false;
+    quotaSnapshots = next;
+    quotaKey = nextKey;
+    return true;
+  }
   const pollMs = options.pollMs || POLL_MS;
   const sweepMs = options.sweepMs || SWEEP_MS;
   const debounceMs = options.debounceMs || DEBOUNCE_MS;
@@ -1201,6 +1326,7 @@ function createIndexer(options = {}) {
 
   function sweepOnce() {
     const pricingChanged = reloadPricingConfig();
+    const quotaChanged = reloadQuotaSnapshots();
     const prevActive = new Set(activeConvSet);
     const prevVersion = version;
     const changedSet = new Set();
@@ -1308,8 +1434,8 @@ function createIndexer(options = {}) {
       if (version === prevVersion) version++;
     }
     const changed = [...changedSet];
-    if (pricingChanged && version === prevVersion) version++;
-    if (changed.length || pricingChanged) notify(changed);
+    if ((pricingChanged || quotaChanged) && version === prevVersion) version++;
+    if (changed.length || pricingChanged || quotaChanged) notify(changed);
     return changed;
   }
 
@@ -1377,6 +1503,7 @@ function createIndexer(options = {}) {
 
   function pollOnce() {
     const pricingChanged = reloadPricingConfig();
+    const quotaChanged = reloadQuotaSnapshots();
     const prevActive = new Set(activeConvSet);
     const prevVersion = version;
     const changedSet = new Set();
@@ -1416,8 +1543,8 @@ function createIndexer(options = {}) {
       if (version === prevVersion) version++;
     }
     const changed = [...changedSet];
-    if (pricingChanged && version === prevVersion) version++;
-    if (changed.length || pricingChanged) notify(changed);
+    if ((pricingChanged || quotaChanged) && version === prevVersion) version++;
+    if (changed.length || pricingChanged || quotaChanged) notify(changed);
     return changed;
   }
 
@@ -1654,6 +1781,8 @@ function createIndexer(options = {}) {
     stopped = false;
     pricingConfig = loadPricingConfig(pricingPath, fs);
     pricingKey = pricingConfigKey(pricingConfig);
+    quotaSnapshots = loadQuotaSnapshots(quotaSnapshotsPath, fs);
+    quotaKey = quotaSnapshotsKey(quotaSnapshots);
     ingestTelemetryOnce({ silent: true, deferColdClaude: backgroundBackfill });
     await backfill();
     if (stopped) return;
@@ -2041,6 +2170,7 @@ function createIndexer(options = {}) {
     getActiveConvIds: () => [...activeConvSet],
     getTier2CalibrationStatus: () => ({ ...tier2CalibrationStatus }),
     getPricingConfig,
+    getQuotaSnapshots: () => quotaSnapshots,
     hasWatcher: () => !!watcher,
     _readLines: readLines,
   };
@@ -2055,8 +2185,12 @@ module.exports = {
   ACTIVE_WINDOW_MS,
   isSafeLocalPath,
   localIsSafeLocalPath,
+  DEFAULT_QUOTA_SNAPSHOTS_FILE,
+  MAX_QUOTA_SNAPSHOT_BYTES,
+  MAX_QUOTA_SNAPSHOTS,
   normalizeClaudeWorkspace,
   loadPricingConfig,
+  loadQuotaSnapshots,
   createIndexer,
   defaultBrainRoots,
   defaultClaudeProjectsRoots,

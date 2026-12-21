@@ -10241,3 +10241,1259 @@ test('PR #19 Codex P2-2: pollOnce and sweepOnce bump version and notify onChange
   }
 });
 
+test('savings-engine: event model/ctx attribution on 1a/1b/1c/1d/1e and buildAbScorecard quotaBuckets pooling', () => {
+  const CONV_R = '99999999-2222-4222-8222-111111111101';
+  const CONV_S = '99999999-2222-4222-8222-111111111102';
+  const CONV_OR = '99999999-2222-4222-8222-111111111103';
+  const CONV_OS = '99999999-2222-4222-8222-111111111104';
+
+  const bigBody = listing(1, 50, 50, () => 'y'.repeat(40));
+  const dup = dupMsg('a.md', '0123abcd', 2);
+  const slice1 = listing(1, 300, 1000, () => 'x'.repeat(55));
+  const rng = rangeMsg('big.md', 58000, 1000, 600);
+
+  const rootConv = E.analyzeConversation([
+    { ...planner(1, 10, { input: 50000, cacheRead: 0, output: 100, calls: [readCall('/w/a.md', 1, 50)] }), model: 'm-root-0' },
+    generic(2, 12, bigBody),
+    { ...planner(3, 20, { input: 1000, cacheRead: 51000, output: 100, calls: [readCall('/w/a.md', 1, 50)] }), model: 'm-root-1' },
+    denied(4, 22, dup),
+    { ...planner(5, 30, { input: 1000, cacheRead: 53000, output: 100, calls: [readCall('/w/big.md')] }), model: 'm-root-2' },
+    denied(6, 32, rng),
+    { ...planner(7, 40, { input: 400, cacheRead: 55000, output: 50, calls: [readCall('/w/big.md', 1, 300)] }), model: 'm-root-3' },
+    generic(8, 42, slice1),
+    {
+      ...planner(9, 50, {
+        input: 2000,
+        cacheRead: 68000,
+        output: 100,
+        calls: [{ name: 'invoke_subagent', args: { Model: 'm-sub', Prompt: 'work', Role: 'worker', TypeName: 'lean-worker' } }],
+      }),
+      model: 'm-root-4',
+    },
+    generic(10, 52, `Created the following subagent:\n{"conversationId": "${CONV_S}"}`),
+    { ...planner(11, 60, { input: 3000, cacheRead: 72000, output: 80 }), model: 'm-root-5' },
+  ], { convId: CONV_R });
+
+  const subConv = E.analyzeConversation([
+    { ...planner(1, 55, { input: 8000, cacheRead: 0, output: 50 }), model: 'm-sub-0' },
+    { ...planner(2, 58, { input: 1000, cacheRead: 8500, output: 40 }), model: 'm-sub-1' },
+  ], { convId: CONV_S, role: 'sub' });
+
+  const treeMain = E.analyzeTree(
+    { rootId: CONV_R, members: [CONV_R, CONV_S], parentOf: { [CONV_S]: CONV_R } },
+    new Map([[CONV_R, rootConv], [CONV_S, subConv]]),
+    { baselines: { ide: { research: 40000, self: 40000 } }, envOf: () => 'ide' },
+  );
+
+  for (const tier of ['1a', '1b', '1c', '1d']) {
+    assert.equal(treeMain.events.some((e) => e.tier === tier), true, `expected ${tier} event in main tree`);
+  }
+  const ev1c = treeMain.events.find((e) => e.tier === '1c');
+  assert.equal(ev1c.model, 'm-root-3');
+  assert.equal(ev1c.ctx, 55400);
+  assert.deepEqual([ev1c.uncached, ev1c.cached, ev1c.retryOutput], [-400, -55000, -50]);
+
+  const overRoot = E.analyzeConversation([
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(100), content: 'quick' },
+    {
+      ...planner(1, 105, {
+        input: 20000,
+        cacheRead: 0,
+        output: 50,
+        calls: [{ name: 'invoke_subagent', args: { Model: 'm-over', Prompt: 'tiny', Role: 'worker', TypeName: 'lean-worker' } }],
+      }),
+      model: 'm-over-root-0',
+    },
+    generic(2, 106, `Created the following subagent:\n{"conversationId": "${CONV_OS}"}`),
+    { ...planner(3, 120, { input: 1000, cacheRead: 20000, output: 50 }), model: 'm-over-root-1' },
+  ], { convId: CONV_OR });
+
+  const overSub = E.analyzeConversation([
+    { ...planner(1, 110, { input: 30000, cacheRead: 0, output: 40 }), model: 'm-over-sub-0' },
+    { ...planner(2, 112, { input: 1000, cacheRead: 30000, output: 40 }), model: 'm-over-sub-1' },
+    { ...planner(3, 114, { input: 1000, cacheRead: 31000, output: 40 }), model: 'm-over-sub-2' },
+  ], { convId: CONV_OS, role: 'sub' });
+
+  const treeOver = E.analyzeTree(
+    { rootId: CONV_OR, members: [CONV_OR, CONV_OS], parentOf: { [CONV_OS]: CONV_OR } },
+    new Map([[CONV_OR, overRoot], [CONV_OS, overSub]]),
+    { baselines: { ide: { research: 40000, self: 40000 } }, envOf: () => 'ide' },
+  );
+  assert.equal(treeOver.events.some((e) => e.tier === '1e'), true, 'expected 1e over-delegation event');
+
+  for (const analyzed of [treeMain, treeOver]) {
+    const turnByKey = new Map(analyzed.turns.map((u) => [`${u.convId}#${u.turnIdx}`, u]));
+    for (const ev of analyzed.events) {
+      const turn = turnByKey.get(`${ev.convId}#${ev.turnIdx}`);
+      assert.ok(turn, `event ${ev.tier} must resolve to a turn`);
+      assert.equal(typeof ev.ctx, 'number');
+      assert.equal(Number.isFinite(ev.ctx), true);
+      assert.equal(ev.ctx, turn.ctx, `${ev.tier} ctx matches turn.ctx`);
+      assert.equal(typeof ev.model, 'string');
+      assert.equal(ev.model, turn.model, `${ev.tier} model matches turn.model`);
+    }
+  }
+
+  // buildAbScorecard quotaBuckets pooling (exposed via tier2CalibrationStatus().scorecard).
+  const scEmpty = E.tier2CalibrationStatus([
+    { tgOff: { combinedTotal: { cumCtx: 1000 } }, tgOn: { combinedTotal: { cumCtx: 800 } } },
+  ]).scorecard;
+  assert.deepEqual(scEmpty.quotaBuckets, []);
+
+  const sc = E.tier2CalibrationStatus([
+    {
+      tgOff: {
+        combinedTotal: { cumCtx: 1000 },
+        quota: { deltaUsedPctByBucket: { 'gemini-5h': 10, '3p-weekly': 4, 'only-off': 2, 'reset-hit': null } },
+      },
+      tgOn: {
+        combinedTotal: { cumCtx: 800 },
+        quota: { deltaUsedPctByBucket: { 'gemini-5h': 6, '3p-weekly': 4, 'only-on': 3, 'reset-hit': 1 } },
+      },
+    },
+    {
+      tgOff: {
+        combinedTotal: { cumCtx: 1000 },
+        quota: { deltaUsedPctByBucket: { 'gemini-5h': 5, '3p-weekly': Number.NaN, 'zero-off': 0 } },
+      },
+      tgOn: {
+        combinedTotal: { cumCtx: 800 },
+        quota: { deltaUsedPctByBucket: { 'gemini-5h': 4, '3p-weekly': 2, 'zero-off': 2 } },
+      },
+    },
+  ]).scorecard;
+
+  assert.deepEqual(sc.quotaBuckets.map((b) => b.bucketId), ['3p-weekly', 'gemini-5h', 'zero-off']);
+  assert.deepEqual(sc.quotaBuckets[0], {
+    bucketId: '3p-weekly',
+    offPct: 4,
+    onPct: 4,
+    deltaPct: 0,
+    relativeDeltaPct: 0,
+    pairCount: 1,
+  });
+  assert.equal(sc.quotaBuckets[1].bucketId, 'gemini-5h');
+  assert.equal(sc.quotaBuckets[1].pairCount, 2);
+  assert.equal(sc.quotaBuckets[1].offPct, 15);
+  assert.equal(sc.quotaBuckets[1].onPct, 10);
+  assert.equal(sc.quotaBuckets[1].deltaPct, -5);
+  assert.ok(Math.abs(sc.quotaBuckets[1].relativeDeltaPct - (-100 / 3)) < 1e-9);
+  assert.deepEqual(sc.quotaBuckets[2], {
+    bucketId: 'zero-off',
+    offPct: 0,
+    onPct: 2,
+    deltaPct: 2,
+    relativeDeltaPct: null,
+    pairCount: 1,
+  });
+});
+
+test('quota-snapshot.js: Agy/Claude parsing, statusline formatting, debounce, TOCTOU guards, and CLI stdin modes', async (t) => {
+  const { spawnSync } = require('child_process');
+  const Q = require('../dashboard/quota-snapshot');
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-qs-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. parseAgyUsageJson
+  assert.equal(Q.parseAgyUsageJson({ status: 'ERROR', command: { data: { groups: [] } } }, TS0), null);
+  const agy = Q.parseAgyUsageJson({
+    status: 'SUCCESS',
+    command: {
+      data: {
+        groups: [
+          {
+            buckets: [
+              { id: 'gemini-5h', remaining_fraction: 0.75, reset_time: '2026-12-21T12:00:00Z', disabled: false },
+              { id: 'gemini-weekly', remaining_fraction: 1.5, reset_time: '2026-12-28T00:00:00Z', disabled: false },
+              { id: '3p-weekly', remaining_fraction: -0.2, reset_time: 'not-a-timestamp', disabled: false },
+              { id: '3p-5h', remaining_fraction: 0.5, reset_time: null, disabled: true },
+              { id: 'nan-bucket', remaining_fraction: Number.NaN, disabled: false },
+              { id: 'bad id!', remaining_fraction: 0.5, disabled: false },
+            ],
+          },
+        ],
+      },
+    },
+  }, TS0);
+  assert.equal(agy.source, 'antigravity');
+  assert.equal(agy.ts, TS0);
+  assert.deepEqual(agy.buckets['gemini-5h'], {
+    usedPct: 25,
+    remainingPct: 75,
+    resetAt: '2026-12-21T12:00:00Z',
+    disabled: false,
+  });
+  assert.deepEqual(agy.buckets['gemini-weekly'], {
+    usedPct: 0,
+    remainingPct: 100,
+    resetAt: '2026-12-28T00:00:00Z',
+    disabled: false,
+  });
+  assert.deepEqual(agy.buckets['3p-weekly'], {
+    usedPct: 100,
+    remainingPct: 0,
+    resetAt: null,
+    disabled: false,
+  });
+  assert.equal(agy.buckets['3p-5h'].disabled, true);
+  assert.equal(agy.buckets['nan-bucket'], undefined);
+  assert.equal(agy.buckets['bad id!'], undefined);
+
+  // 2. parseClaudeStatusLineJson & formatClaudeStatusLine
+  const cl = Q.parseClaudeStatusLineJson({
+    rate_limits: {
+      five_hour: { used_percentage: 42.4, resets_at: 1797854400 },
+      seven_day: { used_percentage: 120, resets_at: 1798372800000 },
+    },
+  }, TS0);
+  assert.equal(cl.source, 'claude');
+  assert.deepEqual(cl.buckets['claude-5h'], {
+    usedPct: 42.4,
+    remainingPct: 57.6,
+    resetAt: new Date(1797854400 * 1000).toISOString(),
+    disabled: false,
+  });
+  assert.deepEqual(cl.buckets['claude-7d'], {
+    usedPct: 100,
+    remainingPct: 0,
+    resetAt: new Date(1798372800000).toISOString(),
+    disabled: false,
+  });
+  assert.equal(Q.formatClaudeStatusLine(cl), '5h: 42% | 7d: 100%');
+  assert.equal(Q.formatClaudeStatusLine(null), '');
+  assert.equal(Q.formatClaudeStatusLine({ buckets: {} }), '');
+
+  // 3. appendQuotaSnapshot guards (path, record, ASCII, MAX_LINE_BYTES, symlink, dedupeMs)
+  const snapFile = path.join(tmp, 'quota-snapshots.jsonl');
+  assert.deepEqual(Q.appendQuotaSnapshot('relative/quota.jsonl', cl), { ok: false, written: false, reason: 'unsafe_path' });
+  assert.deepEqual(Q.appendQuotaSnapshot(snapFile, { v: 2, ts: TS0, source: 'claude', buckets: cl.buckets }), { ok: false, written: false, reason: 'invalid_record' });
+
+  const nonAsciiRec = {
+    v: 1,
+    ts: TS0,
+    source: 'claude',
+    buckets: { 'claude-5h': { usedPct: 10, remainingPct: 90, resetAt: '2026-12-21T00:00:00Z\u00e9', disabled: false } },
+  };
+  assert.equal(Q.appendQuotaSnapshot(snapFile, nonAsciiRec).ok, false);
+
+  const hugeBuckets = {};
+  for (let i = 0; i < 25; i++) {
+    hugeBuckets[`bucket_${String(i).padStart(2, '0')}_${'x'.repeat(30)}`] = {
+      usedPct: 10,
+      remainingPct: 90,
+      resetAt: '2026-12-21T00:00:00Z',
+      disabled: false,
+    };
+  }
+  assert.deepEqual(Q.appendQuotaSnapshot(snapFile, { v: 1, ts: TS0, source: 'antigravity', buckets: hugeBuckets }), {
+    ok: false,
+    written: false,
+    reason: 'line_too_large',
+  });
+
+  // Mock-fs symlink guard (always runs regardless of OS symlink permissions)
+  const fakeSymlinkFs = {
+    ...fs,
+    lstatSync(p, opts) {
+      if (path.resolve(p) === path.resolve(snapFile)) {
+        return { isSymbolicLink: () => true, isFile: () => false, isDirectory: () => false };
+      }
+      return fs.lstatSync(p, opts);
+    },
+  };
+  assert.deepEqual(Q.appendQuotaSnapshot(snapFile, cl, { fs: fakeSymlinkFs }), {
+    ok: false,
+    written: false,
+    reason: 'not_regular_file',
+  });
+
+  // Real symlink target check when OS permits symlink creation
+  const realTarget = path.join(tmp, 'real-target.jsonl');
+  const linkPath = path.join(tmp, 'sym-quota.jsonl');
+  fs.writeFileSync(realTarget, '');
+  let symlinkCreated = false;
+  try {
+    fs.symlinkSync(realTarget, linkPath, 'file');
+    symlinkCreated = true;
+  } catch (err) {
+    if (!err || (err.code !== 'EPERM' && err.code !== 'EACCES')) throw err;
+  }
+  if (symlinkCreated) {
+    assert.deepEqual(Q.appendQuotaSnapshot(linkPath, cl), { ok: false, written: false, reason: 'not_regular_file' });
+    assert.equal(fs.readFileSync(realTarget, 'utf8'), '');
+  }
+
+  // dedupeMs behavior + mixed source isolation
+  const clSnap = (ts, pct) => ({
+    v: 1,
+    ts,
+    source: 'claude',
+    buckets: { 'claude-5h': { usedPct: pct, remainingPct: 100 - pct, resetAt: '2026-12-21T12:00:00Z', disabled: false } },
+  });
+  const agySnap = (ts, pct) => ({
+    v: 1,
+    ts,
+    source: 'antigravity',
+    buckets: { 'gemini-5h': { usedPct: pct, remainingPct: 100 - pct, resetAt: '2026-12-21T12:00:00Z', disabled: false } },
+  });
+
+  assert.deepEqual(Q.appendQuotaSnapshot(snapFile, clSnap(TS0, 12), { dedupeMs: 300000 }), { ok: true, written: true });
+  assert.deepEqual(Q.appendQuotaSnapshot(snapFile, clSnap(TS0 + 1000, 12), { dedupeMs: 300000 }), {
+    ok: true,
+    written: false,
+    skipped: 'debounced',
+  });
+  assert.deepEqual(Q.appendQuotaSnapshot(snapFile, agySnap(TS0 + 2000, 12), { dedupeMs: 300000 }), { ok: true, written: true });
+  assert.deepEqual(Q.appendQuotaSnapshot(snapFile, clSnap(TS0 + 3000, 12), { dedupeMs: 300000 }), {
+    ok: true,
+    written: false,
+    skipped: 'debounced',
+  });
+  assert.deepEqual(Q.appendQuotaSnapshot(snapFile, clSnap(TS0 + 4000, 13), { dedupeMs: 300000 }), { ok: true, written: true });
+  assert.deepEqual(Q.appendQuotaSnapshot(snapFile, clSnap(TS0 + 4000 + 300000, 13), { dedupeMs: 300000 }), { ok: true, written: true });
+
+  const writtenText = fs.readFileSync(snapFile, 'utf8');
+  assert.equal(/[^\x01-\x7F]/.test(writtenText), false, 'written snapshots must be pure ASCII');
+  assert.equal(writtenText.trim().split(/\r?\n/).length, 4);
+
+  // 4. Subprocess CLI tests (--stdin-json & --claude-statusline)
+  const quotaScript = path.join(__dirname, '..', 'dashboard', 'quota-snapshot.js');
+  const cliSnapPath = path.join(tmp, 'cli-stdin.jsonl');
+  const cliTelDir = path.join(tmp, 'cli-tel');
+  fs.mkdirSync(cliTelDir, { recursive: true });
+  const subEnv = { ...process.env, TOKEN_GOVERNOR_TELEMETRY_DIR: cliTelDir };
+
+  const resAgy = spawnSync(process.execPath, [quotaScript, '--stdin-json', '--snapshots-path', cliSnapPath], {
+    input: JSON.stringify({
+      status: 'SUCCESS',
+      command: { data: { groups: [{ buckets: [{ id: 'gemini-5h', remaining_fraction: 0.8, reset_time: '2026-12-21T12:00:00Z', disabled: false }] }] } },
+    }),
+    encoding: 'utf8',
+    env: subEnv,
+    timeout: 15000,
+  });
+  assert.equal(resAgy.status, 0, resAgy.stderr);
+  assert.equal(resAgy.stdout.includes('[OK] antigravity quota snapshot:'), true);
+  assert.equal(fs.readFileSync(cliSnapPath, 'utf8').trim().split(/\r?\n/).length, 1);
+
+  const resClaude = spawnSync(process.execPath, [quotaScript, '--claude-statusline', '--telemetry-dir', cliTelDir], {
+    input: JSON.stringify({
+      rate_limits: {
+        five_hour: { used_percentage: 25, resets_at: 1797854400 },
+        seven_day: { used_percentage: 10, resets_at: 1798372800 },
+      },
+    }),
+    encoding: 'utf8',
+    env: subEnv,
+    timeout: 15000,
+  });
+  assert.equal(resClaude.status, 0, resClaude.stderr);
+  assert.equal(resClaude.stdout.trim(), '5h: 25% | 7d: 10%');
+  const claudeOutLines = fs.readFileSync(path.join(cliTelDir, Q.QUOTA_SNAPSHOTS_FILE), 'utf8').trim().split(/\r?\n/);
+  assert.equal(claudeOutLines.length, 1);
+  assert.equal(JSON.parse(claudeOutLines[0]).source, 'claude');
+});
+
+test('indexer: loadQuotaSnapshots guards and live pollOnce/sweepOnce reload on idle transcripts', async (t) => {
+  const { loadQuotaSnapshots } = require('../dashboard/indexer');
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-idxq-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  assert.deepEqual(loadQuotaSnapshots(path.join(tmp, 'missing.jsonl')), []);
+
+  const badFile = path.join(tmp, 'mixed.jsonl');
+  fs.writeFileSync(badFile, '');
+  assert.deepEqual(loadQuotaSnapshots(badFile), []);
+
+  fs.writeFileSync(badFile, [
+    'not json',
+    JSON.stringify({ v: 2, ts: TS0, source: 'claude', buckets: { 'claude-5h': { usedPct: 10, remainingPct: 90, resetAt: null, disabled: false } } }),
+    JSON.stringify({ v: 1, ts: TS0, source: 'other', buckets: { 'claude-5h': { usedPct: 10, remainingPct: 90, resetAt: null, disabled: false } } }),
+    JSON.stringify({ v: 1, ts: TS0, source: 'claude', buckets: { 'claude-5h': { usedPct: 105, remainingPct: 0, resetAt: null, disabled: false } } }),
+    JSON.stringify({ v: 1, ts: TS0, source: 'claude', buckets: { 'claude-5h': { usedPct: 10, remainingPct: 90, resetAt: 'bad-ts', disabled: false } } }),
+    JSON.stringify({ v: 1, ts: TS0, source: 'claude', buckets: {} }),
+    JSON.stringify({ v: 1, ts: TS0 + 2000, source: 'antigravity', buckets: { 'gemini-5h': { usedPct: 20, remainingPct: 80, resetAt: null, disabled: false } } }),
+    JSON.stringify({ v: 1, ts: TS0 + 1000, source: 'claude', buckets: { 'claude-5h': { usedPct: 10, remainingPct: 90, resetAt: null, disabled: false } } }),
+  ].join('\n') + '\n');
+  const loaded = loadQuotaSnapshots(badFile);
+  assert.equal(loaded.length, 2);
+  assert.deepEqual(loaded.map((s) => s.ts), [TS0 + 1000, TS0 + 2000]);
+
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  const quotaFile = path.join(tmp, 'quota-snapshots.jsonl');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+  writeTranscript(brain, '99999999-3333-4333-8333-111111111101', [planner(1, 10, { input: 500, output: 50 })]);
+
+  const changes = [];
+  const idx = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    telemetryDir: tel,
+    quotaSnapshotsPath: quotaFile,
+    watchTelemetry: false,
+    pollMs: 600000,
+    sweepMs: 600000,
+    now: () => TS0 + 50000,
+    onChange: (ids) => changes.push(ids),
+  });
+  t.after(() => idx.stop());
+
+  await idx.start();
+  changes.length = 0;
+  const v0 = idx.getVersion();
+
+  idx.pollOnce();
+  idx.sweepOnce();
+  assert.equal(idx.getVersion(), v0);
+  assert.equal(changes.length, 0);
+  assert.deepEqual(idx.getQuotaSnapshots(), []);
+
+  const rec1 = { v: 1, ts: TS0 + 1000, source: 'antigravity', buckets: { 'gemini-5h': { usedPct: 12, remainingPct: 88, resetAt: null, disabled: false } } };
+  fs.writeFileSync(quotaFile, JSON.stringify(rec1) + '\n');
+  idx.pollOnce();
+  const v1 = idx.getVersion();
+  assert.ok(v1 > v0, 'pollOnce bumps version when quota snapshots appear');
+  assert.equal(changes.length, 1, 'pollOnce triggers onChange for new quota snapshot');
+  assert.equal(idx.getQuotaSnapshots().length, 1);
+
+  idx.pollOnce();
+  idx.sweepOnce();
+  assert.equal(idx.getVersion(), v1, 'identical quota snapshots must not bump version');
+  assert.equal(changes.length, 1, 'identical quota snapshots must not trigger onChange');
+
+  const rec2 = { v: 1, ts: TS0 + 2000, source: 'antigravity', buckets: { 'gemini-5h': { usedPct: 18, remainingPct: 82, resetAt: null, disabled: false } } };
+  fs.appendFileSync(quotaFile, JSON.stringify(rec2) + '\n');
+  idx.sweepOnce();
+  assert.ok(idx.getVersion() > v1, 'sweepOnce bumps version when quota snapshots update');
+  assert.equal(changes.length, 2, 'sweepOnce triggers onChange on quota snapshot append');
+  assert.equal(idx.getQuotaSnapshots().length, 2);
+});
+
+test('server: subscriptionSavings costWeighted, per-model savedUsd/costSavingsPct, and quotaCalibration intervals', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-sub-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  const pricingFile = path.join(tmp, 'pricing.local.json');
+  const quotaFile = path.join(tmp, 'quota-snapshots.jsonl');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const CONV_PA = '99999999-4444-4444-8444-111111111101';
+  const CONV_PA_SUB = '99999999-4444-4444-8444-111111111102';
+  const CONV_PB = '99999999-4444-4444-8444-111111111103';
+
+  const bigBody = listing(1, 50, 50, () => 'y'.repeat(40));
+  const dup = dupMsg('a.md', '0123abcd', 2);
+  const slice1 = listing(1, 300, 1000, () => 'x'.repeat(55));
+  const rng = rangeMsg('big.md', 58000, 1000, 600);
+
+  writeTranscript(brain, CONV_PA, [
+    { ...planner(1, 10, { input: 50000, cacheRead: 0, output: 100, calls: [readCall('/w/a.md', 1, 50)] }), model: 'gemini-2.5-pro' },
+    generic(2, 11, bigBody),
+    { ...planner(3, 12, { input: 1000, cacheRead: 51000, output: 100, calls: [readCall('/w/a.md', 1, 50)] }), model: 'gemini-2.5-pro' },
+    denied(4, 13, dup),
+    { ...planner(5, 15, { input: 1000, cacheRead: 53000, output: 100, calls: [readCall('/w/big.md')] }), model: 'gemini-2.5-pro' },
+    denied(6, 16, rng),
+    { ...planner(7, 18, { input: 400, cacheRead: 199600, output: 50, calls: [readCall('/w/big.md', 1, 300)] }), model: 'gemini-2.5-pro' },
+    generic(8, 19, slice1),
+    {
+      ...planner(9, 25, {
+        input: 2000,
+        cacheRead: 208000,
+        output: 100,
+        calls: [{ name: 'invoke_subagent', args: { Model: 'gemini-2.5-pro', Prompt: 'work', Role: 'worker', TypeName: 'lean-worker' } }],
+      }),
+      model: 'gemini-2.5-pro',
+    },
+    generic(10, 26, `Created the following subagent:\n{"conversationId": "${CONV_PA_SUB}"}`),
+    { ...planner(11, 30, { input: 10000, cacheRead: 0, output: 500 }), model: 'unconfigured-model' },
+  ]);
+  writeTranscript(brain, CONV_PA_SUB, [
+    { ...planner(1, 27, { input: 8000, cacheRead: 0, output: 50 }), model: 'gemini-2.5-pro' },
+  ]);
+  writeTranscript(brain, CONV_PB, [
+    { ...planner(1, 50, { input: 100000, cacheRead: 100000, output: 1000 }), model: 'gemini-2.5-pro' },
+  ]);
+
+  fs.writeFileSync(path.join(tel, 'events-2026-12.jsonl'), [
+    JSON.stringify({ v: 1, ts: TS0 + 14000, ev: 'confirm_read', convId: CONV_PA, projId: 'projA', projName: 'Project A' }),
+    JSON.stringify({ v: 1, ts: TS0 + 51000, ev: 'confirm_read', convId: CONV_PB, projId: 'projB', projName: 'Project B' }),
+  ].join('\n') + '\n');
+
+  const rateGem = { inputPer1M: 1, cacheWritePer1M: 0, cacheReadPer1M: 0.1, outputPer1M: 10, longCtxThreshold: 200000, longCtxMultiplier: 2 };
+  fs.writeFileSync(pricingFile, JSON.stringify({ models: { 'gemini-2.5-pro': rateGem } }));
+
+  const resetC1 = '2026-12-16T07:00:00Z';
+  const resetC2 = '2026-12-16T12:00:00Z';
+  const mkSnap = (ts, gemUsed, tpUsed, resetAt) => ({
+    v: 1,
+    ts,
+    source: 'antigravity',
+    buckets: {
+      'gemini-5h': { usedPct: gemUsed, remainingPct: 100 - gemUsed, resetAt, disabled: false },
+      '3p-5h': { usedPct: tpUsed, remainingPct: 100 - tpUsed, resetAt, disabled: false },
+    },
+  });
+  fs.writeFileSync(quotaFile, [
+    mkSnap(TS0 + 5000, 10, 20, resetC1),
+    mkSnap(TS0 + 35000, 14, 25, resetC1),
+    mkSnap(TS0 + 65000, 20, 30, resetC1),
+    mkSnap(TS0 + 75000, 100, 40, resetC1),
+    mkSnap(TS0 + 85000, 5, 10, resetC2),
+    mkSnap(TS0 + 95000, 5, 10, resetC2),
+  ].map((s) => JSON.stringify(s)).join('\n') + '\n');
+
+  const idx = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    telemetryDir: tel,
+    pricingPath: pricingFile,
+    quotaSnapshotsPath: quotaFile,
+    baselines: { ide: { research: 40000, self: 40000 } },
+    watchTelemetry: false,
+    now: () => TS0 + 120000,
+  });
+  t.after(() => idx.stop());
+  await idx.start();
+
+  // Filter strictly to projA within [TS0, TS0 + 40000]: projB stays outside the window & project filter,
+  // yet still pools into account-wide quota calibration interval [35s, 65s].
+  const params = S.parseQueryParams(
+    new URLSearchParams(`mode=1&tier=verified&cohort=all&projects=projA&startMs=${TS0}&endMs=${TS0 + 40000}`),
+  );
+  const snap = S.buildSnapshotPayload(idx, params, TS0 + 120000);
+  assert.equal(snap.meta.pricingConfigured, true);
+  assert.equal(snap.meta.quotaSnapshotsLoaded, true);
+
+  const gem = snap.byModel.find((m) => m.model === 'gemini-2.5-pro');
+  const unconf = snap.byModel.find((m) => m.model === 'unconfigured-model');
+  assert.ok(gem && unconf);
+  assert.equal(gem.priced, true);
+  assert.equal(gem.longContextTurns200k, 2);
+  assert.equal(unconf.priced, false);
+  assert.equal(unconf.estimatedUsd, null);
+  assert.equal(unconf.savedUsd, null);
+  assert.equal(unconf.costSavingsPct, null);
+
+  // Verify exact longCtxMultiplier-matched turn USD & event saved USD on projA tree.
+  const treeA = idx.getTrees().find((tr) => tr.rootId === CONV_PA);
+  let expGemTurnUsd = 0;
+  let expGrossSavedUsd = 0;
+  let expFrictionUsd = 0;
+  for (const u of treeA.turns) {
+    if (u.model !== 'gemini-2.5-pro') continue;
+    expGemTurnUsd += S.computeTurnUsd(u.rawInput, u.cacheCreate, u.cacheRead, u.output, u.ctx, rateGem);
+  }
+  for (const ev of treeA.events) {
+    if (ev.model !== 'gemini-2.5-pro') continue;
+    const evUsd = S.computeEventSavedUsd(ev, ev.ctx, rateGem);
+    if (evUsd >= 0) expGrossSavedUsd += evUsd;
+    else expFrictionUsd += Math.abs(evUsd);
+  }
+  assert.equal(treeA.events.some((ev) => ev.model === 'unconfigured-model'), true, 'unconfigured-model turn events are excluded from priced USD');
+  const expNetSavedUsd = expGrossSavedUsd - expFrictionUsd;
+  assert.ok(expGrossSavedUsd > 0 && expFrictionUsd > 0, 'both positive savings and negative 1c friction contribute');
+  const ev200k = treeA.events.find((ev) => ev.ctx >= 200000 && ev.model === 'gemini-2.5-pro');
+  assert.ok(ev200k);
+  assert.ok(Math.abs(S.computeEventSavedUsd(ev200k, 200000, rateGem) - 2 * S.computeEventSavedUsd(ev200k, 199999, rateGem)) < 1e-12, 'longCtxMultiplier applies identically to saved USD');
+  assert.ok(Math.abs(gem.estimatedUsd - expGemTurnUsd) < 1e-12);
+  assert.ok(Math.abs(gem.savedUsd - expNetSavedUsd) < 1e-12);
+  const expCostSavingsPct = (expNetSavedUsd / (expGemTurnUsd + expNetSavedUsd)) * 100;
+  assert.ok(Math.abs(gem.costSavingsPct - expCostSavingsPct) < 1e-9);
+
+  const cw = snap.subscriptionSavings.costWeighted;
+  assert.equal(cw.pricedModelCount, 1);
+  assert.equal(cw.unpricedModelCount, 1);
+  assert.ok(Math.abs(cw.pricedActualUsd - expGemTurnUsd) < 1e-12);
+  assert.ok(Math.abs(cw.grossSavedUsd - expGrossSavedUsd) < 1e-12);
+  assert.ok(Math.abs(cw.frictionUsd - expFrictionUsd) < 1e-12);
+  assert.ok(Math.abs(cw.pricedSavedUsd - expNetSavedUsd) < 1e-12);
+  assert.ok(Math.abs(cw.costWeightedSavingsPct - expCostSavingsPct) < 1e-9);
+
+  const gemTokens = gem.rawInputTokens + gem.cacheCreateTokens + gem.cacheReadTokens + gem.outputTokens;
+  const unconfTokens = unconf.rawInputTokens + unconf.cacheCreateTokens + unconf.cacheReadTokens + unconf.outputTokens;
+  assert.ok(cw.pricedCoveragePct > 0 && cw.pricedCoveragePct < 100);
+  assert.ok(Math.abs(cw.pricedCoveragePct - (gemTokens / (gemTokens + unconfTokens)) * 100) < 1e-9);
+
+  // Quota calibration: projB turn at 50s (2x ctx=200k => $0.24) + projA intervals
+  const projBUsd = 0.24;
+  const expPctPerUsd = (4 + 6) / (expGemTurnUsd + projBUsd);
+  const qc = snap.subscriptionSavings.quotaCalibration;
+  assert.equal(qc.snapshotCount, 6);
+  assert.equal(qc.calibratedBucketCount, 1);
+
+  const gemBucket = qc.buckets.find((b) => b.bucketId === 'gemini-5h');
+  const tpBucket = qc.buckets.find((b) => b.bucketId === '3p-5h');
+  assert.equal(gemBucket.calibrated, true);
+  assert.equal(gemBucket.validIntervals, 2, 'saturated (>=99.999), reset-crossing, and 0-spend intervals must be skipped');
+  assert.ok(Math.abs(gemBucket.windowActualUsd - expGemTurnUsd) < 1e-12, 'window spend stays scoped to projA + bounded window');
+  assert.ok(Math.abs(gemBucket.pctPerUsd - expPctPerUsd) < 1e-9);
+  assert.ok(Math.abs(gemBucket.impliedBudgetUsd - (100 / expPctPerUsd)) < 1e-9);
+  assert.ok(Math.abs(gemBucket.estimatedActualQuotaPts - (expGemTurnUsd * expPctPerUsd)) < 1e-9);
+  assert.ok(Math.abs(gemBucket.estimatedSavedQuotaPts - (expNetSavedUsd * expPctPerUsd)) < 1e-9);
+
+  assert.equal(tpBucket.calibrated, false);
+  assert.equal(tpBucket.validIntervals, 0);
+  assert.equal(tpBucket.estimatedSavedQuotaPts, null);
+});
+
+test('Stage 3: subscription savings UI (#model-usage-table Saved USD/%, #subscription-quota-box, and #ab-scorecard quotaBuckets) VM checks', async () => {
+  let populated = false;
+  const makeSnap = () => ({
+    generatedAtMs: TS0 + 180000,
+    meta: {
+      mode: 1, tier: 'all', cachedWeight: 0.1, outputWeight: 1, cacheWriteWeight: 1,
+      firewallZone: 'COLD', liveContextTokens: 25000, mostRecentContextTokens: 25000, mostRecentFirewallZone: 'COLD', maxActiveContextTokens: 25000,
+      totalTrees: 2, governedTrees: 1, filteredGovernedTrees: 1, activeConversations: 1, filteredActiveConversations: 1,
+      pricingConfigured: populated,
+      quotaSnapshotsLoaded: populated,
+      tier2Calibration: populated
+        ? { source: 'scratch/ab-results/run1/ab-summary.json', summaryCount: 2, baselineTokens: 100000, governedTokens: 85000, rawRate: 0.15, savingsRate: 0.15, clamped: false }
+        : null,
+    },
+    overall: { treeCount: 2, netSavedTokens: 10000, verifiedTokens: 10000, enforcedDirectTokens: 10000, guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 40000, savingsPct: 20.0, p50Tokens: 5000, p90Tokens: 5000 },
+    kpis: { totalSavedTokens: 10000, totalActualTokens: 40000, savingsPct: 20.0, p50Tokens: 5000, p90Tokens: 5000, enforcedDirectTokens: 10000, guidedDirectTokens: 0, calibratedTokens: 0, peakSavedTokens: 0, ceilingMarginTokens: 110000 },
+    projects: [
+      { projId: 'alpha', projName: 'alpha', projLabel: 'alpha', treeCount: 2, readCount: 4, netSavedTokens: 10000, verifiedTokens: 10000, enforcedDirectTokens: 10000, guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 40000, savingsPct: 20.0, p50Tokens: 5000, p90Tokens: 5000 },
+    ],
+    mechanisms: [],
+    mechanismsDetailed: [],
+    gateHealth: [],
+    gateHealthSummary: { totalCount: 0, shownLimit: 50, groups: [] },
+    usageBreakdown: {
+      rawInputTokens: 8000, cacheCreateTokens: 12000, cacheReadTokens: 200000, outputTokens: 1100,
+      totalInputTokens: 220000, cacheHitRatePct: 90.9, outputSharePct: 0.5, longContextTurns200k: 1, totalTurns: 4, compactionCount: 0,
+    },
+    efficiency: {
+      userPrompts: 2, turnsPerPrompt: 2.0, outputPerPrompt: 550, denialRetryTurns: 1, denialRetryRatePct: 25.0,
+      frictionPenaltyTokens: 200, grossPositiveSavedTokens: 10200, frictionLossPct: 2.0, sequentialMultiSliceCount: 0,
+      observationalByCohort: {
+        governed: { treeCount: 1, turnsPerPrompt: 2.0, outputPerPrompt: 550, cacheHitRatePct: 91.0 },
+        ungoverned: { treeCount: 1, turnsPerPrompt: 2.0, outputPerPrompt: 550, cacheHitRatePct: 85.0 },
+      },
+    },
+    byModel: populated
+      ? [
+          { model: 'claude-sonnet-4', turns: 2, rawInputTokens: 5000, cacheCreateTokens: 10000, cacheReadTokens: 150000, outputTokens: 600, longContextTurns200k: 1, priced: true, estimatedUsd: 0.276, savedUsd: 0.05, costSavingsPct: 15.3374 },
+          { model: 'gemini-2.5-pro', turns: 1, rawInputTokens: 2000, cacheCreateTokens: 2000, cacheReadTokens: 45000, outputTokens: 300, longContextTurns200k: 0, priced: true, estimatedUsd: 0.12, savedUsd: -0.012, costSavingsPct: -11.1111 },
+          { model: 'unconfigured-model', turns: 1, rawInputTokens: 1000, cacheCreateTokens: 0, cacheReadTokens: 5000, outputTokens: 200, longContextTurns200k: 0, priced: false, estimatedUsd: null, savedUsd: null, costSavingsPct: null },
+        ]
+      : [
+          { model: 'claude-sonnet-4', turns: 2, rawInputTokens: 5000, cacheCreateTokens: 10000, cacheReadTokens: 150000, outputTokens: 600, longContextTurns200k: 1, priced: false, estimatedUsd: null, savedUsd: null, costSavingsPct: null },
+          { model: 'unconfigured-model', turns: 1, rawInputTokens: 1000, cacheCreateTokens: 0, cacheReadTokens: 5000, outputTokens: 200, longContextTurns200k: 0, priced: false, estimatedUsd: null, savedUsd: null, costSavingsPct: null },
+        ],
+    subscriptionSavings: populated
+      ? {
+          costWeighted: {
+            pricedActualUsd: 0.396,
+            pricedSavedUsd: 0.038,
+            grossSavedUsd: 0.05,
+            frictionUsd: 0.012,
+            costWeightedSavingsPct: 8.7558,
+            pricedCoveragePct: 88.5,
+            pricedModelCount: 2,
+            unpricedModelCount: 1,
+          },
+          quotaCalibration: {
+            snapshotCount: 4,
+            calibratedBucketCount: 1,
+            buckets: [
+              {
+                bucketId: 'gemini-5h',
+                label: 'Gemini 5h',
+                source: 'antigravity',
+                window: '5h',
+                pool: 'antigravity-gemini',
+                snapshotCount: 3,
+                latestTs: TS0 + 120000,
+                latestUsedPct: 18,
+                latestRemainingPct: 82,
+                latestResetAt: '2026-12-16T07:00:00Z',
+                disabled: false,
+                calibrated: true,
+                validIntervals: 2,
+                pctPerUsd: 10,
+                impliedBudgetUsd: 10,
+                windowActualUsd: 0.12,
+                windowSavedUsd: 0.038,
+                windowCostSavingsPct: 24.05,
+                estimatedActualQuotaPts: 1.2,
+                estimatedSavedQuotaPts: 0.38,
+              },
+              {
+                bucketId: 'claude-5h',
+                label: 'Claude Code 5h',
+                source: 'claude',
+                window: '5h',
+                pool: 'claude',
+                snapshotCount: 1,
+                latestTs: TS0 + 100000,
+                latestUsedPct: 22,
+                latestRemainingPct: 78,
+                latestResetAt: '2026-12-16T07:00:00Z',
+                disabled: false,
+                calibrated: false,
+                validIntervals: 0,
+                pctPerUsd: null,
+                impliedBudgetUsd: null,
+                windowActualUsd: 0.276,
+                windowSavedUsd: 0.05,
+                windowCostSavingsPct: 15.34,
+                estimatedActualQuotaPts: null,
+                estimatedSavedQuotaPts: null,
+              },
+              {
+                bucketId: '3p-5h',
+                label: 'Antigravity 3P 5h',
+                source: 'antigravity',
+                window: '5h',
+                pool: 'antigravity-3p',
+                snapshotCount: 1,
+                latestTs: TS0 + 90000,
+                latestUsedPct: 0,
+                latestRemainingPct: 100,
+                latestResetAt: null,
+                disabled: true,
+                calibrated: false,
+                validIntervals: 0,
+                pctPerUsd: null,
+                impliedBudgetUsd: null,
+                windowActualUsd: 0,
+                windowSavedUsd: 0,
+                windowCostSavingsPct: null,
+                estimatedActualQuotaPts: null,
+                estimatedSavedQuotaPts: null,
+              },
+            ],
+          },
+        }
+      : {
+          costWeighted: {
+            pricedActualUsd: 0,
+            pricedSavedUsd: 0,
+            grossSavedUsd: 0,
+            frictionUsd: 0,
+            costWeightedSavingsPct: null,
+            pricedCoveragePct: 0,
+            pricedModelCount: 0,
+            unpricedModelCount: 2,
+          },
+          quotaCalibration: {
+            snapshotCount: 0,
+            calibratedBucketCount: 0,
+            buckets: [],
+          },
+        },
+    abScorecard: populated
+      ? {
+          summaryCount: 2,
+          rawSavingsRatePct: 15.0,
+          cumCtx: { off: 100000, on: 85000, delta: -15000, deltaPct: -15.0 },
+          cumUncachedIn: { off: 20000, on: 16000, delta: -4000, deltaPct: -20.0 },
+          cumCacheCreate: { off: 5000, on: 4000, delta: -1000, deltaPct: -20.0 },
+          cumCacheRead: { off: 75000, on: 65000, delta: -10000, deltaPct: -13.3 },
+          cumOut: { off: 4000, on: 3500, delta: -500, deltaPct: -12.5 },
+          turns: { off: 10, on: 8, delta: -2, deltaPct: -20.0 },
+          wallSeconds: { off: 60, on: 45, delta: -15, deltaPct: -25.0 },
+          totalReads: { off: 8, on: 6, delta: -2, deltaPct: -25.0 },
+          blockedReads: { off: 0, on: 2, delta: 2, deltaPct: null },
+          quotaBuckets: [
+            { bucketId: 'gemini-5h', offPct: 12.5, onPct: 8.0, deltaPct: -4.5, relativeDeltaPct: -36.0, pairCount: 2 },
+          ],
+        }
+      : null,
+  });
+
+  const vmH = createStage3FrontendHarness({
+    getSnap: makeSnap,
+    getTs: () => ({ startMs: TS0, endMs: TS0 + 180000, effectiveBucketMs: 60000, autoCoarsened: false, summary: { savedTokens: 0, negativeTokens: 0, netTokens: 0 }, projects: [], buckets: [] }),
+    getSessions: () => ({ totalMatching: 0, limit: 100, event: '', sessions: [] }),
+  });
+
+  await vmH.flushVm();
+
+  // 1. Initial unpriced / uncalibrated state
+  const mTable = vmH.getEl('model-usage-table');
+  assert.equal(vmH.queryInside(mTable, '.cost-priced').length, 0);
+  assert.equal(vmH.queryInside(mTable, '.cost-unpriced').length, 2);
+  const emptySavedCells = vmH.queryInside(mTable, '.cost-saved-unpriced');
+  assert.equal(emptySavedCells.length, 2);
+  assert.equal(emptySavedCells[0].textContent, '--');
+
+  const sqBox = vmH.getEl('subscription-quota-box');
+  assert.equal(vmH.queryInside(sqBox, '.sub-quota-empty').length, 1);
+  assert.equal(vmH.queryInside(sqBox, '.sub-quota-pill.is-uncalibrated').some((p) => p.textContent === 'Uncalibrated'), true);
+  assert.equal(
+    vmH.queryInside(sqBox, '.sub-quota-note').some((n) => n.textContent.includes('proportional estimate, not counterfactual ground truth')),
+    true,
+  );
+
+  // 2. Priced + calibrated + A/B quotaBuckets state
+  populated = true;
+  vmH.getEl('tier-btn-all').trigger('click');
+  await vmH.flushVm();
+
+  const pricedUsdCells = vmH.queryInside(mTable, '.cost-priced');
+  assert.equal(pricedUsdCells.length, 2);
+  assert.deepEqual(pricedUsdCells.map((c) => c.textContent), ['$0.2760', '$0.1200']);
+  assert.equal(vmH.queryInside(mTable, '.cost-unpriced').length, 1);
+
+  const savedCells = vmH.queryInside(mTable, '.cost-saved-val');
+  assert.equal(savedCells.length, 2);
+  assert.equal(vmH.queryInside(mTable, '.cost-saved-val.is-positive').length, 1);
+  assert.equal(vmH.queryInside(mTable, '.cost-saved-val.is-negative').length, 1);
+  assert.equal(savedCells[0].textContent, '+$0.0500 (+15.3%)');
+  assert.equal(savedCells[1].textContent, '-$0.0120 (-11.1%)');
+  assert.equal(vmH.queryInside(mTable, '.cost-saved-unpriced').length, 1);
+  assert.equal(vmH.queryInside(mTable, '.cost-saved-unpriced')[0].textContent, '--');
+
+  const cwSummaryText = vmH.textOf(vmH.queryInside(sqBox, '.sub-cost-summary')[0]);
+  assert.equal(cwSummaryText.includes('Cost-Weighted Savings %'), true);
+  assert.equal(cwSummaryText.includes('+8.8%'), true);
+
+  const bucketCards = vmH.queryInside(sqBox, '.sub-bucket-card');
+  assert.equal(bucketCards.length, 3);
+  assert.equal(vmH.queryInside(sqBox, '.sub-bucket-bar').length, 3);
+  assert.equal(vmH.queryInside(sqBox, '.sub-quota-pill.is-calibrated').length, 3);
+  assert.equal(vmH.queryInside(sqBox, '.sub-quota-pill.is-uncalibrated').length, 1);
+  assert.equal(vmH.queryInside(sqBox, '.sub-quota-pill.is-disabled').length, 1);
+  assert.equal(vmH.textOf(bucketCards[0]).includes('+0.38% pts'), true);
+  assert.equal(vmH.textOf(bucketCards[1]).includes('Uncalibrated (0 valid non-reset intervals spanning priced activity)'), true);
+  assert.equal(vmH.textOf(bucketCards[2]).includes('Disabled'), true);
+  assert.equal(
+    vmH.queryInside(sqBox, '.sub-quota-note').some((n) => n.textContent.includes('proportional estimate, not counterfactual ground truth')),
+    true,
+  );
+
+  const abBox = vmH.getEl('ab-scorecard');
+  const abText = vmH.textOf(abBox);
+  assert.equal(abText.includes('Paired A/B Calibration Scorecard'), true);
+  assert.equal(abText.includes('Cache Write'), true);
+  assert.equal(abText.includes('Measured Paired A/B Quota Delta'), true);
+  assert.equal(vmH.queryInside(abBox, '.ab-quota-section').length, 1);
+  const abQuotaCards = vmH.queryInside(abBox, '.ab-quota-card');
+  assert.equal(abQuotaCards.length, 1);
+  assert.equal(vmH.textOf(abQuotaCards[0]).includes('gemini-5h (2 paired)'), true);
+  assert.equal(vmH.textOf(abQuotaCards[0]).includes('Off 12.50% -> On 8.00%'), true);
+  assert.equal(vmH.textOf(abQuotaCards[0]).includes('Delta -4.50% pts (-36.0%)'), true);
+});
+
+test('Stage 3: Paired A/B Calibration Scorecard plain-language tooltips in empty and populated states', async () => {
+  let activeAb = null;
+  let activeT2 = { summaryCount: 0, baselineTokens: 0, governedTokens: 0, rawRate: null, savingsRate: 0, clamped: false };
+  const makeSnap = () => ({
+    generatedAtMs: TS0 + 180000,
+    meta: {
+      mode: 1, tier: 'all', cachedWeight: 0.1, outputWeight: 1, cacheWriteWeight: 1,
+      firewallZone: 'COLD', liveContextTokens: 12000, mostRecentContextTokens: 12000, mostRecentFirewallZone: 'COLD', maxActiveContextTokens: 12000,
+      totalTrees: 1, governedTrees: 1, filteredGovernedTrees: 1, activeConversations: 0, filteredActiveConversations: 0,
+      pricingConfigured: false,
+      quotaSnapshotsLoaded: false,
+      tier2Calibration: activeT2,
+    },
+    overall: { treeCount: 1, netSavedTokens: 1000, verifiedTokens: 1000, enforcedDirectTokens: 1000, guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 10000, savingsPct: 9.1, p50Tokens: 1000, p90Tokens: 1000 },
+    kpis: { totalSavedTokens: 1000, totalActualTokens: 10000, savingsPct: 9.1, p50Tokens: 1000, p90Tokens: 1000, enforcedDirectTokens: 1000, guidedDirectTokens: 0, calibratedTokens: 0, peakSavedTokens: 0, ceilingMarginTokens: 123000 },
+    projects: [],
+    mechanisms: [],
+    mechanismsDetailed: [],
+    gateHealth: [],
+    gateHealthSummary: { totalCount: 0, shownLimit: 50, groups: [] },
+    usageBreakdown: { rawInputTokens: 5000, cacheCreateTokens: 0, cacheReadTokens: 4500, outputTokens: 500, totalInputTokens: 9500, cacheHitRatePct: 47.4, outputSharePct: 5.0, longContextTurns200k: 0, totalTurns: 2, compactionCount: 0 },
+    efficiency: {
+      userPrompts: 1, turnsPerPrompt: 2.0, outputPerPrompt: 500, denialRetryTurns: 0, denialRetryRatePct: 0,
+      frictionPenaltyTokens: 0, grossPositiveSavedTokens: 1000, frictionLossPct: 0, sequentialMultiSliceCount: 0,
+      observationalByCohort: {
+        governed: { treeCount: 1, turnsPerPrompt: 2.0, outputPerPrompt: 500, cacheHitRatePct: 47.4 },
+        ungoverned: { treeCount: 0, turnsPerPrompt: 0, outputPerPrompt: 0, cacheHitRatePct: 0 },
+      },
+    },
+    byModel: [],
+    subscriptionSavings: {
+      costWeighted: { pricedActualUsd: null, pricedSavedUsd: null, grossSavedUsd: null, frictionUsd: null, costWeightedSavingsPct: null, pricedCoveragePct: 0, pricedModelCount: 0, unpricedModelCount: 0 },
+      quotaCalibration: { snapshotCount: 0, calibratedBucketCount: 0, buckets: [] },
+    },
+    abScorecard: activeAb,
+  });
+
+  const vmH = createStage3FrontendHarness({
+    getSnap: makeSnap,
+    getTs: () => ({ startMs: TS0, endMs: TS0 + 180000, effectiveBucketMs: 60000, autoCoarsened: false, summary: { savedTokens: 0, negativeTokens: 0, netTokens: 0 }, projects: [], buckets: [] }),
+    getSessions: () => ({ totalMatching: 0, limit: 100, event: '', sessions: [] }),
+  });
+
+  await vmH.flushVm();
+
+  // 1. Empty state still exposes header tooltip + info icon while keeping header text clean
+  const abBox = vmH.getEl('ab-scorecard');
+  const emptyHeads = vmH.queryInside(abBox, '.ab-score-head');
+  assert.equal(emptyHeads.length, 1);
+  assert.equal(emptyHeads[0].getAttribute('tabindex'), '0');
+  assert.equal(emptyHeads[0].getAttribute('data-tip-title'), 'What is the Paired A/B Calibration Scorecard?');
+  assert.equal(emptyHeads[0].getAttribute('data-tip-body').includes('Token Governor turned OFF and once with it turned ON'), true);
+  assert.equal(emptyHeads[0].getAttribute('data-tip-body').includes('safely locks at 0.0%'), true);
+  assert.equal(vmH.queryInside(abBox, '.ab-info-icon').length, 1);
+  assert.equal(vmH.textOf(abBox).includes('Paired A/B Calibration Scorecard'), true);
+
+  // 2. Populated state wires plain-English tooltips on header, all 9 metric cards, and quota delta section
+  activeT2 = { summaryCount: 2, baselineTokens: 1607664, governedTokens: 1737049, rawRate: -0.0805, savingsRate: 0, clamped: true };
+  activeAb = {
+    summaryCount: 2,
+    rawSavingsRatePct: -8.05,
+    cumCtx: { off: 1607664, on: 1737049, delta: 129385, deltaPct: 8.05 },
+    cumUncachedIn: { off: 347960, on: 396969, delta: 49009, deltaPct: 14.08 },
+    cumCacheCreate: { off: 5000, on: 4000, delta: -1000, deltaPct: -20.0 },
+    cumCacheRead: { off: 1259704, on: 1340080, delta: 80376, deltaPct: 6.38 },
+    cumOut: { off: 75001, on: 90719, delta: 15718, deltaPct: 20.96 },
+    turns: { off: 28, on: 36, delta: 8, deltaPct: 28.57 },
+    wallSeconds: { off: 585.6, on: 831.5, delta: 245.9, deltaPct: 41.99 },
+    totalReads: { off: 33, on: 48, delta: 15, deltaPct: 45.45 },
+    blockedReads: { off: 0, on: 0, delta: 0, deltaPct: null },
+    quotaBuckets: [
+      { bucketId: 'gemini-weekly', offPct: 5.0, onPct: 3.5, deltaPct: -1.5, relativeDeltaPct: -30.0, pairCount: 2 },
+    ],
+  };
+  vmH.getEl('tier-btn-all').trigger('click');
+  await vmH.flushVm();
+
+  const popHeads = vmH.queryInside(abBox, '.ab-score-head');
+  assert.equal(popHeads.length, 1);
+  assert.equal(popHeads[0].getAttribute('data-tip-title'), 'What is the Paired A/B Calibration Scorecard?');
+  const metricCards = vmH.queryInside(abBox, '.ab-metric-card').filter((c) => !c.classList.contains('ab-quota-card'));
+  assert.equal(metricCards.length, 9);
+  for (const mc of metricCards) {
+    assert.equal(mc.getAttribute('tabindex'), '0');
+    assert.equal(Boolean(mc.getAttribute('data-tip-title')), true);
+    assert.equal(mc.getAttribute('data-tip-body').length > 20, true);
+  }
+  const qHeads = vmH.queryInside(abBox, '.ab-quota-head');
+  assert.equal(qHeads.length, 1);
+  assert.equal(qHeads[0].getAttribute('tabindex'), '0');
+  assert.equal(qHeads[0].getAttribute('data-tip-title'), 'Measured Paired A/B Quota Delta');
+  const qCards = vmH.queryInside(abBox, '.ab-quota-card');
+  assert.equal(qCards.length, 1);
+  assert.equal(qCards[0].getAttribute('tabindex'), '0');
+  assert.equal(qCards[0].getAttribute('data-tip-title'), 'gemini-weekly (A/B Quota Delta)');
+  assert.equal(vmH.textOf(abBox).includes('Off 1.6M -> On 1.7M'), true);
+});
+
+
+
+test('Stage 3 audit fixes: symlink/proto guards, negative-friction null pct, ISO reset equality, and 0-snapshot setup panel', async () => {
+  const QS = require('../dashboard/quota-snapshot');
+  const { loadQuotaSnapshots, MAX_QUOTA_SNAPSHOT_BYTES } = require('../dashboard/indexer');
+
+  // 1a. Same-dir symlink race rejected via post-open lstatSync(resolvedFile), never lstatSync(realFile)
+  const validRec = {
+    v: 1,
+    ts: TS0 + 1000,
+    source: 'antigravity',
+    buckets: { 'gemini-5h': { usedPct: 12, remainingPct: 88, resetAt: '2026-12-21T07:00:00Z', disabled: false } },
+  };
+  const mkWinStat = (opts = {}) => ({
+    dev: 1n,
+    ino: opts.ino || 100n,
+    nlink: 1n,
+    size: 0n,
+    isSymbolicLink: () => Boolean(opts.symlink),
+    isDirectory: () => Boolean(opts.dir),
+    isFile: () => Boolean(opts.file),
+  });
+  const mockDir = 'C:\\tg-mock\\tel';
+  const mockTarget = 'C:\\tg-mock\\tel\\quota-snapshots.jsonl';
+  const mockSibling = 'C:\\tg-mock\\tel\\events-2026-12.jsonl';
+
+  let lstatTargetCalls = 0;
+  let lstatRealCalls = 0;
+  let writeCalls = 0;
+  let closeCalls = 0;
+  const symlinkRaceFs = {
+    constants: fs.constants,
+    lstatSync: (p) => {
+      if (p === 'C:\\' || p === 'C:\\tg-mock' || p === mockDir) return mkWinStat({ dir: true });
+      if (p === mockTarget) {
+        lstatTargetCalls += 1;
+        return mkWinStat({ file: true, symlink: lstatTargetCalls >= 2 });
+      }
+      if (p === mockSibling) {
+        lstatRealCalls += 1;
+        return mkWinStat({ file: true });
+      }
+      const err = new Error('ENOENT');
+      err.code = 'ENOENT';
+      throw err;
+    },
+    realpathSync: Object.assign((p) => (p === mockTarget ? mockSibling : p), {
+      native: (p) => (p === mockTarget ? mockSibling : p),
+    }),
+    openSync: () => 7,
+    fstatSync: () => mkWinStat({ file: true }),
+    writeSync: () => { writeCalls += 1; },
+    closeSync: () => { closeCalls += 1; },
+  };
+  const resSym = QS.appendQuotaSnapshot(mockTarget, validRec, { fs: symlinkRaceFs, platform: 'win32' });
+  assert.deepEqual(resSym, { ok: false, written: false, reason: 'realpath_mismatch' });
+  assert.equal(writeCalls, 0);
+  assert.equal(closeCalls, 1);
+  assert.equal(lstatRealCalls, 0, 'must not call lstatSync(realFile)');
+
+  // 1b. Same-dir sibling realFile mismatch rejected even if lstatSync(resolvedFile) looked regular
+  writeCalls = 0;
+  closeCalls = 0;
+  const realMismatchFs = {
+    ...symlinkRaceFs,
+    lstatSync: (p) => {
+      if (p === 'C:\\' || p === 'C:\\tg-mock' || p === mockDir) return mkWinStat({ dir: true });
+      if (p === mockTarget) return mkWinStat({ file: true });
+      if (p === mockSibling) return mkWinStat({ file: true });
+      const err = new Error('ENOENT');
+      err.code = 'ENOENT';
+      throw err;
+    },
+  };
+  const resSibling = QS.appendQuotaSnapshot(mockTarget, validRec, { fs: realMismatchFs, platform: 'win32' });
+  assert.deepEqual(resSibling, { ok: false, written: false, reason: 'realpath_mismatch' });
+  assert.equal(writeCalls, 0);
+  assert.equal(closeCalls, 1);
+
+  // 1c. Banned prototype keys rejected in parseAgyUsageJson, appendQuotaSnapshot, and loadQuotaSnapshots
+  const bannedOnly = QS.parseAgyUsageJson({
+    status: 'SUCCESS',
+    command: {
+      data: {
+        groups: [{
+          buckets: [
+            { id: '__proto__', remaining_fraction: 0.5, disabled: false },
+            { id: 'constructor', remaining_fraction: 0.5, disabled: false },
+            { id: 'prototype', remaining_fraction: 0.5, disabled: false },
+          ],
+        }],
+      },
+    },
+  }, TS0 + 1000);
+  assert.equal(bannedOnly, null);
+
+  const mixed = QS.parseAgyUsageJson({
+    status: 'SUCCESS',
+    command: {
+      data: {
+        groups: [{
+          buckets: [
+            { id: '__proto__', remaining_fraction: 0.2, disabled: false },
+            { id: 'constructor', remaining_fraction: 0.3, disabled: false },
+            { id: 'prototype', remaining_fraction: 0.4, disabled: false },
+            { id: 'gemini-5h', remaining_fraction: 0.8, disabled: false },
+          ],
+        }],
+      },
+    },
+  }, TS0 + 1000);
+  assert.ok(mixed);
+  assert.equal(Object.getPrototypeOf(mixed.buckets), null);
+  assert.deepEqual(Object.keys(mixed.buckets), ['gemini-5h']);
+
+  for (const bannedKey of ['__proto__', 'constructor', 'prototype']) {
+    const badRec = JSON.parse(
+      '{"v":1,"ts":' + (TS0 + 1000) + ',"source":"antigravity","buckets":{"' + bannedKey + '":{"usedPct":10,"remainingPct":90,"resetAt":null,"disabled":false}}}',
+    );
+    let wroteBanned = 0;
+    const resBad = QS.appendQuotaSnapshot(mockTarget, badRec, {
+      fs: { ...realMismatchFs, writeSync: () => { wroteBanned += 1; } },
+      platform: 'win32',
+    });
+    assert.deepEqual(resBad, { ok: false, written: false, reason: 'invalid_record' });
+    assert.equal(wroteBanned, 0);
+  }
+
+  // 1d. loadQuotaSnapshots bounded openSync/fstatSync/readSync path + banned keys + null prototype
+  const snapLine = '{"v":1,"ts":' + (TS0 + 2000) + ',"source":"antigravity","buckets":{' +
+    '"__proto__":{"usedPct":1,"remainingPct":99,"resetAt":null,"disabled":false},' +
+    '"constructor":{"usedPct":2,"remainingPct":98,"resetAt":null,"disabled":false},' +
+    '"prototype":{"usedPct":3,"remainingPct":97,"resetAt":null,"disabled":false},' +
+    '"gemini-5h":{"usedPct":15,"remainingPct":85,"resetAt":"2026-12-21T07:00:00Z","disabled":false}' +
+    '}}\n';
+  const snapBuf = Buffer.from(snapLine, 'utf8');
+  let openFlagsSeen = null;
+  let readOffset = 0;
+  let idxCloseCalls = 0;
+  const boundedFs = {
+    constants: fs.constants,
+    lstatSync: () => ({ isSymbolicLink: () => false, isFile: () => true, size: snapBuf.length }),
+    openSync: (_p, flags) => { openFlagsSeen = flags; return 9; },
+    fstatSync: () => ({ isFile: () => true, size: snapBuf.length }),
+    readSync: (_fd, buf, off, len) => {
+      if (readOffset >= snapBuf.length) return 0;
+      const n = Math.min(len, snapBuf.length - readOffset);
+      snapBuf.copy(buf, off, readOffset, readOffset + n);
+      readOffset += n;
+      return n;
+    },
+    closeSync: () => { idxCloseCalls += 1; },
+    readFileSync: () => { throw new Error('must use bounded openSync/readSync path'); },
+  };
+  const loaded = loadQuotaSnapshots(mockTarget, boundedFs);
+  assert.equal(openFlagsSeen, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  assert.equal(idxCloseCalls, 1);
+  assert.equal(loaded.length, 1);
+  assert.equal(Object.getPrototypeOf(loaded[0].buckets), null);
+  assert.deepEqual(Object.keys(loaded[0].buckets), ['gemini-5h']);
+
+  let overReadBytes = 0;
+  let overCloseCalls = 0;
+  const oversizeStreamFs = {
+    constants: fs.constants,
+    lstatSync: () => ({ isSymbolicLink: () => false, isFile: () => true, size: 64 }),
+    openSync: () => 10,
+    fstatSync: () => ({ isFile: () => true, size: 64 }),
+    readSync: (_fd, buf, off, len) => {
+      if (overReadBytes > MAX_QUOTA_SNAPSHOT_BYTES) return 0;
+      buf.fill(0x20, off, off + len);
+      overReadBytes += len;
+      return len;
+    },
+    closeSync: () => { overCloseCalls += 1; },
+  };
+  assert.deepEqual(loadQuotaSnapshots(mockTarget, oversizeStreamFs), []);
+  assert.equal(overCloseCalls, 1);
+  assert.ok(overReadBytes > MAX_QUOTA_SNAPSHOT_BYTES);
+
+  // 2. Negative friction exceeding actual USD (actual + saved <= 0, saved < 0) yields null pcts
+  const negConvId = '88888888-4444-4444-8444-111111111101';
+  const negTree = {
+    rootId: negConvId,
+    members: [negConvId],
+    source: 'antigravity',
+    env: 'ide',
+    project: { projId: 'projNeg', projName: 'projNeg' },
+    isGoverned: true,
+    hasReads: true,
+    cohort: 'governed',
+    startMs: TS0 + 1000,
+    endMs: TS0 + 5000,
+    durationMs: 4000,
+    readCount: 1,
+    turns: [{
+      convId: negConvId,
+      turnIdx: 0,
+      tsMs: TS0 + 2000,
+      model: 'gemini-2.5-pro',
+      rawInput: 1000,
+      input: 1000,
+      cacheCreate: 0,
+      cacheRead: 0,
+      output: 0,
+      ctx: 1000,
+    }],
+    events: [{
+      convId: negConvId,
+      turnIdx: 0,
+      tsMs: TS0 + 3000,
+      tier: '1c',
+      model: 'gemini-2.5-pro',
+      ctx: 1000,
+      uncached: -5000,
+      cached: 0,
+      retryOutput: 0,
+      savedTokens: -5000,
+    }],
+    userPrompts: 1,
+    compactions: 0,
+    sequentialMultiSlices: 0,
+  };
+  const negPricing = {
+    loaded: true,
+    models: {
+      'gemini-2.5-pro': { inputPer1M: 1, cacheWritePer1M: 0, cacheReadPer1M: 0, outputPer1M: 10, longCtxThreshold: null, longCtxMultiplier: 1 },
+    },
+  };
+  const mockIdx = {
+    getTrees: () => [negTree],
+    listConversations: () => [{ convId: negConvId, source: 'antigravity', env: 'ide', projId: 'projNeg', projName: 'projNeg', lastActivityMs: TS0 + 5000 }],
+    getActiveConvIds: () => [],
+    getVersion: () => 1,
+    getPricingConfig: () => negPricing,
+    getQuotaSnapshots: () => [],
+    getTier2CalibrationStatus: () => null,
+  };
+  const negParams = S.parseQueryParams(new URLSearchParams(`mode=1&tier=all&cohort=all&startMs=${TS0}&endMs=${TS0 + 60000}`));
+  const negSnap = S.buildSnapshotPayload(mockIdx, negParams, TS0 + 60000);
+  const negGem = negSnap.byModel.find((m) => m.model === 'gemini-2.5-pro');
+  assert.ok(negGem);
+  assert.equal(negGem.estimatedUsd, 0.001);
+  assert.equal(negGem.savedUsd, -0.005);
+  assert.equal(negGem.costSavingsPct, null);
+  assert.equal(negSnap.subscriptionSavings.costWeighted.pricedActualUsd, 0.001);
+  assert.equal(negSnap.subscriptionSavings.costWeighted.pricedSavedUsd, -0.005);
+  assert.equal(negSnap.subscriptionSavings.costWeighted.costWeightedSavingsPct, null);
+  const negBucket = negSnap.subscriptionSavings.quotaCalibration.buckets.find((b) => b.bucketId === 'gemini-5h');
+  assert.equal(negBucket.windowCostSavingsPct, null);
+  assert.equal(negBucket.windowActualUsd, 0.001);
+  assert.equal(negBucket.windowSavedUsd, -0.005);
+
+  // 3. quotaCalibration ISO resetAt equality & cross-reset / single-sided / >5h exclusions
+  const calBase = Date.parse('2026-12-21T05:00:00Z');
+  const calTree = {
+    rootId: 'cal-root',
+    source: 'antigravity',
+    turns: [{ tsMs: calBase + 1000, model: 'gemini-2.5-pro', rawInput: 1000000, input: 1000000, cacheCreate: 0, cacheRead: 0, output: 0, ctx: 1000000 }],
+  };
+  const calPoolTotals = {
+    'antigravity-gemini': { actualUsd: 1, savedUsd: 0, pricedTurns: 1 },
+    'antigravity-3p': { actualUsd: 0, savedUsd: 0, pricedTurns: 0 },
+    claude: { actualUsd: 0, savedUsd: 0, pricedTurns: 0 },
+  };
+  const runCalPair = (t1, u1, r1, t2, u2, r2, turnTs) => {
+    const tr = { ...calTree, turns: [{ ...calTree.turns[0], tsMs: turnTs }] };
+    const snaps = [
+      { v: 1, ts: t1, source: 'antigravity', buckets: { 'gemini-5h': { usedPct: u1, remainingPct: 100 - u1, resetAt: r1, disabled: false } } },
+      { v: 1, ts: t2, source: 'antigravity', buckets: { 'gemini-5h': { usedPct: u2, remainingPct: 100 - u2, resetAt: r2, disabled: false } } },
+    ];
+    const res = S.buildSubscriptionQuotaCalibration([tr], negPricing, snaps, calPoolTotals);
+    return res.buckets.find((b) => b.bucketId === 'gemini-5h');
+  };
+  const eqIso = runCalPair(calBase, 10, '2026-12-21T07:00:00Z', calBase + 1800000, 15, '2026-12-21T07:00:00.000Z', calBase + 60000);
+  assert.equal(eqIso.calibrated, true);
+  assert.equal(eqIso.validIntervals, 1);
+  assert.equal(eqIso.pctPerUsd, 5);
+  const atReset = runCalPair(Date.parse('2026-12-21T06:50:00Z'), 10, '2026-12-21T07:00:00Z', Date.parse('2026-12-21T07:00:00Z'), 15, '2026-12-21T07:00:00Z', Date.parse('2026-12-21T06:55:00Z'));
+  assert.equal(atReset.calibrated, false);
+  assert.equal(atReset.validIntervals, 0);
+  const singleSided = runCalPair(calBase, 10, '2026-12-21T07:00:00Z', calBase + 1800000, 15, null, calBase + 60000);
+  assert.equal(singleSided.calibrated, false);
+  assert.equal(singleSided.validIntervals, 0);
+  const mismatched = runCalPair(calBase, 10, '2026-12-21T07:00:00Z', calBase + 1800000, 15, '2026-12-21T08:00:00Z', calBase + 60000);
+  assert.equal(mismatched.calibrated, false);
+  assert.equal(mismatched.validIntervals, 0);
+  const gapTooWide = runCalPair(calBase, 10, null, calBase + 18e6 + 1, 15, null, calBase + 60000);
+  assert.equal(gapTooWide.calibrated, false);
+  assert.equal(gapTooWide.validIntervals, 0);
+  const gapExact = runCalPair(calBase, 10, null, calBase + 18e6, 15, null, calBase + 60000);
+  assert.equal(gapExact.calibrated, true);
+  assert.equal(gapExact.validIntervals, 1);
+
+  // 4. Frontend VM: negative friction renders '--' pct + -$... USD, and 0 snapshots with active spend still renders setup panel
+  const vmH = createStage3FrontendHarness({
+    getSnap: () => negSnap,
+    getTs: () => ({ startMs: TS0, endMs: TS0 + 60000, effectiveBucketMs: 60000, autoCoarsened: false, summary: { savedTokens: 0, negativeTokens: 0, netTokens: 0 }, projects: [], buckets: [] }),
+    getSessions: () => ({ totalMatching: 0, limit: 100, event: '', sessions: [] }),
+  });
+  await vmH.flushVm();
+
+  const mTable = vmH.getEl('model-usage-table');
+  assert.equal(vmH.queryInside(mTable, '.cost-priced').length, 1);
+  assert.equal(vmH.queryInside(mTable, '.cost-priced')[0].textContent, '$0.0010');
+  assert.equal(vmH.queryInside(mTable, '.cost-unpriced').length, 0);
+  const negSavedCells = vmH.queryInside(mTable, '.cost-saved-val.is-negative');
+  assert.equal(negSavedCells.length, 1);
+  assert.equal(negSavedCells[0].textContent, '-$0.0050 (--)');
+
+  const sqBox = vmH.getEl('subscription-quota-box');
+  const cwItems = vmH.queryInside(sqBox, '.sub-cost-item');
+  assert.equal(vmH.queryInside(cwItems[0], '.sub-cost-value')[0].textContent, '--');
+  assert.equal(vmH.queryInside(cwItems[1], '.sub-cost-value.is-negative')[0].textContent, '-$0.0050');
+  assert.equal(vmH.queryInside(sqBox, '.sub-quota-empty').length, 1);
+  const sqText = vmH.textOf(sqBox);
+  assert.equal(sqText.includes('pwsh -NoProfile -File ./dashboard.ps1 -SnapshotQuota'), true);
+  assert.equal(sqText.includes('node ./dashboard/quota-snapshot.js --claude-statusline'), true);
+  assert.ok(vmH.queryInside(sqBox, '.sub-bucket-card').length >= 1);
+});

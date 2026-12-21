@@ -5,7 +5,8 @@ param(
     [int]$Port = 47821,
     [switch]$NoOpen,
     [switch]$Once,
-    [switch]$Check
+    [switch]$Check,
+    [switch]$SnapshotQuota
 )
 
 $ErrorActionPreference = 'Stop'
@@ -251,11 +252,20 @@ if ($Check) {
     exit $code
 }
 
+$nodeExe = Resolve-NodePath
+
+if ($SnapshotQuota) {
+    $quotaScript = Join-Path $DashboardDir 'quota-snapshot.js'
+    if (-not (Test-Path -LiteralPath $quotaScript -PathType Leaf)) {
+        throw "Quota snapshot script not found at $(Get-NormalizedRelPath -FullPath $quotaScript)."
+    }
+    & $nodeExe $quotaScript '--antigravity'
+    exit $LASTEXITCODE
+}
+
 if (-not (Test-Path -LiteralPath $ServerScript -PathType Leaf)) {
     throw "Dashboard server script not found at $(Get-NormalizedRelPath -FullPath $ServerScript)."
 }
-
-$nodeExe = Resolve-NodePath
 
 if ($Once) {
     & $nodeExe $ServerScript '--once'
