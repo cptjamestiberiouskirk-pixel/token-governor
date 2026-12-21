@@ -1331,6 +1331,32 @@ function countCompactionsForItem(f, startMs, endMs, isBoundedWindow) {
   return tsList ? tsList.length : 0;
 }
 
+function countInWindowTsList(tsList, fallbackCount, f, startMs, endMs, isBoundedWindow) {
+  if (!isBoundedWindow) return Math.max(0, Math.floor(Number(fallbackCount) || 0));
+  if (Array.isArray(tsList)) {
+    let count = 0;
+    for (const ts of tsList) {
+      if (Number.isFinite(ts) && ts >= startMs && ts <= endMs) count += 1;
+    }
+    return count;
+  }
+  const t = f && f.tree;
+  const allTurns = Array.isArray(t && t.turns) && Array.isArray(f && f.turns) && f.turns.length === t.turns.length;
+  return allTurns ? Math.max(0, Math.floor(Number(fallbackCount) || 0)) : 0;
+}
+
+function countUserPromptsForItem(f, startMs, endMs, isBoundedWindow) {
+  const t = f && f.tree;
+  if (!t) return 0;
+  return countInWindowTsList(t.userPromptTsMs, t.userPrompts, f, startMs, endMs, isBoundedWindow);
+}
+
+function countSequentialMultiSlicesForItem(f, startMs, endMs, isBoundedWindow) {
+  const t = f && f.tree;
+  if (!t) return 0;
+  return countInWindowTsList(t.sequentialMultiSliceTsMs, t.sequentialMultiSliceCount, f, startMs, endMs, isBoundedWindow);
+}
+
 function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, startMs, endMs, isBoundedWindow) {
   const pricingModels = (pricingConfig && pricingConfig.models && typeof pricingConfig.models === 'object')
     ? pricingConfig.models
@@ -1357,10 +1383,10 @@ function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, sta
     const isGov = Boolean(t && t.isGoverned);
     const cAcc = isGov ? cohortAcc.governed : cohortAcc.ungoverned;
     cAcc.treeCount += 1;
-    const prompts = Number.isFinite(t && t.userPrompts) ? t.userPrompts : 0;
+    const prompts = countUserPromptsForItem(f, startMs, endMs, isBoundedWindow);
     userPrompts += prompts;
     cAcc.prompts += prompts;
-    sequentialMultiSliceCount += Number.isFinite(t && t.sequentialMultiSliceCount) ? t.sequentialMultiSliceCount : 0;
+    sequentialMultiSliceCount += countSequentialMultiSlicesForItem(f, startMs, endMs, isBoundedWindow);
     compactionCount += countCompactionsForItem(f, startMs, endMs, isBoundedWindow);
 
     const rootTag = (t && typeof t.rootId === 'string') ? t.rootId : '';
@@ -2190,7 +2216,7 @@ function buildSessionsPayload(indexer, params, nowMs) {
       isGoverned: Boolean(t.isGoverned),
       turnCount: Array.isArray(f.turns) ? f.turns.length : 0,
       subagentCount,
-      userPrompts: Number.isFinite(t.userPrompts) ? Math.max(0, Math.floor(t.userPrompts)) : 0,
+      userPrompts: countUserPromptsForItem(f, startMs, endMs, isBoundedWindow),
       compactionCount: countCompactionsForItem(f, startMs, endMs, isBoundedWindow),
       peakRootCtx: cleanZero(peakRootCtx),
       firewallZone: firewallZoneFor(peakRootCtx),

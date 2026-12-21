@@ -526,6 +526,7 @@ function extractConversation(records, opts = {}) {
   const childTypes = {};
   const childSpawnCtx = {};
   const userInputRecIdxs = [];
+  const userPromptEntries = [];
   let pending = [];
   const claudeTurnsByKey = new Map();
   const claudeUsageByTurn = new Map();
@@ -541,6 +542,7 @@ function extractConversation(records, opts = {}) {
     if (rec.type === 'USER_INPUT') {
       userPrompts += 1;
       userInputRecIdxs.push(i);
+      userPromptEntries.push({ recIdx: i, tsMs: parseTsMs(rec.created_at || rec.timestamp) });
     }
     if (rec.type === 'SYSTEM_MESSAGE' && typeof rec.content === 'string' && rec.content.includes('[token-governor]')) {
       hasTokenGovernorSystemNotice = true;
@@ -657,6 +659,7 @@ function extractConversation(records, opts = {}) {
         if (isPrompt) {
           userPrompts += 1;
           userInputRecIdxs.push(i);
+          userPromptEntries.push({ recIdx: i, tsMs: parseTsMs(rec.timestamp || rec.created_at) });
         }
         continue;
       }
@@ -905,6 +908,7 @@ function extractConversation(records, opts = {}) {
     }
   }
   let sequentialMultiSliceCount = 0;
+  const sequentialMultiSliceTsMs = [];
   for (const list of sliceGroups.values()) {
     if (list.length < 2) continue;
     list.sort((a, b) => (a.turnIdx - b.turnIdx) || (a.recIdx - b.recIdx));
@@ -913,9 +917,39 @@ function extractConversation(records, opts = {}) {
       const r2 = list[j];
       if (r2.turnIdx === r1.turnIdx + 1 && (r1.X_req !== r2.X_req || r1.Y_req !== r2.Y_req)) {
         sequentialMultiSliceCount += 1;
+        const pairTs = Number.isFinite(r2.tsMs)
+          ? r2.tsMs
+          : (turns[r2.turnIdx] && Number.isFinite(turns[r2.turnIdx].tsMs) ? turns[r2.turnIdx].tsMs : NaN);
+        if (Number.isFinite(pairTs)) sequentialMultiSliceTsMs.push(pairTs);
       }
     }
   }
+  sequentialMultiSliceTsMs.sort((a, b) => a - b);
+
+  const userPromptTsMs = [];
+  for (const entry of userPromptEntries) {
+    if (Number.isFinite(entry.tsMs)) {
+      userPromptTsMs.push(entry.tsMs);
+      continue;
+    }
+    let fallbackTs = NaN;
+    for (const t of turns) {
+      if (t.recIdx >= entry.recIdx && Number.isFinite(t.tsMs)) {
+        fallbackTs = t.tsMs;
+        break;
+      }
+    }
+    if (!Number.isFinite(fallbackTs)) {
+      for (let ti = turns.length - 1; ti >= 0; ti--) {
+        if (Number.isFinite(turns[ti].tsMs)) {
+          fallbackTs = turns[ti].tsMs;
+          break;
+        }
+      }
+    }
+    if (Number.isFinite(fallbackTs)) userPromptTsMs.push(fallbackTs);
+  }
+  userPromptTsMs.sort((a, b) => a - b);
 
   const tsList = turns.map((t) => t.tsMs).filter(Number.isFinite);
   return {
@@ -928,10 +962,12 @@ function extractConversation(records, opts = {}) {
     compactionTsMs,
     compactionCount,
     sequentialMultiSliceCount,
+    sequentialMultiSliceTsMs,
     childRefs: [...childRefs],
     childTypes,
     childSpawnCtx,
     userPrompts,
+    userPromptTsMs,
     userInputRecIdxs,
     turn1Ctx: turns.length ? turns[0].ctx : 0,
     peakCtx: turns.reduce((m, t) => Math.max(m, t.ctx), 0),
@@ -1868,6 +1904,7 @@ function analyzeTree(tree, convs, opts = {}) {
   const compactionTsMs = [];
   let compactionCount = 0;
   let sequentialMultiSliceCount = 0;
+  const sequentialMultiSliceTsMs = [];
   for (const c of nodes) {
     if (Array.isArray(c.compactionTsMs)) {
       for (const cts of c.compactionTsMs) {
@@ -1878,8 +1915,24 @@ function analyzeTree(tree, convs, opts = {}) {
       ? c.compactionCount
       : (Array.isArray(c.compactionTsMs) ? c.compactionTsMs.length : 0);
     sequentialMultiSliceCount += num(c.sequentialMultiSliceCount, 0);
+    if (Array.isArray(c.sequentialMultiSliceTsMs)) {
+      for (const sts of c.sequentialMultiSliceTsMs) {
+        if (Number.isFinite(sts)) sequentialMultiSliceTsMs.push(sts);
+      }
+    }
   }
   compactionTsMs.sort((a, b) => a - b);
+  sequentialMultiSliceTsMs.sort((a, b) => a - b);
+  const promptNodes = root ? [root] : nodes;
+  const userPromptTsMs = [];
+  for (const c of promptNodes) {
+    if (Array.isArray(c.userPromptTsMs)) {
+      for (const pts of c.userPromptTsMs) {
+        if (Number.isFinite(pts)) userPromptTsMs.push(pts);
+      }
+    }
+  }
+  userPromptTsMs.sort((a, b) => a - b);
   const userPrompts = root
     ? num(root.userPrompts, 0)
     : nodes.reduce((s, c) => s + num(c.userPrompts, 0), 0);
@@ -1915,7 +1968,9 @@ function analyzeTree(tree, convs, opts = {}) {
     compactionTsMs,
     compactionCount,
     userPrompts,
+    userPromptTsMs,
     sequentialMultiSliceCount,
+    sequentialMultiSliceTsMs,
     subagentCount: subs.length,
     startMs: ts.length ? Math.min(...ts) : NaN,
     endMs: ts.length ? Math.max(...ts) : NaN,

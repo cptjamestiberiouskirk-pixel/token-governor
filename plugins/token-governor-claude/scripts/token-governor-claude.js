@@ -2545,8 +2545,9 @@ function handleUserPromptSubmit(payload, opts = {}) {
             firedEv = 'firewall_80k';
             message =
               `[token-governor] Context is at ~${Math.round(tokens / 1000)}K tokens ` +
-              `(delegation threshold: 80K). Keep only targeted spot-checks inline via bounded ` +
-              `Read calls (offset + limit <= 600 lines) or Grep, delegate multi-file, >= 45K-token, ` +
+              `(delegation threshold: 80K). Main-session reads are now tightened to 16 KB / 300 lines ` +
+              `(further tightening to 8 KB / 150 lines at 115K): keep only targeted spot-checks inline ` +
+              `via bounded Read calls (offset + limit <= 300 lines) or Grep, delegate multi-file, >= 45K-token, ` +
               `or multi-stage work to token-governor:lean-worker or token-governor:lean-auditor ` +
               `(max 2 concurrent heavy workers), and do not re-read files once a subagent returns ` +
               `tool-verified file:line evidence.`;

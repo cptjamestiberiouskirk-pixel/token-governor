@@ -2990,3 +2990,29 @@ test('25. Adaptive 80K/115K read tightening, zero-token user_markdown 115K notic
     else process.env.TOKEN_GOVERNOR_TELEMETRY = prevTel;
   }
 });
+
+test('26. 80K PreInvocation reminder advertises tightened 16 KB / 300-line Coordinator limits', t => {
+  const fx = makeFixture(t);
+  const tr = path.join(fx.root, 'coord-80k-msg.jsonl');
+  fs.writeFileSync(
+    tr,
+    [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'start' }),
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 85000, cache_read_tokens: 0, output_tokens: 200 }),
+    ].join('\n') + '\n',
+    'utf8'
+  );
+  const out = tg.runHook(['--pre-invocation'], {
+    conversationId: 'conv-80k-msg',
+    workspacePaths: [fx.ws],
+    transcriptPath: tr,
+    artifactDirectoryPath: fx.artDir,
+    invocationNum: 0,
+  });
+  assertValidPreInvocationOutput(out);
+  const msg = out.injectSteps[0].systemMessage.systemMessage;
+  assert.match(msg, /delegation threshold: 80K/);
+  assert.match(msg, /16 KB \/ 300 lines/);
+  assert.match(msg, /<= 300 lines/);
+  assert.equal(msg.includes('<= 600 lines'), false);
+});

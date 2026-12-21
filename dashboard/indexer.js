@@ -254,6 +254,16 @@ function isFiniteNonNeg(v) {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
 
+function pricingConfigKey(cfg) {
+  const safe = cfg && typeof cfg === 'object' ? cfg : {};
+  const rawModels = safe.models && typeof safe.models === 'object' ? safe.models : {};
+  const sortedModels = {};
+  for (const k of Object.keys(rawModels).sort()) {
+    sortedModels[k] = rawModels[k];
+  }
+  return JSON.stringify({ loaded: Boolean(safe.loaded), models: sortedModels });
+}
+
 function loadPricingConfig(pricingPath = DEFAULT_PRICING_PATH, fsImpl = nodeFs) {
   const empty = () => ({ loaded: false, models: {} });
   if (typeof pricingPath !== 'string' || !pricingPath.trim()) return empty();
@@ -305,6 +315,15 @@ function createIndexer(options = {}) {
   const fs = options.fs || nodeFs;
   const pricingPath = options.pricingPath === undefined ? DEFAULT_PRICING_PATH : options.pricingPath;
   let pricingConfig = loadPricingConfig(pricingPath, fs);
+  let pricingKey = pricingConfigKey(pricingConfig);
+  function reloadPricingConfig() {
+    const nextCfg = loadPricingConfig(pricingPath, fs);
+    const nextKey = pricingConfigKey(nextCfg);
+    if (nextKey === pricingKey) return false;
+    pricingConfig = nextCfg;
+    pricingKey = nextKey;
+    return true;
+  }
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
   const roots = normRoots(options.brainRoots);
   const claudeRoots = options.claudeProjectsRoots !== undefined
@@ -1181,7 +1200,7 @@ function createIndexer(options = {}) {
   }
 
   function sweepOnce() {
-    pricingConfig = loadPricingConfig(pricingPath, fs);
+    const pricingChanged = reloadPricingConfig();
     const prevActive = new Set(activeConvSet);
     const prevVersion = version;
     const changedSet = new Set();
@@ -1289,7 +1308,8 @@ function createIndexer(options = {}) {
       if (version === prevVersion) version++;
     }
     const changed = [...changedSet];
-    if (changed.length) notify(changed);
+    if (pricingChanged && version === prevVersion) version++;
+    if (changed.length || pricingChanged) notify(changed);
     return changed;
   }
 
@@ -1356,7 +1376,7 @@ function createIndexer(options = {}) {
   }
 
   function pollOnce() {
-    pricingConfig = loadPricingConfig(pricingPath, fs);
+    const pricingChanged = reloadPricingConfig();
     const prevActive = new Set(activeConvSet);
     const prevVersion = version;
     const changedSet = new Set();
@@ -1396,7 +1416,8 @@ function createIndexer(options = {}) {
       if (version === prevVersion) version++;
     }
     const changed = [...changedSet];
-    if (changed.length) notify(changed);
+    if (pricingChanged && version === prevVersion) version++;
+    if (changed.length || pricingChanged) notify(changed);
     return changed;
   }
 
@@ -1632,6 +1653,7 @@ function createIndexer(options = {}) {
     if (!stopped) return;
     stopped = false;
     pricingConfig = loadPricingConfig(pricingPath, fs);
+    pricingKey = pricingConfigKey(pricingConfig);
     ingestTelemetryOnce({ silent: true, deferColdClaude: backgroundBackfill });
     await backfill();
     if (stopped) return;

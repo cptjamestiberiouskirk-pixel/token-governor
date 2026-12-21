@@ -10108,3 +10108,136 @@ test('Stage 3: renderDiagnostics usage mix, observational cohort split, pricing 
   assert.equal(abText.includes('Delta -1.0K (-20.0%)'), true);
 });
 
+test('PR #19 Codex P2-1: bounded window scopes userPrompts and sequentialMultiSliceCount across snapshot and sessions', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-p2-win-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const CONV_W = '99999999-1111-4111-8111-111111111101';
+  let idx = null;
+  try {
+    writeTranscript(brain, CONV_W, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(10), content: 'slice one' },
+      planner(1, 12, { input: 1000, output: 100, calls: [readCall('/w/big.md', 1, 20)] }),
+      generic(2, 13, listing(1, 20, 200, () => 'x'.repeat(30))),
+      planner(3, 14, { input: 1200, output: 100, calls: [readCall('/w/big.md', 21, 40)] }),
+      generic(4, 15, listing(21, 40, 200, () => 'y'.repeat(30))),
+      { step_index: 5, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(100), content: 'later prompt' },
+      planner(6, 102, { input: 2000, output: 300, calls: [readCall('/w/other.md', 1, 10)] }),
+      generic(7, 103, listing(1, 10, 50, () => 'z'.repeat(30))),
+    ]);
+    fs.writeFileSync(
+      path.join(tel, 'events-2026-12.jsonl'),
+      JSON.stringify({ v: 1, ts: TS0 + 16000, ev: 'confirm_read', convId: CONV_W, projId: 'winproj', projName: 'WinProj' }) + '\n',
+    );
+
+    idx = createIndexer({
+      brainRoots: [{ path: brain, env: 'ide' }],
+      telemetryDir: tel,
+      watchTelemetry: false,
+      now: () => TS0 + 150000,
+    });
+    await idx.start();
+
+    const fullSnap = S.buildSnapshotPayload(
+      idx,
+      S.parseQueryParams(new URLSearchParams('mode=1&tier=verified&cohort=all&window=all')),
+      TS0 + 150000,
+    );
+    assert.equal(fullSnap.efficiency.userPrompts, 2);
+    assert.equal(fullSnap.efficiency.turnsPerPrompt, 1.5);
+    assert.equal(fullSnap.efficiency.sequentialMultiSliceCount, 1);
+
+    const boundedParams = S.parseQueryParams(
+      new URLSearchParams(`mode=1&tier=verified&cohort=all&startMs=${TS0 + 90000}&endMs=${TS0 + 120000}`),
+    );
+    const winSnap = S.buildSnapshotPayload(idx, boundedParams, TS0 + 150000);
+    assert.equal(winSnap.efficiency.userPrompts, 1, 'only the in-window prompt is counted');
+    assert.equal(winSnap.efficiency.turnsPerPrompt, 1, 'in-window turn / in-window prompt');
+    assert.equal(winSnap.efficiency.outputPerPrompt, 300, 'in-window output / in-window prompt');
+    assert.equal(winSnap.efficiency.sequentialMultiSliceCount, 0, 'earlier sequential slice outside window excluded');
+    assert.equal(winSnap.efficiency.observationalByCohort.governed.turnsPerPrompt, 1);
+
+    const winSessions = S.buildSessionsPayload(idx, boundedParams, TS0 + 150000);
+    assert.equal(winSessions.sessions.length, 1);
+    assert.equal(winSessions.sessions[0].userPrompts, 1);
+  } finally {
+    if (idx) idx.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('PR #19 Codex P2-2: pollOnce and sweepOnce bump version and notify onChange when pricing.local.json changes', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-p2-price-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  const pricingFile = path.join(tmp, 'pricing.local.json');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const CONV_P = '99999999-1111-4111-8111-111111111102';
+  writeTranscript(brain, CONV_P, [planner(1, 10, { input: 500, output: 50 })]);
+
+  const changes = [];
+  const idx = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    telemetryDir: tel,
+    pricingPath: pricingFile,
+    watchTelemetry: false,
+    pollMs: 600000,
+    sweepMs: 600000,
+    now: () => TS0 + 20000,
+    onChange: (ids) => changes.push(ids),
+  });
+  try {
+    await idx.start();
+    changes.length = 0;
+    const v0 = idx.getVersion();
+
+    // Unchanged absent pricing file: idle polls must NOT increment version or notify.
+    idx.pollOnce();
+    idx.sweepOnce();
+    assert.equal(idx.getVersion(), v0);
+    assert.equal(changes.length, 0);
+    assert.equal(idx.getPricingConfig().loaded, false);
+
+    // Adding pricing.local.json while transcripts are idle notifies via pollOnce.
+    fs.writeFileSync(pricingFile, JSON.stringify({
+      models: { 'm-test': { inputPer1M: 2.0, cacheWritePer1M: 2.5, cacheReadPer1M: 0.2, outputPer1M: 10.0 } },
+    }));
+    idx.pollOnce();
+    const v1 = idx.getVersion();
+    assert.ok(v1 > v0, 'pollOnce bumps version on pricing creation');
+    assert.equal(changes.length, 1, 'pollOnce calls onChange on pricing creation');
+    assert.equal(idx.getPricingConfig().loaded, true);
+
+    // Repeating idle polls with unchanged pricing file stays silent.
+    idx.pollOnce();
+    idx.sweepOnce();
+    assert.equal(idx.getVersion(), v1);
+    assert.equal(changes.length, 1);
+
+    // Editing rate card notifies via sweepOnce.
+    fs.writeFileSync(pricingFile, JSON.stringify({
+      models: { 'm-test': { inputPer1M: 3.0, cacheWritePer1M: 3.75, cacheReadPer1M: 0.3, outputPer1M: 15.0 } },
+    }));
+    idx.sweepOnce();
+    const v2 = idx.getVersion();
+    assert.ok(v2 > v1, 'sweepOnce bumps version on pricing update');
+    assert.equal(changes.length, 2, 'sweepOnce calls onChange on pricing update');
+    assert.equal(idx.getPricingConfig().models['m-test'].outputPer1M, 15.0);
+
+    // Deleting pricing.local.json notifies via pollOnce.
+    fs.unlinkSync(pricingFile);
+    idx.pollOnce();
+    assert.ok(idx.getVersion() > v2, 'pollOnce bumps version on pricing deletion');
+    assert.equal(changes.length, 3, 'pollOnce calls onChange on pricing deletion');
+    assert.equal(idx.getPricingConfig().loaded, false);
+  } finally {
+    idx.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+

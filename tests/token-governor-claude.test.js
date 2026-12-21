@@ -5259,3 +5259,28 @@ test('37. Adaptive 80K/115K read tightening, 115K UserPromptSubmit pre-firewall 
     else process.env.TOKEN_GOVERNOR_TELEMETRY = prevTel;
   }
 });
+
+test('38. 80K UserPromptSubmit reminder advertises tightened 16 KB / 300-line Coordinator limits', t => {
+  const fx = makeFixture(t);
+  const tr = path.join(fx.transcriptDir, 'sess-80k-msg.jsonl');
+  fs.writeFileSync(
+    tr,
+    JSON.stringify({
+      type: 'assistant',
+      isSidechain: false,
+      message: { id: 'm85', usage: { input_tokens: 85000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 200 } },
+    }) + '\n',
+    'utf8'
+  );
+  const out = tgc.runHook(
+    ['--user-prompt'],
+    { session_id: 'sess-80k-msg', cwd: fx.ws, transcript_path: tr },
+    { stateDir: fx.customStateDir }
+  );
+  assertUserPromptNotice(out, '80K 300-line reminder');
+  const msg = out.hookSpecificOutput.additionalContext;
+  assert.match(msg, /delegation threshold: 80K/);
+  assert.match(msg, /16 KB \/ 300 lines/);
+  assert.match(msg, /<= 300 lines/);
+  assert.equal(msg.includes('<= 600 lines'), false);
+});

@@ -137,7 +137,7 @@ During a coding session in Antigravity or Claude Code, Token Governor runs at fo
   - In **Claude Code**, `UserPromptSubmit` (`--user-prompt`) reads the end of `transcript_path` (`256 KB`, expanding to `1 MB` if needed) for the main session, adding `input_tokens + cache_creation_input_tokens + cache_read_input_tokens + output_tokens` across multi-part assistant usage rows that share a `message.id` while ignoring helper subagent rows. Inside helper subagents (where `UserPromptSubmit` does not fire), `PostToolUse` on `Read` checks the subagent's own transcript with the same token sum for the `135,000`-token milestone.
 - **Four session-size milestones:**
   - **Under `60,000` tokens:** No reminder is added.
-  - **`80,000` tokens (main session):** Adds one reminder to keep direct reads at `<= 600` lines and send multi-file work to `lean-worker` or `lean-auditor`, while tightening main-session read limits to `16,000` bytes / `300` lines.
+  - **`80,000` tokens (main session):** Adds one reminder that direct reads are tightened to `16,000` bytes / `300` lines (`<= 300` lines) and to send multi-file work to `lean-worker` or `lean-auditor` (further tightening to `8,000` bytes / `150` lines at `115,000` tokens).
   - **`115,000` tokens (main session, pre-firewall):** Adds one pre-firewall notice (`metadata.user_markdown` in Antigravity with zero model-context bloat; `UserPromptSubmit` in Claude Code) recommending `/compact` or a fresh session, tightens main-session read limits to `8,000` bytes / `150` lines (and the small-tail cap to `8,000` bytes), and records a `firewall_115k` telemetry event.
   - **`135,000` tokens (main session and helper sessions):** In the main session, adds one firmer reminder to delegate remaining multi-file edits, searches, and reviews to fresh helpers (running at most `2` heavy helpers at the same time to stay below per-minute API rate limits). In a helper session, adds one reminder to wrap up the current check without opening more large files and return a `<= 650`-token `file:line` summary so a fresh helper can take the next step if needed.
 - **Saved to disk before display:** The hook writes the milestone flag (`coord_80k`, `coord_115k`, or `coord_135k` in the main session; `worker_135k` in Antigravity helpers or `sub_135k` in Claude Code helpers) to the session's temporary `.json` file *before* returning any reminder text. If the state folder is missing or read-only and the write fails, the hook returns `{}` rather than risking the same reminder repeating on every turn.
@@ -420,9 +420,9 @@ token-governor/
 |       |-- pwsh-7.svg                       # PowerShell 7 header badge
 |       +-- release-v0.3.3.svg               # Release v0.3.3 header badge
 |-- tests/
-|   |-- token-governor.test.js               # 25 Antigravity hook, telemetry & concurrency tests
-|   |-- token-governor-claude.test.js        # 37 Claude Code hook, telemetry, CLI & concurrency tests
-|   +-- dashboard.test.js                    # 91 dashboard engine, dual-host indexer, SSE & UI tests
+|   |-- token-governor.test.js               # 26 Antigravity hook, telemetry & concurrency tests
+|   |-- token-governor-claude.test.js        # 38 Claude Code hook, telemetry, CLI & concurrency tests
+|   +-- dashboard.test.js                    # 93 dashboard engine, dual-host indexer, SSE & UI tests
 +-- plugins/
     |-- token-governor/                      # Runtime bundle installed into Google Antigravity
     |   |-- plugin.json                      # Antigravity plugin manifest (v0.3.3)
@@ -453,7 +453,7 @@ token-governor/
 
 ## Working on this repository
 
-Run all `153` automated tests (`25` Antigravity tests + `37` Claude Code tests + `91` dashboard tests) on Windows, macOS, or Linux using Node.js 22 or newer:
+Run all `157` automated tests (`26` Antigravity tests + `38` Claude Code tests + `93` dashboard tests) on Windows, macOS, or Linux using Node.js 22 or newer:
 
 ```sh
 node --test ./tests/token-governor.test.js ./tests/token-governor-claude.test.js ./tests/dashboard.test.js
@@ -472,7 +472,7 @@ pwsh -NoProfile -File ./install.ps1 -Check -SkipAgy
 pwsh -NoProfile -File ./dashboard.ps1 -Check
 ```
 
-On GitHub, `.github/workflows/tests.yml` runs on every pull request and push to `main` across **Ubuntu Linux** and **Windows** on **Node.js 22, 24, and 26**, verifying pure ASCII bytes, strict `CRLF` on all `*.ps1` files and `LF` on `*.sh` files, all `153` automated tests (including `tests/token-governor.test.js`, which checks zero personal machine paths across non-ignored repository files), `dashboard.ps1 -Check` (dashboard ASCII, `dashboard.ps1` strict `CRLF`, JS syntax, and CSP checks), and `install.ps1 -Check -SkipAgy`.
+On GitHub, `.github/workflows/tests.yml` runs on every pull request and push to `main` across **Ubuntu Linux** and **Windows** on **Node.js 22, 24, and 26**, verifying pure ASCII bytes, strict `CRLF` on all `*.ps1` files and `LF` on `*.sh` files, all `157` automated tests (including `tests/token-governor.test.js`, which checks zero personal machine paths across non-ignored repository files), `dashboard.ps1 -Check` (dashboard ASCII, `dashboard.ps1` strict `CRLF`, JS syntax, and CSP checks), and `install.ps1 -Check -SkipAgy`.
 
 ## Troubleshooting
 

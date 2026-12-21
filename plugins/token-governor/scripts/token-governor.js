@@ -1918,8 +1918,9 @@ function handlePreInvocation(payload, deps = {}) {
               kind: 'system_message',
               text:
                 `[token-governor] Context is at ~${Math.round(tokens / 1000)}K tokens ` +
-                `(delegation threshold: 80K). Since Coordinator context is >= 60K, keep only targeted ` +
-                `spot-checks inline via bounded StartLine/EndLine reads (<= 600 lines) or consolidated scratch/ scripts, ` +
+                `(delegation threshold: 80K). Main-session reads are now tightened to 16 KB / 300 lines ` +
+                `(further tightening to 8 KB / 150 lines at 115K): keep only targeted spot-checks inline ` +
+                `via bounded StartLine/EndLine reads (<= 300 lines) or consolidated scratch/ scripts, ` +
                 `delegate multi-file, >= 45K-token, or multi-stage work to lean-worker, lean-auditor, ` +
                 `or run_workflow (max 2 concurrent heavy workers), and do not re-read files once a subagent ` +
                 `returns tool-verified file:line evidence.`,
