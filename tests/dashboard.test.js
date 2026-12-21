@@ -11647,3 +11647,93 @@ test('PR #20 Codex P2 fixes: retry cache-write pricing split and snapshot file-s
   assert.equal(exactFit.getWrites(), 1);
 });
 
+test('PR #20 Codex P2 fix: quotaCalibration retains spend from eligible unchanged-quota intervals', () => {
+  const base = Date.parse('2026-12-21T02:00:00Z');
+  const rC1 = '2026-12-21T12:00:00Z';
+  const rC2 = '2026-12-21T17:00:00Z';
+  const pricing = {
+    loaded: true,
+    models: {
+      'gemini-2.5-pro': { inputPer1M: 1, cacheWritePer1M: 0, cacheReadPer1M: 0, outputPer1M: 0, longCtxThreshold: null, longCtxMultiplier: 1 },
+    },
+  };
+  const poolTotals = {
+    'antigravity-gemini': { actualUsd: 2, savedUsd: 0, pricedTurns: 2 },
+    'antigravity-3p': { actualUsd: 0, savedUsd: 0, pricedTurns: 0 },
+    claude: { actualUsd: 0, savedUsd: 0, pricedTurns: 0 },
+  };
+  const mkTurn = (tsMs) => ({ tsMs, model: 'gemini-2.5-pro', rawInput: 1000000, input: 1000000, cacheCreate: 0, cacheRead: 0, output: 0, ctx: 1000000 });
+  const mkSnap = (ts, usedPct, resetAt) => ({
+    v: 1,
+    ts,
+    source: 'antigravity',
+    buckets: { 'gemini-5h': { usedPct, remainingPct: 100 - usedPct, resetAt, disabled: false } },
+  });
+  const evalCal = (snaps, turnTimes) => {
+    const tr = { rootId: 'cal-zero', source: 'antigravity', turns: turnTimes.map(mkTurn) };
+    return S.buildSubscriptionQuotaCalibration([tr], pricing, snaps, poolTotals).buckets.find((b) => b.bucketId === 'gemini-5h');
+  };
+
+  // 1. Mid-cycle flat snapshot invariance: 10% -> $1 -> 10% -> $1 -> 11% matches 10% -> $2 -> 11%
+  const withFlat = evalCal(
+    [mkSnap(base, 10, rC1), mkSnap(base + 3600e3, 10, rC1), mkSnap(base + 7200e3, 11, rC1)],
+    [base + 1800e3, base + 5400e3],
+  );
+  const withoutFlat = evalCal(
+    [mkSnap(base, 10, rC1), mkSnap(base + 7200e3, 11, rC1)],
+    [base + 1800e3, base + 5400e3],
+  );
+  assert.equal(withFlat.calibrated, true);
+  assert.equal(withFlat.validIntervals, 1);
+  assert.ok(Math.abs(withFlat.pctPerUsd - 0.5) < 1e-9);
+  assert.ok(Math.abs(withFlat.impliedBudgetUsd - 200) < 1e-9);
+  assert.equal(withFlat.pctPerUsd, withoutFlat.pctPerUsd);
+
+  // 2. Async meter lag: 10% -> $1 -> 10% -> $0 -> 11%
+  const asyncLag = evalCal(
+    [mkSnap(base, 10, rC1), mkSnap(base + 3600e3, 10, rC1), mkSnap(base + 7200e3, 11, rC1)],
+    [base + 1800e3],
+  );
+  assert.equal(asyncLag.calibrated, true);
+  assert.equal(asyncLag.validIntervals, 1);
+  assert.ok(Math.abs(asyncLag.pctPerUsd - 1) < 1e-9);
+  assert.ok(Math.abs(asyncLag.impliedBudgetUsd - 100) < 1e-9);
+
+  // 3. Flat-only sequence stays Uncalibrated
+  const flatOnly = evalCal(
+    [mkSnap(base, 10, rC1), mkSnap(base + 3600e3, 10, rC1)],
+    [base + 1800e3],
+  );
+  assert.equal(flatOnly.calibrated, false);
+  assert.equal(flatOnly.pctPerUsd, null);
+  assert.equal(flatOnly.validIntervals, 0);
+
+  // 4. Cycle reset clears carried zero-delta spend
+  const afterReset = evalCal(
+    [mkSnap(base, 10, rC1), mkSnap(base + 3600e3, 10, rC1), mkSnap(base + 7200e3, 0, rC2), mkSnap(base + 10800e3, 5, rC2)],
+    [base + 1800e3, base + 9000e3],
+  );
+  assert.equal(afterReset.calibrated, true);
+  assert.equal(afterReset.validIntervals, 1);
+  assert.ok(Math.abs(afterReset.pctPerUsd - 5) < 1e-9);
+
+  // 5. Null-resetAt chained window bound: 0h -> 4h ($1, flat) -> 8h ($1, +1%) drops expired carry-forward
+  const expiredCarry = evalCal(
+    [mkSnap(base, 10, null), mkSnap(base + 4 * 3600e3, 10, null), mkSnap(base + 8 * 3600e3, 11, null)],
+    [base + 2 * 3600e3, base + 6 * 3600e3],
+  );
+  assert.equal(expiredCarry.calibrated, true);
+  assert.equal(expiredCarry.validIntervals, 1);
+  assert.ok(Math.abs(expiredCarry.pctPerUsd - 1) < 1e-9);
+
+  // Null-resetAt within 5h keeps both intervals
+  const withinCarry = evalCal(
+    [mkSnap(base, 10, null), mkSnap(base + 2 * 3600e3, 10, null), mkSnap(base + 4 * 3600e3, 11, null)],
+    [base + 3600e3, base + 3 * 3600e3],
+  );
+  assert.equal(withinCarry.calibrated, true);
+  assert.equal(withinCarry.validIntervals, 1);
+  assert.ok(Math.abs(withinCarry.pctPerUsd - 0.5) < 1e-9);
+});
+
+

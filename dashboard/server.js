@@ -1753,6 +1753,8 @@ function buildSubscriptionQuotaCalibration(allTrees, pricingConfig, quotaSnapsho
     let validIntervals = 0;
     let totalDeltaPct = 0;
     let totalIntervalUsd = 0;
+    let pendingZeroUsd = 0;
+    let pendingStartTs = null;
 
     const maxWindowMs = spec.window === '5h'
       ? 18e6
@@ -1762,35 +1764,65 @@ function buildSubscriptionQuotaCalibration(allTrees, pricingConfig, quotaSnapsho
       const s2 = matching[i];
       const b1 = s1.bucket;
       const b2 = s2.bucket;
-      if (b1.disabled || b2.disabled) continue;
-      if (!(s2.ts > s1.ts)) continue;
+      if (b1.disabled || b2.disabled || !(s2.ts > s1.ts)) {
+        pendingZeroUsd = 0;
+        pendingStartTs = null;
+        continue;
+      }
       const r1 = b1.resetAt ? Date.parse(b1.resetAt) : NaN;
       const r2 = b2.resetAt ? Date.parse(b2.resetAt) : NaN;
       const hasR1 = Number.isFinite(r1);
       const hasR2 = Number.isFinite(r2);
-      if (hasR1 && s2.ts >= r1) continue;
+      if (hasR1 && s2.ts >= r1) {
+        pendingZeroUsd = 0;
+        pendingStartTs = null;
+        continue;
+      }
       let sameCycle = false;
       if (hasR1 && hasR2) {
         sameCycle = r1 === r2;
       } else if (hasR1 !== hasR2) {
+        pendingZeroUsd = 0;
+        pendingStartTs = null;
         continue;
       } else {
         sameCycle = b2.usedPct >= b1.usedPct && (s2.ts - s1.ts) <= maxWindowMs;
       }
-      if (!sameCycle) continue;
-      if (!(b2.usedPct < 99.999)) continue;
+      if (!sameCycle || !(b2.usedPct < 99.999)) {
+        pendingZeroUsd = 0;
+        pendingStartTs = null;
+        continue;
+      }
       const deltaUsedPct = b2.usedPct - b1.usedPct;
-      if (!(deltaUsedPct > 0)) continue;
+      if (deltaUsedPct < 0) {
+        pendingZeroUsd = 0;
+        pendingStartTs = null;
+        continue;
+      }
       const loIdx = upperBoundTs(poolIdx.list, s1.ts);
       const hiIdx = upperBoundTs(poolIdx.list, s2.ts);
       const intervalUsd = poolIdx.prefix[hiIdx] - poolIdx.prefix[loIdx];
-      if (!(intervalUsd > 0)) continue;
+      if (!hasR1 && !hasR2 && pendingStartTs !== null && (s2.ts - pendingStartTs) > maxWindowMs) {
+        pendingZeroUsd = 0;
+        pendingStartTs = null;
+      }
+      if (deltaUsedPct === 0) {
+        if (intervalUsd > 0) {
+          if (pendingStartTs === null) pendingStartTs = s1.ts;
+          pendingZeroUsd += intervalUsd;
+        }
+        continue;
+      }
+      const mergedUsd = pendingZeroUsd + intervalUsd;
+      pendingZeroUsd = 0;
+      pendingStartTs = null;
+      if (!(mergedUsd > 0)) continue;
       validIntervals += 1;
       totalDeltaPct += deltaUsedPct;
-      totalIntervalUsd += intervalUsd;
+      totalIntervalUsd += mergedUsd;
     }
 
-    const pctPerUsd = (validIntervals >= 1 && totalIntervalUsd > 0)
+    const pctPerUsd = (validIntervals >= 1 && totalDeltaPct > 0 && totalIntervalUsd > 0)
       ? cleanZero(totalDeltaPct / totalIntervalUsd)
       : null;
     const impliedBudgetUsd = (pctPerUsd !== null && pctPerUsd > 0)

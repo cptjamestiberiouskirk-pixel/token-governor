@@ -424,7 +424,7 @@ token-governor/
 |-- tests/
 |   |-- token-governor.test.js               # 26 Antigravity hook, telemetry & concurrency tests
 |   |-- token-governor-claude.test.js        # 38 Claude Code hook, telemetry, CLI & concurrency tests
-|   +-- dashboard.test.js                    # 101 dashboard engine, dual-host indexer, SSE & UI tests
+|   +-- dashboard.test.js                    # 102 dashboard engine, dual-host indexer, SSE & UI tests
 +-- plugins/
     |-- token-governor/                      # Runtime bundle installed into Google Antigravity
     |   |-- plugin.json                      # Antigravity plugin manifest (v0.3.3)
@@ -455,7 +455,7 @@ token-governor/
 
 ## Working on this repository
 
-Run all `165` automated tests (`26` Antigravity tests + `38` Claude Code tests + `101` dashboard tests) on Windows, macOS, or Linux using Node.js 22 or newer:
+Run all `166` automated tests (`26` Antigravity tests + `38` Claude Code tests + `102` dashboard tests) on Windows, macOS, or Linux using Node.js 22 or newer:
 
 ```sh
 node --test ./tests/token-governor.test.js ./tests/token-governor-claude.test.js ./tests/dashboard.test.js
@@ -474,7 +474,7 @@ pwsh -NoProfile -File ./install.ps1 -Check -SkipAgy
 pwsh -NoProfile -File ./dashboard.ps1 -Check
 ```
 
-On GitHub, `.github/workflows/tests.yml` runs on every pull request and push to `main` across **Ubuntu Linux** and **Windows** on **Node.js 22, 24, and 26**, verifying pure ASCII bytes, strict `CRLF` on all `*.ps1` files and `LF` on `*.sh` files, all `165` automated tests (including `tests/token-governor.test.js`, which checks zero personal machine paths across non-ignored repository files), `dashboard.ps1 -Check` (dashboard ASCII, `dashboard.ps1` strict `CRLF`, JS syntax, and CSP checks), and `install.ps1 -Check -SkipAgy`.
+On GitHub, `.github/workflows/tests.yml` runs on every pull request and push to `main` across **Ubuntu Linux** and **Windows** on **Node.js 22, 24, and 26**, verifying pure ASCII bytes, strict `CRLF` on all `*.ps1` files and `LF` on `*.sh` files, all `166` automated tests (including `tests/token-governor.test.js`, which checks zero personal machine paths across non-ignored repository files), `dashboard.ps1 -Check` (dashboard ASCII, `dashboard.ps1` strict `CRLF`, JS syntax, and CSP checks), and `install.ps1 -Check -SkipAgy`.
 
 ## Troubleshooting
 
