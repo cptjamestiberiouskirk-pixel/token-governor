@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="596" viewBox="0 0 880 596" role="img" aria-labelledby="afTitle afDesc">
   <title id="afTitle">How Token Governor Works Across Antigravity and Claude Code</title>
-  <desc id="afDesc">Step-by-step diagram showing how Token Governor v0.3.2 works in Google Antigravity and Anthropic Claude Code. Step 1 checks token usage and compaction before turns. Step 2 keeps small tasks in the main session or starts lean-worker or lean-auditor. Step 3 checks line limits, SHA-256 hashes, 15-second pending holds, and permission prompts before file reads. Step 4 opens the requested lines in Antigravity or Claude Code. Step 5 confirms clean reads (re-checking file bytes on disk in Claude Code or when Antigravity has no callId) or clears pending holds on errors. Step 6 returns a short file:line report from helpers so the main session does not re-read those files.</desc>
+  <desc id="afDesc">Step-by-step diagram showing how Token Governor v0.3.3 works in Google Antigravity and Anthropic Claude Code. Step 1 checks token usage and compaction before turns. Step 2 keeps small tasks in the main session or starts lean-worker or lean-auditor. Step 3 checks line limits, SHA-256 hashes, 15-second pending holds, and permission prompts before file reads. Step 4 opens the requested lines in Antigravity or Claude Code. Step 5 confirms clean reads (re-checking file bytes on disk in Claude Code or when Antigravity has no callId) or clears pending holds on errors. Step 6 returns a short file:line report from helpers so the main session does not re-read those files.</desc>
   <defs>
     <linearGradient id="afBg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#080F1D"/>
@@ -91,7 +91,7 @@
   <circle cx="52" cy="23" r="4.2" fill="#F59E0B"/>
   <text x="68" y="27" fill="#E2E8F0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="10.0" font-weight="700" letter-spacing="0.4">HOW TOKEN GOVERNOR WORKS: STEP-BY-STEP CHECKS</text>
   <rect x="526" y="12" width="336" height="22" rx="11" fill="#0F223D" stroke="#0284C7" stroke-width="1"/>
-  <text x="694" y="26.5" text-anchor="middle" fill="#7DD3FC" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.8" font-weight="700">ANTIGRAVITY + CLAUDE CODE | NODE.JS &gt;= 22 | v0.3.2</text>
+  <text x="694" y="26.5" text-anchor="middle" fill="#7DD3FC" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace' font-size="8.8" font-weight="700">ANTIGRAVITY + CLAUDE CODE | NODE.JS &gt;= 22 | v0.3.3</text>
 
   <!-- ==================== ROW 1: SESSION LOG -> STEP 1 -> STEP 2 ==================== -->
   <!-- Node 1: Session Log & Input (x=20, y=58, w=250, h=120) -->

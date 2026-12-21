@@ -26,6 +26,7 @@ const COORD_MAX_BYTES = 32000;
 const COORD_MAX_LINES = 600;
 const SUBAGENT_MAX_BYTES = 36000;
 const SUBAGENT_MAX_LINES = 800;
+const SAFE_TAIL_MAX_BYTES = 16000;
 
 const COORD_SOFT_TOKENS = 80000;
 const COORD_HARD_TOKENS = 135000;
@@ -60,7 +61,7 @@ const SESSION_START_CONTEXT = [
   '',
   '1. **Cold-Coordinator Inline Gate (`< 60K` context, `<= 5` turns, `< 45K` tokens / `~160 KB` output):**',
   '   - Execute inline without spawning a subagent.',
-  '   - Batch independent `Read` calls in parallel with explicit `offset` and `limit <= 600` lines on text files `> 32 KB` (or locate exact lines first with `Grep` / `Glob`). Never re-read unchanged file ranges.',
+  '   - Batch independent `Read` calls in parallel with explicit `offset` and `limit <= 600` lines on text files `> 32 KB` or of unknown size (or locate exact lines first with `Grep` / `Glob`). Never re-read unchanged file ranges.',
   '2. **Single-Owner Delegation (`>= 60K` context, `>= 45K` tokens, or multi-stage `edit + test + review` / `>= 6` turns):**',
   '   - Delegate implementation, multi-file edits, and test runs to `token-governor:lean-worker` and read-only audits or diff reviews to `token-governor:lean-auditor` (`<= 2` concurrent heavy workers, `model: inherit`).',
   '   - Have each subagent return a compact `<= 650`-token `file:line` evidence digest. Do not re-read those audited or edited files in full (at most 1 bounded `Read` spot-check if a concrete ambiguity exists). Start a fresh subagent once a worker reaches `120K-135K` tokens.',
@@ -440,14 +441,16 @@ function hashFdSha256(fd, fileSize, fsImpl = fs) {
   return hash.digest('hex');
 }
 
-function countLinesFast(fd, fileSize, fsImpl = fs) {
-  if (fileSize <= 0) return 0;
+function inspectLinesAndTail(fd, fileSize, startLine = 0, fsImpl = fs) {
+  if (fileSize <= 0) return { lineCount: 0, tailLines: 0, tailBytes: 0, exact: true };
   const maxScan = Math.min(fileSize, 32 * 1024 * 1024);
   const chunkSize = Math.min(65536, maxScan);
   const buf = Buffer.allocUnsafe(chunkSize);
   let pos = 0;
   let newlines = 0;
   let lastByte = 0x0a;
+  let tailStartByte = startLine <= 1 ? 0 : fileSize;
+  let tailStartSet = startLine <= 1;
 
   while (pos < maxScan) {
     const toRead = Math.min(chunkSize, maxScan - pos);
@@ -459,17 +462,28 @@ function countLinesFast(fd, fileSize, fsImpl = fs) {
       const found = slice.indexOf(0x0a, idx);
       if (found < 0) break;
       newlines++;
+      if (!tailStartSet && newlines === startLine - 1) {
+        tailStartByte = pos + found + 1;
+        tailStartSet = true;
+      }
       idx = found + 1;
     }
     lastByte = slice[got - 1];
     pos += got;
   }
 
-  let lines = lastByte === 0x0a ? newlines : newlines + 1;
+  let lineCount = lastByte === 0x0a ? newlines : newlines + 1;
   if (fileSize > maxScan && pos > 0) {
-    lines = Math.max(lines, Math.round((lines / pos) * fileSize));
+    lineCount = Math.max(lineCount, Math.round((lineCount / pos) * fileSize));
   }
-  return lines;
+  const exact = fileSize <= maxScan && pos === fileSize;
+  const tailBytes = Math.max(0, fileSize - tailStartByte);
+  const tailLines = startLine <= 1 ? lineCount : Math.max(0, lineCount - startLine + 1);
+  return { lineCount, tailLines, tailBytes, exact };
+}
+
+function countLinesFast(fd, fileSize, fsImpl = fs) {
+  return inspectLinesAndTail(fd, fileSize, 0, fsImpl).lineCount;
 }
 
 function parsePagesOption(rawPages) {
@@ -1781,13 +1795,29 @@ function handlePreRead(payload, opts = {}) {
       const noPagesOnText = !pagesInfo.present;
 
       if (!validOffset || !validLimit || !noPagesOnText) {
-        const lineCount = countLinesFast(opened.fd, opened.size, fsImpl);
-        deniedLineCount = lineCount;
-        isTextRangeDeny = true;
-        rangeDeniedReason =
-          `[token-governor] ${baseName} is ${opened.size} bytes (${lineCount} lines). ` +
-          `Pass explicit offset and limit (max ${maxLines}-line span, e.g. offset: 1, limit: ${maxLines}) ` +
-          `or narrow target lines with Grep first.`;
+        const stats = inspectLinesAndTail(
+          opened.fd,
+          opened.size,
+          offsetInfo.present && offsetInfo.valid ? offsetInfo.value : 0,
+          fsImpl
+        );
+        const safeSmallTail =
+          noPagesOnText &&
+          offsetInfo.present &&
+          offsetInfo.valid &&
+          offsetInfo.value > 1 &&
+          !limitInfo.present &&
+          stats.exact &&
+          stats.tailLines <= maxLines &&
+          stats.tailBytes <= SAFE_TAIL_MAX_BYTES;
+        if (!safeSmallTail) {
+          deniedLineCount = stats.lineCount;
+          isTextRangeDeny = true;
+          rangeDeniedReason =
+            `[token-governor] ${baseName} is ${opened.size} bytes (${stats.lineCount} lines). ` +
+            `Pass explicit offset and limit (max ${maxLines}-line span, e.g. offset: 1, limit: ${maxLines}) ` +
+            `or narrow target lines with Grep first.`;
+        }
       }
     } else if (pagesInfo.present && !pagesInfo.valid) {
       rangeDeniedReason =

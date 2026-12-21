@@ -1896,17 +1896,17 @@ test('19. Post-read fallback key promotion/rollback, post-compaction PreInvocati
   assert.deepEqual(oversizedOut, {});
 });
 
-test('20. Plugin v0.3.2 metadata, docs SVG pure-ASCII version sync, AGENTS.md < 3 KB routing invariants, and exact 32000/32001 Coordinator byte boundary', t => {
+test('20. Plugin v0.3.3 metadata, docs SVG pure-ASCII version sync, AGENTS.md < 3 KB routing invariants, and exact 32000/32001 Coordinator byte boundary', t => {
   const pluginManifest = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_DIR, 'plugin.json'), 'utf8')
   );
-  assert.equal(pluginManifest.version, '0.3.2');
+  assert.equal(pluginManifest.version, '0.3.3');
   assert.equal(
-    fs.existsSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.3.2.svg')),
+    fs.existsSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.3.3.svg')),
     true,
-    'docs/badges/release-v0.3.2.svg must exist'
+    'docs/badges/release-v0.3.3.svg must exist'
   );
-  for (const staleBadge of ['release-v0.1.2.svg', 'release-v0.2.0.svg', 'release-v0.3.0.svg', 'release-v0.3.1.svg']) {
+  for (const staleBadge of ['release-v0.1.2.svg', 'release-v0.2.0.svg', 'release-v0.3.0.svg', 'release-v0.3.1.svg', 'release-v0.3.2.svg']) {
     assert.equal(
       fs.existsSync(path.join(REPO_ROOT, 'docs', 'badges', staleBadge)),
       false,
@@ -1937,22 +1937,23 @@ test('20. Plugin v0.3.2 metadata, docs SVG pure-ASCII version sync, AGENTS.md < 
     assert.equal(text.includes('0.2.0'), false, `${rel} must not contain stale 0.2.0`);
     assert.equal(text.includes('0.3.0'), false, `${rel} must not contain stale 0.3.0`);
     assert.equal(text.includes('0.3.1'), false, `${rel} must not contain stale 0.3.1`);
+    assert.equal(text.includes('0.3.2'), false, `${rel} must not contain stale 0.3.2`);
   }
   assert.match(
-    fs.readFileSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.3.2.svg'), 'utf8'),
-    /v0\.3\.2/
+    fs.readFileSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.3.3.svg'), 'utf8'),
+    /v0\.3\.3/
   );
   assert.match(
     fs.readFileSync(path.join(REPO_ROOT, 'docs', 'hero-demo.svg'), 'utf8'),
-    /Token Governor 0\.3\.2/
+    /Token Governor 0\.3\.3/
   );
   assert.match(
     fs.readFileSync(path.join(REPO_ROOT, 'docs', 'architecture-flow.svg'), 'utf8'),
-    /v0\.3\.2/
+    /v0\.3\.3/
   );
   assert.match(
     fs.readFileSync(path.join(REPO_ROOT, 'docs', 'screen-4-small-helper-agents.svg'), 'utf8'),
-    /v0\.3\.2/
+    /v0\.3\.3/
   );
   assert.equal(
     pluginManifest.repository,
@@ -2654,4 +2655,133 @@ test('23. Telemetry: opt-out, os.tmpdir() suppression, PII-safe project identity
   }
 
   assert.equal(snapshotHome(), homeBefore, '0 bytes written under the real ~/.gemini telemetry dir');
+});
+
+test('24. Safe small-tail reads (<= 16 KB and <= maxSpan) and unknown-size agent prompt parity', t => {
+  const fx = makeFixture(t);
+  const telDir = path.join(fx.root, 'tel-tail');
+  const nowMs = Date.UTC(2026, 11, 20, 12, 0, 0);
+  const evFile = path.join(telDir, 'events-2026-12.jsonl');
+  const readEvents = () => fs.existsSync(evFile)
+    ? fs.readFileSync(evFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+    : [];
+
+  // 55 KB / 98-line .md file: lines 1..95 ~592 bytes each (> 55 KB), lines 96..98 short (24 bytes <= 16000)
+  const tailMd = path.join(fx.ws, 'notes-98.md');
+  const longRows = [];
+  for (let i = 1; i <= 95; i++) {
+    longRows.push(`# row-${String(i).padStart(2, '0')} ${'a'.repeat(590)}\n`);
+  }
+  const mdLines = [...longRows, 'line-96\n', 'line-97\n', 'line-98\n'];
+  fs.writeFileSync(tailMd, mdLines.join(''), 'utf8');
+  assert.equal(mdLines.length, 98);
+  assert.equal(fs.statSync(tailMd).size > 55 * 1024, true);
+
+  // > 32 KB file with 700 short lines in tail (1400 bytes <= 16000, but 700 > Coordinator maxSpan=600)
+  const coord700File = path.join(fx.ws, 'tail-700.txt');
+  fs.writeFileSync(coord700File, `header-${'h'.repeat(33000)}\n` + 'x\n'.repeat(700), 'utf8');
+  assert.equal(fs.statSync(coord700File).size > 32000, true);
+
+  // > 36 KB file with 850 short lines in tail (1700 bytes <= 16000, but 850 > Subagent maxSpan=800)
+  const sub850File = path.join(fx.ws, 'tail-850.txt');
+  fs.writeFileSync(sub850File, `header-${'h'.repeat(37000)}\n` + 'x\n'.repeat(850), 'utf8');
+  assert.equal(fs.statSync(sub850File).size > 36000, true);
+
+  const prevTel = process.env.TOKEN_GOVERNOR_TELEMETRY;
+  try {
+    delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+    const deps = { telemetryDir: telDir, nowMs };
+
+    // Coordinator & Subagent: StartLine 96 (no EndLine) allowed -> PostToolUse -> repeat StartLine 96 hits deny_dup
+    for (const mode of [
+      { label: 'coordinator', convId: 'conv-tail-coord', transcriptPath: fx.coordTranscript },
+      { label: 'subagent', convId: 'conv-tail-sub', transcriptPath: fx.subTranscript },
+    ]) {
+      const base = {
+        conversationId: mode.convId,
+        workspacePaths: [fx.ws],
+        transcriptPath: mode.transcriptPath,
+        artifactDirectoryPath: fx.artDir,
+      };
+      const first = tg.runHook(
+        ['--pre-read'],
+        { ...base, stepIdx: 1, toolCall: { id: `${mode.label}_t1`, name: 'read_file', args: { Path: tailMd, StartLine: 96 } } },
+        deps
+      );
+      assertValidPreToolOutput(first);
+      assert.equal(first.decision, 'allow', `${mode.label} StartLine 96 small tail allowed`);
+
+      assertValidPostToolOutput(
+        tg.runHook(
+          ['--post-read'],
+          { ...base, stepIdx: 1, error: '', toolCall: { id: `${mode.label}_t1`, name: 'read_file', args: { Path: tailMd, StartLine: 96 } } },
+          deps
+        )
+      );
+
+      const repeat = tg.runHook(
+        ['--pre-read'],
+        { ...base, stepIdx: 2, toolCall: { id: `${mode.label}_t2`, name: 'read_file', args: { Path: tailMd, StartLine: 96 } } },
+        deps
+      );
+      assertValidPreToolOutput(repeat);
+      assert.equal(repeat.decision, 'deny', `${mode.label} repeat StartLine 96 hits deny_dup`);
+      assert.match(repeat.reason, /Identical content/);
+
+      // Past-EOF StartLine 200 (no EndLine) allowed
+      const pastEof = tg.runHook(
+        ['--pre-read'],
+        { ...base, stepIdx: 3, toolCall: { id: `${mode.label}_eof`, name: 'read_file', args: { Path: tailMd, StartLine: 200 } } },
+        deps
+      );
+      assertValidPreToolOutput(pastEof);
+      assert.equal(pastEof.decision, 'allow', `${mode.label} past-EOF StartLine 200 allowed`);
+    }
+
+    const dupEvs = readEvents().filter(e => e.ev === 'deny_dup');
+    assert.equal(dupEvs.length, 2, 'deny_dup telemetry emitted for coordinator and subagent');
+    assert.deepEqual(dupEvs.map(e => e.sub), [0, 1]);
+
+    // Denied cases
+    const coordDenyBase = {
+      conversationId: 'conv-tail-deny-c',
+      workspacePaths: [fx.ws],
+      transcriptPath: fx.coordTranscript,
+      artifactDirectoryPath: fx.artDir,
+    };
+    const deniedCases = [
+      { label: 'StartLine 2 > 16 KB tail', args: { Path: tailMd, StartLine: 2 }, tr: fx.coordTranscript, conv: 'conv-tail-d1' },
+      { label: 'StartLine 1 unbounded', args: { Path: tailMd, StartLine: 1 }, tr: fx.coordTranscript, conv: 'conv-tail-d2' },
+      { label: 'EndLine 0 invalid', args: { Path: tailMd, StartLine: 96, EndLine: 0 }, tr: fx.coordTranscript, conv: 'conv-tail-d3' },
+      { label: 'EndLine < StartLine (96..95)', args: { Path: tailMd, StartLine: 96, EndLine: 95 }, tr: fx.coordTranscript, conv: 'conv-tail-d4' },
+      { label: 'Coordinator 700-line tail > maxSpan 600', args: { Path: coord700File, StartLine: 2 }, tr: fx.coordTranscript, conv: 'conv-tail-d5' },
+      { label: 'Subagent 850-line tail > maxSpan 800', args: { Path: sub850File, StartLine: 2 }, tr: fx.subTranscript, conv: 'conv-tail-d6' },
+      { label: 'StartLine 96 with ByteOffset -1', args: { Path: tailMd, StartLine: 96, ByteOffset: -1 }, tr: fx.coordTranscript, conv: 'conv-tail-d7' },
+    ];
+    for (const [idx, dc] of deniedCases.entries()) {
+      const out = tg.runHook(
+        ['--pre-read'],
+        {
+          ...coordDenyBase,
+          conversationId: dc.conv,
+          transcriptPath: dc.tr,
+          stepIdx: idx + 1,
+          toolCall: { id: `deny_${idx}`, name: 'read_file', args: dc.args },
+        },
+        deps
+      );
+      assertValidPreToolOutput(out);
+      assert.equal(out.decision, 'deny', `Expected deny for: ${dc.label}`);
+      assert.match(out.reason, /Pass both StartLine and EndLine/);
+    }
+
+    // Agent prompt parity: unknown-size guidance in both Antigravity agent prompts
+    for (const rel of ['agents/lean-worker.md', 'agents/lean-auditor.md']) {
+      const promptText = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
+      assert.match(promptText, /or of unknown size/, `Expected unknown-size guidance in ${rel}`);
+    }
+  } finally {
+    if (prevTel === undefined) delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+    else process.env.TOKEN_GOVERNOR_TELEMETRY = prevTel;
+  }
 });

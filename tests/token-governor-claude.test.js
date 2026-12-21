@@ -2051,7 +2051,7 @@ test('19. 512-entry cap, corrupt state JSON recovery, > 5 MB text/binary handlin
   assert.deepEqual(runCliSync('--pre-read', over2Mb), {});
 });
 
-test('20. Lockstep v0.3.2 marketplace, Claude plugin manifest, hooks.json, and agent frontmatter invariants', () => {
+test('20. Lockstep v0.3.3 marketplace, Claude plugin manifest, hooks.json, and agent frontmatter invariants', () => {
   const marketplace = JSON.parse(
     fs.readFileSync(path.join(REPO_ROOT, '.claude-plugin', 'marketplace.json'), 'utf8')
   );
@@ -2068,10 +2068,10 @@ test('20. Lockstep v0.3.2 marketplace, Claude plugin manifest, hooks.json, and a
   assert.equal(marketplace.plugins.length, 1);
   assert.equal(marketplace.plugins[0].name, 'token-governor');
   assert.equal(marketplace.plugins[0].source, './plugins/token-governor-claude');
-  assert.equal(marketplace.plugins[0].version, '0.3.2');
+  assert.equal(marketplace.plugins[0].version, '0.3.3');
   assert.equal(claudePlugin.name, 'token-governor');
-  assert.equal(claudePlugin.version, '0.3.2');
-  assert.equal(agyPlugin.version, '0.3.2');
+  assert.equal(claudePlugin.version, '0.3.3');
+  assert.equal(agyPlugin.version, '0.3.3');
 
   const hooksObj = JSON.parse(
     fs.readFileSync(path.join(CLAUDE_PLUGIN_DIR, 'hooks', 'hooks.json'), 'utf8')
@@ -2435,8 +2435,8 @@ test('22. PreCompact -> compact_boundary single-reset adoption (D1) and 256 KB b
   assert.equal(d2State.lastCompactMarker, 'uuid:cb-split-uuid-777');
 });
 
-test('23. install.ps1 Claude CLI stderr separation and SVG / badge v0.3.2 synchronization', t => {
-  // Verify obsolete release-v0.1.2.svg, release-v0.2.0.svg, release-v0.3.0.svg, and release-v0.3.1.svg are removed and hero-demo.svg + screen-4-small-helper-agents.svg use 0.3.2
+test('23. install.ps1 Claude CLI stderr separation and SVG / badge v0.3.3 synchronization', t => {
+  // Verify obsolete release-v0.1.2.svg, release-v0.2.0.svg, release-v0.3.0.svg, release-v0.3.1.svg, and release-v0.3.2.svg are removed and hero-demo.svg + screen-4-small-helper-agents.svg use 0.3.3
   assert.equal(
     fs.existsSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.1.2.svg')),
     false,
@@ -2459,8 +2459,13 @@ test('23. install.ps1 Claude CLI stderr separation and SVG / badge v0.3.2 synchr
   );
   assert.equal(
     fs.existsSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.3.2.svg')),
+    false,
+    'Obsolete docs/badges/release-v0.3.2.svg must be removed'
+  );
+  assert.equal(
+    fs.existsSync(path.join(REPO_ROOT, 'docs', 'badges', 'release-v0.3.3.svg')),
     true,
-    'docs/badges/release-v0.3.2.svg must exist'
+    'docs/badges/release-v0.3.3.svg must exist'
   );
 
   const heroSvg = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'hero-demo.svg'), 'utf8');
@@ -2468,8 +2473,9 @@ test('23. install.ps1 Claude CLI stderr separation and SVG / badge v0.3.2 synchr
   assert.equal(heroSvg.includes('0.2.0'), false, 'hero-demo.svg must not reference 0.2.0');
   assert.equal(heroSvg.includes('0.3.0'), false, 'hero-demo.svg must not reference 0.3.0');
   assert.equal(heroSvg.includes('0.3.1'), false, 'hero-demo.svg must not reference 0.3.1');
-  assert.match(heroSvg, /token-governor 0\.3\.2/);
-  assert.match(heroSvg, /Token Governor 0\.3\.2/);
+  assert.equal(heroSvg.includes('0.3.2'), false, 'hero-demo.svg must not reference 0.3.2');
+  assert.match(heroSvg, /token-governor 0\.3\.3/);
+  assert.match(heroSvg, /Token Governor 0\.3\.3/);
 
   const pwshCheck = spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], {
     encoding: 'utf8',
@@ -4947,4 +4953,133 @@ test('35. makeClaudeConvId strips leading agent- (parity with savings-engine) an
   const traversal = [repoDir, '.claude', 'worktrees', 'feat-x', '..', '..', '..', '..', 'plain-trav'].join(sep);
   assert.equal(tgc.normalizeClaudeWorkspace(traversal), path.resolve(plainDir), '.. resolved before worktree strip');
   assert.notEqual(tgc.normalizeClaudeWorkspace(traversal), path.resolve(repoDir));
+});
+
+test('36. Safe small-tail reads (<= 16 KB and <= maxLines) and unknown-size prompt parity', t => {
+  const fx = makeFixture(t);
+  const telDir = path.join(fx.root, 'tel-tail-claude');
+  const nowMs = Date.UTC(2026, 11, 20, 12, 30, 0);
+  const evFile = path.join(telDir, 'events-2026-12.jsonl');
+  const readEvents = () => fs.existsSync(evFile)
+    ? fs.readFileSync(evFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+    : [];
+
+  // 55 KB / 98-line .md file: lines 1..95 ~592 bytes each (> 55 KB), lines 96..98 short (24 bytes <= 16000)
+  const tailMd = path.join(fx.ws, 'notes-98.md');
+  const longRows = [];
+  for (let i = 1; i <= 95; i++) {
+    longRows.push(`# row-${String(i).padStart(2, '0')} ${'a'.repeat(590)}\n`);
+  }
+  const mdLines = [...longRows, 'line-96\n', 'line-97\n', 'line-98\n'];
+  fs.writeFileSync(tailMd, mdLines.join(''), 'utf8');
+  assert.equal(mdLines.length, 98);
+  assert.equal(fs.statSync(tailMd).size > 55 * 1024, true);
+
+  // > 32 KB file with 700 short lines in tail (1400 bytes <= 16000, but 700 > Coordinator maxLines=600)
+  const coord700File = path.join(fx.ws, 'tail-700.txt');
+  fs.writeFileSync(coord700File, `header-${'h'.repeat(33000)}\n` + 'x\n'.repeat(700), 'utf8');
+  assert.equal(fs.statSync(coord700File).size > 32000, true);
+
+  // > 36 KB file with 850 short lines in tail (1700 bytes <= 16000, but 850 > Subagent maxLines=800)
+  const sub850File = path.join(fx.ws, 'tail-850.txt');
+  fs.writeFileSync(sub850File, `header-${'h'.repeat(37000)}\n` + 'x\n'.repeat(850), 'utf8');
+  assert.equal(fs.statSync(sub850File).size > 36000, true);
+
+  const subTranscript = path.join(fx.transcriptDir, 'agent-tail-w1.jsonl');
+  fs.writeFileSync(
+    subTranscript,
+    JSON.stringify({ type: 'assistant', isSidechain: true, agentId: 'tail-w1', message: { id: 'sub_t1', usage: { input_tokens: 1000 } } }) + '\n',
+    'utf8'
+  );
+
+  const prevTel = process.env.TOKEN_GOVERNOR_TELEMETRY;
+  try {
+    delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+    const baseOpts = { stateDir: fx.customStateDir, telemetryDir: telDir, nowMs };
+
+    // Coordinator & Subagent: offset 96 (no limit) -> {} -> PostToolUse -> repeat offset 96 hits deny_dup
+    for (const mode of [
+      { label: 'coordinator', sessionId: 'sess-tail-coord', extra: {} },
+      { label: 'subagent', sessionId: 'sess-tail-sub', extra: { agent_id: 'tail-w1', agent_transcript_path: subTranscript } },
+    ]) {
+      const base = {
+        session_id: mode.sessionId,
+        transcript_path: fx.transcriptPath,
+        cwd: fx.ws,
+        tool_name: 'Read',
+        ...mode.extra,
+      };
+      const first = tgc.runHook(
+        ['--pre-read'],
+        { ...base, tool_use_id: `tu_${mode.label}_1`, tool_input: { file_path: tailMd, offset: 96 } },
+        baseOpts
+      );
+      assertPassThrough(first, `${mode.label} offset 96 small tail allowed`);
+
+      const postOut = tgc.runHook(
+        ['--post-read'],
+        { ...base, tool_use_id: `tu_${mode.label}_1`, tool_input: { file_path: tailMd, offset: 96 }, tool_response: { content: 'line-96\nline-97\nline-98\n' } },
+        baseOpts
+      );
+      assertPassThrough(postOut, `${mode.label} post-read clean`);
+
+      const repeat = tgc.runHook(
+        ['--pre-read'],
+        { ...base, tool_use_id: `tu_${mode.label}_2`, tool_input: { file_path: tailMd, offset: 96 } },
+        baseOpts
+      );
+      assertPreReadDeny(repeat, `${mode.label} repeat offset 96 hits deny_dup`);
+      assert.match(repeat.hookSpecificOutput.permissionDecisionReason, /Identical content/);
+
+      // Past-EOF offset 200 (no limit) allowed
+      const pastEof = tgc.runHook(
+        ['--pre-read'],
+        { ...base, tool_use_id: `tu_${mode.label}_eof`, tool_input: { file_path: tailMd, offset: 200 } },
+        baseOpts
+      );
+      assertPassThrough(pastEof, `${mode.label} past-EOF offset 200 allowed`);
+    }
+
+    const dupEvs = readEvents().filter(e => e.ev === 'deny_dup');
+    assert.equal(dupEvs.length, 2, 'deny_dup telemetry emitted for coordinator and subagent');
+    assert.deepEqual(dupEvs.map(e => e.sub), [0, 1]);
+
+    // Denied cases
+    const deniedCases = [
+      { label: 'offset 2 > 16 KB tail', input: { file_path: tailMd, offset: 2 }, sess: 'sess-tail-d1' },
+      { label: 'offset 1 unbounded', input: { file_path: tailMd, offset: 1 }, sess: 'sess-tail-d2' },
+      { label: 'limit 0 invalid', input: { file_path: tailMd, offset: 96, limit: 0 }, sess: 'sess-tail-d3' },
+      { label: 'Coordinator limit 601 > maxLines 600', input: { file_path: tailMd, offset: 1, limit: 601 }, sess: 'sess-tail-d4' },
+      { label: 'pages "1" with offset 96', input: { file_path: tailMd, offset: 96, pages: '1' }, sess: 'sess-tail-d5' },
+      { label: 'Coordinator 700-line tail > maxLines 600', input: { file_path: coord700File, offset: 2 }, sess: 'sess-tail-d6' },
+      { label: 'Subagent 850-line tail > maxLines 800', input: { file_path: sub850File, offset: 2 }, sess: 'sess-tail-d7', extra: { agent_id: 'tail-w1', agent_transcript_path: subTranscript } },
+    ];
+    for (const [idx, dc] of deniedCases.entries()) {
+      const out = tgc.runHook(
+        ['--pre-read'],
+        {
+          session_id: dc.sess,
+          transcript_path: fx.transcriptPath,
+          cwd: fx.ws,
+          tool_name: 'Read',
+          tool_use_id: `tu_deny_${idx}`,
+          tool_input: dc.input,
+          ...(dc.extra || {}),
+        },
+        baseOpts
+      );
+      assertPreReadDeny(out, `Expected deny for: ${dc.label}`);
+      assert.match(out.hookSpecificOutput.permissionDecisionReason, /Pass explicit offset and limit/);
+    }
+
+    // Prompt parity: SESSION_START_CONTEXT and both Claude Code agent prompts mention unknown size
+    assert.match(tgc.SESSION_START_CONTEXT, /or of unknown size/);
+    for (const rel of ['agents/lean-worker.md', 'agents/lean-auditor.md']) {
+      const promptText = fs.readFileSync(path.join(CLAUDE_PLUGIN_DIR, rel), 'utf8');
+      assert.match(promptText, /or of unknown size/, `Expected unknown-size guidance in ${rel}`);
+    }
+  } finally {
+    if (prevTel === undefined) delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+    else process.env.TOKEN_GOVERNOR_TELEMETRY = prevTel;
+  }
 });
