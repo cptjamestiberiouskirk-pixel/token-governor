@@ -21,6 +21,11 @@ const MIN_SETTLED_PLANNER_CALLS = 3;
 
 const COORD_MAX_BYTES = 32000;
 const COORD_MAX_SPAN = 600;
+const COORD_WARN_BYTES = 16000;
+const COORD_WARN_SPAN = 300;
+const COORD_PRE_FIREWALL_TOKENS = 115000;
+const COORD_PRE_FIREWALL_BYTES = 8000;
+const COORD_PRE_FIREWALL_SPAN = 150;
 const SUBAGENT_MAX_BYTES = 36000;
 const SUBAGENT_MAX_SPAN = 800;
 const SAFE_TAIL_MAX_BYTES = 16000;
@@ -29,6 +34,40 @@ const COORD_SOFT_TOKENS = 80000;
 const COORD_HARD_TOKENS = 135000;
 const SUBAGENT_HARD_TOKENS = 135000;
 const BUCKET_RESET_TOKENS = 65000;
+
+function resolveReadLimits(isSubagent, ctxTokens) {
+  if (isSubagent) {
+    return {
+      maxBytes: SUBAGENT_MAX_BYTES,
+      maxSpan: SUBAGENT_MAX_SPAN,
+      safeTailMaxBytes: SAFE_TAIL_MAX_BYTES,
+      adaptiveBand: '',
+    };
+  }
+  const tokens = typeof ctxTokens === 'number' && Number.isFinite(ctxTokens) ? ctxTokens : 0;
+  if (tokens >= COORD_PRE_FIREWALL_TOKENS) {
+    return {
+      maxBytes: COORD_PRE_FIREWALL_BYTES,
+      maxSpan: COORD_PRE_FIREWALL_SPAN,
+      safeTailMaxBytes: COORD_PRE_FIREWALL_BYTES,
+      adaptiveBand: '115k',
+    };
+  }
+  if (tokens >= COORD_SOFT_TOKENS) {
+    return {
+      maxBytes: COORD_WARN_BYTES,
+      maxSpan: COORD_WARN_SPAN,
+      safeTailMaxBytes: COORD_WARN_BYTES,
+      adaptiveBand: '80k',
+    };
+  }
+  return {
+    maxBytes: COORD_MAX_BYTES,
+    maxSpan: COORD_MAX_SPAN,
+    safeTailMaxBytes: SAFE_TAIL_MAX_BYTES,
+    adaptiveBand: '',
+  };
+}
 
 const TAIL_SIZES = [256 * 1024, 1024 * 1024];
 const MAX_EXTRA_TOKENS = 25000;
@@ -817,7 +856,7 @@ function sanitizeState(raw) {
 
   const buckets = {};
   if (isObj(raw.buckets)) {
-    for (const k of ['coord_80k', 'coord_135k', 'worker_135k']) {
+    for (const k of ['coord_80k', 'coord_115k', 'coord_135k', 'worker_135k']) {
       if (raw.buckets[k] === true) buckets[k] = true;
     }
   }
@@ -1412,16 +1451,15 @@ function handlePreRead(payload, deps = {}) {
     const byteOff = parseOptInt(args.ByteOffset);
 
     const isSubagent = detectIsSubagent(payload.transcriptPath, fsImpl, platform);
-    const maxBytes = isSubagent ? SUBAGENT_MAX_BYTES : COORD_MAX_BYTES;
-    const maxSpan = isSubagent ? SUBAGENT_MAX_SPAN : COORD_MAX_SPAN;
+    const stateInfo = resolveStateInfo(payload, fsImpl, platform);
+    const tail = payload.transcriptPath ? scanTranscriptTail(payload.transcriptPath, fsImpl, platform) : null;
+    const newestCompact = tail ? tail.newestCompactionStepIdx : -1;
+    const ctxTokens = tail && tail.hasPlannerCall ? tail.tokens : 0;
+    const { maxBytes, maxSpan, safeTailMaxBytes, adaptiveBand } = resolveReadLimits(isSubagent, ctxTokens);
 
     const isBinary =
       isBinaryExtension(target.absPath, platform) ||
       hasNulByteInHead(opened.fd, opened.size, fsImpl);
-
-    const stateInfo = resolveStateInfo(payload, fsImpl, platform);
-    const tail = stateInfo ? scanTranscriptTail(payload.transcriptPath, fsImpl, platform) : null;
-    const newestCompact = tail ? tail.newestCompactionStepIdx : -1;
 
     const canHash = Boolean(stateInfo) && opened.size <= MAX_HASH_BYTES;
     const sha256 = canHash ? hashFdSha256(opened.fd, opened.size, fsImpl) : '';
@@ -1476,13 +1514,16 @@ function handlePreRead(payload, deps = {}) {
           byteOffValid &&
           stats.exact &&
           stats.tailLines <= maxSpan &&
-          stats.tailBytes <= SAFE_TAIL_MAX_BYTES;
+          stats.tailBytes <= safeTailMaxBytes;
         if (!safeSmallTail) {
           deniedLineCount = stats.lineCount;
+          const adaptiveGuidance = adaptiveBand
+            ? `for targeted sections (main-session context is >= ${adaptiveBand === '115k' ? '115K' : '80K'}; tightened to ${Math.round(maxBytes / 1000)} KB / ${maxSpan} lines to avoid crossing the 135K firewall; run /compact or delegate to lean-auditor / lean-worker).`
+            : `for targeted sections, run a scratch search script, or delegate full-file analysis to lean-auditor / lean-worker.`;
           rangeDeniedReason =
             `${baseName} is ${opened.size} bytes (${stats.lineCount} lines). ` +
             `Pass both StartLine and EndLine (max ${maxSpan}-line span, e.g. StartLine: 1, EndLine: ${maxSpan}) ` +
-            `for targeted sections, run a scratch search script, or delegate full-file analysis to lean-auditor / lean-worker.`;
+            adaptiveGuidance;
         }
       }
     }
@@ -1835,34 +1876,55 @@ function handlePreInvocation(payload, deps = {}) {
         shouldSave = true;
       }
 
-      let message = '';
+      let outPayload = null;
       if (!isSubagent) {
         if (tokens >= COORD_HARD_TOKENS) {
           if (!state.buckets.coord_135k) {
             state.buckets.coord_80k = true;
+            state.buckets.coord_115k = true;
             state.buckets.coord_135k = true;
             shouldSave = true;
             firedBucket = 'firewall_135k';
-            message =
-              `[token-governor] Context is at ~${Math.round(tokens / 1000)}K tokens ` +
-              `(hard orchestrator threshold: 135K). Act strictly as an orchestrator: ` +
-              `delegate all remaining multi-file reads, large code or doc edits, and review passes ` +
-              `to fresh lean-worker or lean-auditor subagents (max 2 concurrent heavy workers), ` +
-              `do not re-read files once a subagent returns tool-verified file:line evidence, ` +
-              `and save a Trailmark checkpoint at milestone completion if Trailmark is set up for this repo.`;
+            outPayload = {
+              kind: 'system_message',
+              text:
+                `[token-governor] Context is at ~${Math.round(tokens / 1000)}K tokens ` +
+                `(hard orchestrator threshold: 135K). Act strictly as an orchestrator: ` +
+                `delegate all remaining multi-file reads, large code or doc edits, and review passes ` +
+                `to fresh lean-worker or lean-auditor subagents (max 2 concurrent heavy workers), ` +
+                `do not re-read files once a subagent returns tool-verified file:line evidence, ` +
+                `and save a Trailmark checkpoint at milestone completion if Trailmark is set up for this repo.`,
+            };
+          }
+        } else if (tokens >= COORD_PRE_FIREWALL_TOKENS) {
+          if (!state.buckets.coord_115k) {
+            state.buckets.coord_80k = true;
+            state.buckets.coord_115k = true;
+            shouldSave = true;
+            firedBucket = 'firewall_115k';
+            outPayload = {
+              kind: 'user_markdown',
+              text:
+                '**[token-governor]** Context is at ~' + Math.round(tokens / 1000) +
+                'K tokens (approaching the 135K firewall ceiling). Run `/compact` or start a fresh chat tab to avoid high context-replay cost; main-session reads are now tightened to 8 KB / 150 lines.',
+            };
           }
         } else if (tokens >= COORD_SOFT_TOKENS) {
           if (!state.buckets.coord_80k) {
             state.buckets.coord_80k = true;
             shouldSave = true;
             firedBucket = 'firewall_80k';
-            message =
-              `[token-governor] Context is at ~${Math.round(tokens / 1000)}K tokens ` +
-              `(delegation threshold: 80K). Since Coordinator context is >= 60K, keep only targeted ` +
-              `spot-checks inline via bounded StartLine/EndLine reads (<= 600 lines) or consolidated scratch/ scripts, ` +
-              `delegate multi-file, >= 45K-token, or multi-stage work to lean-worker, lean-auditor, ` +
-              `or run_workflow (max 2 concurrent heavy workers), and do not re-read files once a subagent ` +
-              `returns tool-verified file:line evidence.`;
+            outPayload = {
+              kind: 'system_message',
+              text:
+                `[token-governor] Context is at ~${Math.round(tokens / 1000)}K tokens ` +
+                `(delegation threshold: 80K). Main-session reads are now tightened to 16 KB / 300 lines ` +
+                `(further tightening to 8 KB / 150 lines at 115K): keep only targeted spot-checks inline ` +
+                `via bounded StartLine/EndLine reads (<= 300 lines) or consolidated scratch/ scripts, ` +
+                `delegate multi-file, >= 45K-token, or multi-stage work to lean-worker, lean-auditor, ` +
+                `or run_workflow (max 2 concurrent heavy workers), and do not re-read files once a subagent ` +
+                `returns tool-verified file:line evidence.`,
+            };
           }
         }
       } else if (tokens >= SUBAGENT_HARD_TOKENS) {
@@ -1870,21 +1932,24 @@ function handlePreInvocation(payload, deps = {}) {
           state.buckets.worker_135k = true;
           shouldSave = true;
           firedBucket = 'worker_135k';
-          message =
-            `[token-governor] Subagent context is at ~${Math.round(tokens / 1000)}K tokens ` +
-            `(stage-split threshold: 135K). Complete your current check without reading additional ` +
-            `full files and return a compact, evidence-backed report (<= 650 tokens) via send_message ` +
-            `so follow-up work can use a fresh worker.`;
+          outPayload = {
+            kind: 'system_message',
+            text:
+              `[token-governor] Subagent context is at ~${Math.round(tokens / 1000)}K tokens ` +
+              `(stage-split threshold: 135K). Complete your current check without reading additional ` +
+              `full files and return a compact, evidence-backed report (<= 650 tokens) via send_message ` +
+              `so follow-up work can use a fresh worker.`,
+          };
         }
       }
 
-      return { shouldSave, output: message };
+      return { shouldSave, output: outPayload };
     },
     fsImpl
   );
 
   // Strict Write-Before-Inject safety: never inject if state persistence failed.
-  if (!lockRes.saved || !lockRes.output) {
+  if (!lockRes.saved || !lockRes.output || !lockRes.output.text) {
     return {};
   }
 
@@ -1899,11 +1964,27 @@ function handlePreInvocation(payload, deps = {}) {
     }
   }
 
+  if (lockRes.output.kind === 'user_markdown') {
+    return {
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: '',
+            metadata: {
+              user_markdown: lockRes.output.text,
+            },
+          },
+        },
+      ],
+      terminationBehavior: '',
+    };
+  }
+
   return {
     injectSteps: [
       {
         systemMessage: {
-          systemMessage: lockRes.output,
+          systemMessage: lockRes.output.text,
         },
       },
     ],

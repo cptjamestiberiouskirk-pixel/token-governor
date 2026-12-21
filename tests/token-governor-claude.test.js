@@ -5083,3 +5083,204 @@ test('36. Safe small-tail reads (<= 16 KB and <= maxLines) and unknown-size prom
     else process.env.TOKEN_GOVERNOR_TELEMETRY = prevTel;
   }
 });
+
+test('37. Adaptive 80K/115K read tightening, 115K UserPromptSubmit pre-firewall notice, subagent exemption, and resets', t => {
+  const fx = makeFixture(t);
+  const telDir = path.join(fx.root, 'tel-adaptive-claude');
+  const nowMs = Date.UTC(2026, 11, 21, 1, 30, 0);
+  const evFile = path.join(telDir, 'events-2026-12.jsonl');
+  const readEvents = () => fs.existsSync(evFile)
+    ? fs.readFileSync(evFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+    : [];
+
+  const file7k = path.join(fx.ws, 'f7k.js');
+  const file9k = path.join(fx.ws, 'f9k.js');
+  const file15k = path.join(fx.ws, 'f15k.js');
+  const file17k = path.join(fx.ws, 'f17k.js');
+  const file34k = path.join(fx.ws, 'f34k.js');
+  fs.writeFileSync(file7k, buildLinesText(7500).content, 'utf8');
+  fs.writeFileSync(file9k, buildLinesText(9000).content, 'utf8');
+  fs.writeFileSync(file15k, buildLinesText(15500).content, 'utf8');
+  fs.writeFileSync(file17k, buildLinesText(17000).content, 'utf8');
+  fs.writeFileSync(file34k, buildLinesText(34000).content, 'utf8');
+
+  const tail15k = path.join(fx.ws, 'tail-15k.md');
+  const tail17k = path.join(fx.ws, 'tail-17k.md');
+  const padHead = Array.from({ length: 95 }, (_, i) => `# h-${i} ${'h'.repeat(550)}\n`).join('');
+  fs.writeFileSync(tail15k, padHead + 't'.repeat(14999) + '\nline97\n', 'utf8');
+  fs.writeFileSync(tail17k, padHead + 't'.repeat(16999) + '\nline97\n', 'utf8');
+
+  const tr = path.join(fx.transcriptDir, 'sess-adapt.jsonl');
+  const appendUsage = (id, inputTokens, extra = {}) => {
+    fs.appendFileSync(
+      tr,
+      JSON.stringify({
+        type: 'assistant',
+        isSidechain: false,
+        ...extra,
+        message: { id, usage: { input_tokens: inputTokens, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 } },
+      }) + '\n',
+      'utf8'
+    );
+  };
+  fs.writeFileSync(tr, '', 'utf8');
+  appendUsage('m_85k', 85000);
+
+  const subTr = path.join(fx.transcriptDir, 'agent-adapt-sub.jsonl');
+  fs.writeFileSync(
+    subTr,
+    JSON.stringify({
+      type: 'assistant',
+      isSidechain: true,
+      agentId: 'adapt-sub',
+      message: { id: 'sub_120k', usage: { input_tokens: 120000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 } },
+    }) + '\n',
+    'utf8'
+  );
+
+  const prevTel = process.env.TOKEN_GOVERNOR_TELEMETRY;
+  try {
+    delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+    const baseOpts = { stateDir: fx.customStateDir, telemetryDir: telDir, nowMs };
+    const coordBase = { session_id: 'sess-adapt', cwd: fx.ws, transcript_path: tr, tool_name: 'Read' };
+
+    // 1. 80K band: 17 KB denied with max 300-line span, <= 16 KB allowed, 15 KB tail allowed, 17 KB tail denied
+    const d17 = tgc.runHook(['--pre-read'], { ...coordBase, tool_use_id: 'tu_17', tool_input: { file_path: file17k } }, baseOpts);
+    assertPreReadDeny(d17);
+    assert.match(d17.hookSpecificOutput.permissionDecisionReason, /max 300-line span, e\.g\. offset: 1, limit: 300/);
+    assert.match(d17.hookSpecificOutput.permissionDecisionReason, />= 80K/);
+
+    assertPassThrough(tgc.runHook(['--pre-read'], { ...coordBase, tool_use_id: 'tu_15', tool_input: { file_path: file15k } }, baseOpts));
+    assertPassThrough(tgc.runHook(['--pre-read'], { ...coordBase, tool_use_id: 'tu_t15', tool_input: { file_path: tail15k, offset: 96 } }, baseOpts));
+
+    const dt17 = tgc.runHook(['--pre-read'], { ...coordBase, tool_use_id: 'tu_t17', tool_input: { file_path: tail17k, offset: 96 } }, baseOpts);
+    assertPreReadDeny(dt17);
+    assert.match(dt17.hookSpecificOutput.permissionDecisionReason, /max 300-line span/);
+
+    // 2. 115K band: 9 KB denied with max 150-line span, <= 8 KB allowed, UserPromptSubmit fires firewall_115k once
+    appendUsage('m_118k', 118000);
+    const d9 = tgc.runHook(['--pre-read'], { ...coordBase, tool_use_id: 'tu_9', tool_input: { file_path: file9k } }, baseOpts);
+    assertPreReadDeny(d9);
+    assert.match(d9.hookSpecificOutput.permissionDecisionReason, /max 150-line span, e\.g\. offset: 1, limit: 150/);
+    assert.match(d9.hookSpecificOutput.permissionDecisionReason, />= 115K/);
+
+    assertPassThrough(tgc.runHook(['--pre-read'], { ...coordBase, tool_use_id: 'tu_7', tool_input: { file_path: file7k } }, baseOpts));
+
+    const prompt115 = tgc.runHook(['--user-prompt'], { session_id: 'sess-adapt', cwd: fx.ws, transcript_path: tr }, baseOpts);
+    assertUserPromptNotice(prompt115);
+    assert.match(prompt115.hookSpecificOutput.additionalContext, /pre-firewall threshold: 115K/);
+    assertPassThrough(tgc.runHook(['--user-prompt'], { session_id: 'sess-adapt', cwd: fx.ws, transcript_path: tr }, baseOpts));
+
+    const fw115 = readEvents().filter(e => e.ev === 'firewall_115k');
+    assert.equal(fw115.length, 1);
+    assert.equal(fw115[0].ctxTokens, 118000);
+    assert.equal(fw115[0].sub, 0);
+
+    const stateInfo = tgc.resolveStateInfo({ session_id: 'sess-adapt', transcript_path: tr }, baseOpts);
+    const st115 = JSON.parse(fs.readFileSync(stateInfo.statePath, 'utf8'));
+    assert.equal(st115.buckets.coord_80k, true);
+    assert.equal(st115.buckets.coord_115k, true);
+    assert.equal(st115.buckets.coord_135k, undefined);
+
+    // Write-Before-Inject: lock failure suppresses UserPromptSubmit injection and telemetry
+    const lockFailTel = path.join(fx.root, 'tel-lock-fail-115');
+    const lockFailFs = {
+      ...fs,
+      openSync(p, ...rest) {
+        if (String(p).endsWith('.lock')) {
+          const e = new Error('EIO');
+          e.code = 'EIO';
+          throw e;
+        }
+        return fs.openSync(p, ...rest);
+      },
+    };
+    const wbiOut = tgc.runHook(
+      ['--user-prompt'],
+      { session_id: 'sess-wbi-115', cwd: fx.ws, transcript_path: tr },
+      { stateDir: path.join(fx.root, 'state-wbi-115'), telemetryDir: lockFailTel, nowMs, fs: lockFailFs }
+    );
+    assertPassThrough(wbiOut);
+    assert.equal(fs.existsSync(path.join(lockFailTel, 'events-2026-12.jsonl')), false);
+
+    // 3. Subagent unaffected (36 KB / 800 lines) even at 120K
+    assertPassThrough(
+      tgc.runHook(
+        ['--pre-read'],
+        {
+          session_id: 'sess-adapt',
+          agent_id: 'adapt-sub',
+          agent_transcript_path: subTr,
+          cwd: fx.ws,
+          transcript_path: tr,
+          tool_name: 'Read',
+          tool_use_id: 'tu_sub34',
+          tool_input: { file_path: file34k },
+        },
+        baseOpts
+      )
+    );
+
+    // 4. Compaction boundary resets back to 32 KB / 600 lines
+    fs.appendFileSync(
+      tr,
+      JSON.stringify({ type: 'system', subtype: 'compact_boundary', uuid: 'cmp-adapt-1', timestamp: '2026-12-21T01:31:00Z' }) + '\n' +
+        JSON.stringify({ type: 'user', isCompactSummary: true, uuid: 'cmp-adapt-sum-1', timestamp: '2026-12-21T01:31:01Z' }) + '\n',
+      'utf8'
+    );
+    const afterCmp = tgc.runHook(['--pre-read'], { ...coordBase, tool_use_id: 'tu_cmp34', tool_input: { file_path: file34k } }, baseOpts);
+    assertPreReadDeny(afterCmp);
+    assert.match(afterCmp.hookSpecificOutput.permissionDecisionReason, /max 600-line span/);
+    const stAfterCmp = JSON.parse(fs.readFileSync(stateInfo.statePath, 'utf8'));
+    assert.deepEqual(stAfterCmp.buckets, {});
+
+    // 5. Direct jump < 80K -> 140K sets coord_80k, coord_115k, coord_135k
+    const trJump = path.join(fx.transcriptDir, 'sess-jump.jsonl');
+    fs.writeFileSync(
+      trJump,
+      JSON.stringify({
+        type: 'assistant',
+        isSidechain: false,
+        message: { id: 'j_140k', usage: { input_tokens: 140000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 } },
+      }) + '\n',
+      'utf8'
+    );
+    const jumpOut = tgc.runHook(['--user-prompt'], { session_id: 'sess-jump', cwd: fx.ws, transcript_path: trJump }, baseOpts);
+    assertUserPromptNotice(jumpOut);
+    assert.match(jumpOut.hookSpecificOutput.additionalContext, /hard orchestrator threshold: 135K/);
+    const jumpInfo = tgc.resolveStateInfo({ session_id: 'sess-jump', transcript_path: trJump }, baseOpts);
+    assert.deepEqual(JSON.parse(fs.readFileSync(jumpInfo.statePath, 'utf8')).buckets, {
+      coord_80k: true,
+      coord_115k: true,
+      coord_135k: true,
+    });
+  } finally {
+    if (prevTel === undefined) delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+    else process.env.TOKEN_GOVERNOR_TELEMETRY = prevTel;
+  }
+});
+
+test('38. 80K UserPromptSubmit reminder advertises tightened 16 KB / 300-line Coordinator limits', t => {
+  const fx = makeFixture(t);
+  const tr = path.join(fx.transcriptDir, 'sess-80k-msg.jsonl');
+  fs.writeFileSync(
+    tr,
+    JSON.stringify({
+      type: 'assistant',
+      isSidechain: false,
+      message: { id: 'm85', usage: { input_tokens: 85000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 200 } },
+    }) + '\n',
+    'utf8'
+  );
+  const out = tgc.runHook(
+    ['--user-prompt'],
+    { session_id: 'sess-80k-msg', cwd: fx.ws, transcript_path: tr },
+    { stateDir: fx.customStateDir }
+  );
+  assertUserPromptNotice(out, '80K 300-line reminder');
+  const msg = out.hookSpecificOutput.additionalContext;
+  assert.match(msg, /delegation threshold: 80K/);
+  assert.match(msg, /16 KB \/ 300 lines/);
+  assert.match(msg, /<= 300 lines/);
+  assert.equal(msg.includes('<= 600 lines'), false);
+});

@@ -99,6 +99,17 @@ if (location.search) history.replaceState(null, '', location.pathname);
     gt20m: '> 20m',
   };
 
+  var PROJ_SORT_DEFAULT_DIR = {
+    project: 'asc',
+    saved: 'desc',
+    scale: 'desc',
+    p50: 'desc',
+    p90: 'desc',
+    pct: 'desc',
+  };
+
+  var HEALTH_TAG_ORDER = ['FIREWALL', 'DELEGATE', 'OVER_DELEGATE', 'RETRY_TAX', 'DENY_DUP'];
+
   function readStorage(key, fallback) {
     try {
       var val = window.localStorage.getItem(key);
@@ -142,6 +153,8 @@ if (location.search) history.replaceState(null, '', location.pathname);
     mode: 1,
     tier: 'verified',
     cachedWeight: 0.1,
+    outputWeight: 1,
+    cacheWriteWeight: 1,
     cohort: 'has_reads',
     window: 'all',
     bucket: 'auto',
@@ -152,6 +165,16 @@ if (location.search) history.replaceState(null, '', location.pathname);
     depth: 'all',
     source: 'all',
     hideZeroProjects: false,
+    projSortCol: 'saved',
+    projSortDir: 'desc',
+    healthEventFilter: 'ALL',
+    healthGroupByEvent: false,
+    healthExpandedGroups: new Set(),
+    sessionDrawerOpen: false,
+    sessionDrawerCtx: null,
+    sessionDrawerData: null,
+    sessionDrawerTrigger: null,
+    sessionDrawerSeq: 0,
     selectedProjects: new Set(),
     allProjects: [],
     maskIndex: new Map(),
@@ -187,6 +210,8 @@ if (location.search) history.replaceState(null, '', location.pathname);
     zoneDelegate: document.getElementById('zone-pill-delegate'),
     zoneFirewall: document.getElementById('zone-pill-firewall'),
     cwGroup: document.getElementById('cached-weight-group'),
+    outputWeightGroup: document.getElementById('output-weight-group'),
+    cacheWriteWeightGroup: document.getElementById('cache-write-weight-group'),
     toggleStreamer: document.getElementById('toggle-streamer'),
     toggleGpu: document.getElementById('toggle-gpu'),
     gpuLabelCinema: document.getElementById('gpu-label-cinema'),
@@ -249,8 +274,23 @@ if (location.search) history.replaceState(null, '', location.pathname);
     tsTooltip: document.getElementById('timeseries-tooltip'),
     mechBar: document.getElementById('mech-bar'),
     mechList: document.getElementById('mech-list'),
+    healthGroupToggle: document.getElementById('health-group-toggle'),
+    healthFilterBar: document.getElementById('health-filter-bar'),
     healthCount: document.getElementById('health-count'),
     healthList: document.getElementById('health-list'),
+    usageMixBar: document.getElementById('usage-mix-bar'),
+    usageMixChips: document.getElementById('usage-mix-chips'),
+    efficiencyGrid: document.getElementById('efficiency-grid'),
+    observationalCohortBox: document.getElementById('observational-cohort-box'),
+    pricingStatusPill: document.getElementById('pricing-status-pill'),
+    modelUsageTable: document.getElementById('model-usage-table'),
+    abScorecard: document.getElementById('ab-scorecard'),
+    sessionDrawer: document.getElementById('session-drawer'),
+    sessionDrawerCard: document.getElementById('session-drawer-card'),
+    sessionDrawerTitle: document.getElementById('session-drawer-title'),
+    sessionDrawerSub: document.getElementById('session-drawer-sub'),
+    sessionDrawerClose: document.getElementById('session-drawer-close'),
+    sessionDrawerBody: document.getElementById('session-drawer-body'),
     hudTooltip: document.getElementById('hud-tooltip'),
     hudTooltipTitle: document.getElementById('hud-tooltip-title'),
     hudTooltipBody: document.getElementById('hud-tooltip-body'),
@@ -260,12 +300,16 @@ if (location.search) history.replaceState(null, '', location.pathname);
     themeBtns: document.querySelectorAll('.theme-btn'),
     modeBtns: document.querySelectorAll('.mode-btn'),
     cwBtns: document.querySelectorAll('.cw-btn'),
+    owBtns: document.querySelectorAll('.ow-btn'),
+    cwwBtns: document.querySelectorAll('.cww-btn'),
     tierBtns: document.querySelectorAll('.tier-btn'),
     sourceBtns: document.querySelectorAll('[data-source]'),
     cohortBtns: document.querySelectorAll('[data-cohort]'),
     tsColorBtns: document.querySelectorAll('[data-ts-color]'),
     windowBtns: document.querySelectorAll('[data-window]'),
     bucketBtns: document.querySelectorAll('[data-bucket]'),
+    projSortBtns: document.querySelectorAll('[data-sort-col]'),
+    healthFilterBtns: document.querySelectorAll('[data-health-filter]'),
   };
 
   var tsPlot = {
@@ -424,7 +468,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     var node = startNode;
     var depth = 0;
     while (node && depth < 16) {
-      if (node.id === 'project-popover') return null;
+      if (node.id === 'project-popover' || node.id === 'session-drawer') return null;
       if (typeof node.getAttribute === 'function') {
         var t = node.getAttribute('data-tip-title');
         if (t) return node;
@@ -621,6 +665,10 @@ if (location.search) history.replaceState(null, '', location.pathname);
       renderHero(state.snapshot);
       renderChart1(state.snapshot);
       renderGateHealth(state.snapshot);
+      renderDiagnostics(state.snapshot);
+    }
+    if (state.sessionDrawerOpen && state.sessionDrawerData) {
+      renderSessionDrawer(state.sessionDrawerData);
     }
     renderTimeseriesScope();
     renderTimeseriesLegend();
@@ -741,6 +789,10 @@ if (location.search) history.replaceState(null, '', location.pathname);
     sp.set('mode', String(state.mode));
     sp.set('tier', state.tier);
     sp.set('cachedWeight', String(state.cachedWeight));
+    if (state.mode === 1) {
+      if (state.outputWeight !== 1) sp.set('outputWeight', String(state.outputWeight));
+      if (state.cacheWriteWeight !== 1) sp.set('cacheWriteWeight', String(state.cacheWriteWeight));
+    }
     sp.set('cohort', state.cohort);
     sp.set('duration', state.duration);
     sp.set('depth', state.depth);
@@ -834,7 +886,13 @@ if (location.search) history.replaceState(null, '', location.pathname);
     els.kpiSavedPill.classList.remove('pill-emerald', 'pill-crimson');
     els.kpiSavedPill.classList.add(heroVal < 0 ? 'pill-crimson' : 'pill-emerald');
 
-    var cwNote = state.mode === 1 ? ' (' + state.cachedWeight + 'x cached)' : '';
+    var cwNote = '';
+    if (state.mode === 1) {
+      var cwParts = [state.cachedWeight + 'x cached'];
+      if (state.outputWeight !== 1) cwParts.push(state.outputWeight + 'x out');
+      if (state.cacheWriteWeight !== 1) cwParts.push(state.cacheWriteWeight + 'x cache-write');
+      cwNote = ' (' + cwParts.join(', ') + ')';
+    }
     var tierNote = state.tier === 'causal'
       ? 'Causal enforced only'
       : (state.tier === 'verified' ? 'Direct (Enforced + Guided)' : 'Direct + Calibrated');
@@ -1011,7 +1069,81 @@ if (location.search) history.replaceState(null, '', location.pathname);
     return { enf: ver, gui: 0 };
   }
 
+  function syncProjSortHeaders() {
+    var btns = staticControls.projSortBtns;
+    if (!btns || !btns.length) return;
+    for (var i = 0; i < btns.length; i++) {
+      var btn = btns[i];
+      if (!btn || typeof btn.getAttribute !== 'function') continue;
+      var col = btn.getAttribute('data-sort-col');
+      var isSorted = col === state.projSortCol;
+      var isAsc = isSorted && state.projSortDir === 'asc';
+      var isDesc = isSorted && state.projSortDir === 'desc';
+      if (btn.classList && typeof btn.classList.toggle === 'function') {
+        btn.classList.toggle('is-sorted', isSorted);
+        btn.classList.toggle('sort-asc', isAsc);
+        btn.classList.toggle('sort-desc', isDesc);
+      }
+      if (btn.parentElement && typeof btn.parentElement.setAttribute === 'function') {
+        btn.parentElement.setAttribute('aria-sort', isSorted ? (isAsc ? 'ascending' : 'descending') : 'none');
+      }
+    }
+  }
+
+  function toggleProjSort(col) {
+    if (!col || !Object.prototype.hasOwnProperty.call(PROJ_SORT_DEFAULT_DIR, col)) return;
+    if (state.projSortCol === col) {
+      state.projSortDir = state.projSortDir === 'asc' ? 'desc' : 'asc';
+    } else {
+      state.projSortCol = col;
+      state.projSortDir = PROJ_SORT_DEFAULT_DIR[col];
+    }
+    syncProjSortHeaders();
+    if (state.snapshot) renderChart1(state.snapshot);
+  }
+
+  function compareProjects(a, b) {
+    var col = state.projSortCol || 'saved';
+    var mult = state.projSortDir === 'asc' ? 1 : -1;
+    var aName = displayProjName(a.projId, a.projName, a.projLabel);
+    var bName = displayProjName(b.projId, b.projName, b.projLabel);
+    var diff = 0;
+
+    if (col === 'project') {
+      diff = aName.localeCompare(bName, undefined, { sensitivity: 'base', numeric: true });
+      if (diff !== 0) return diff * mult;
+    } else if (col === 'scale') {
+      var aSpread = Math.max(0, (a.p90Tokens || 0) - (a.p50Tokens || 0));
+      var bSpread = Math.max(0, (b.p90Tokens || 0) - (b.p50Tokens || 0));
+      diff = aSpread - bSpread;
+      if (diff !== 0) return diff * mult;
+      diff = (a.p90Tokens || 0) - (b.p90Tokens || 0);
+      if (diff !== 0) return diff * mult;
+      diff = (a.p50Tokens || 0) - (b.p50Tokens || 0);
+      if (diff !== 0) return diff * mult;
+    } else if (col === 'p50') {
+      diff = (a.p50Tokens || 0) - (b.p50Tokens || 0);
+      if (diff !== 0) return diff * mult;
+    } else if (col === 'p90') {
+      diff = (a.p90Tokens || 0) - (b.p90Tokens || 0);
+      if (diff !== 0) return diff * mult;
+    } else if (col === 'pct') {
+      diff = (a.savingsPct || 0) - (b.savingsPct || 0);
+      if (diff !== 0) return diff * mult;
+    } else {
+      diff = (a.netSavedTokens || 0) - (b.netSavedTokens || 0);
+      if (diff !== 0) return diff * mult;
+    }
+
+    var netTie = (b.netSavedTokens || 0) - (a.netSavedTokens || 0);
+    if (netTie !== 0) return netTie;
+    var actTie = (b.actualTokens || 0) - (a.actualTokens || 0);
+    if (actTie !== 0) return actTie;
+    return aName.localeCompare(bName, undefined, { sensitivity: 'base', numeric: true });
+  }
+
   function renderChart1(snap) {
+    syncProjSortHeaders();
     var projects = Array.isArray(snap.projects) ? snap.projects : [];
     var overall = snap.overall || {};
 
@@ -1051,7 +1183,9 @@ if (location.search) history.replaceState(null, '', location.pathname);
             (px.negativeTokens || 0) !== 0
           );
         })
-      : projects;
+      : projects.slice();
+
+    displayList.sort(compareProjects);
 
     while (els.projRows.firstChild) els.projRows.removeChild(els.projRows.firstChild);
 
@@ -1092,6 +1226,9 @@ if (location.search) history.replaceState(null, '', location.pathname);
         row.className = 'proj-grid proj-row' + (isSelected ? ' is-selected' : '');
         row.setAttribute('role', 'row');
 
+        var nameCol = document.createElement('div');
+        nameCol.className = 'proj-name-col';
+
         var nameCell = document.createElement('div');
         nameCell.className = 'proj-name-cell is-clickable';
         nameCell.setAttribute('role', 'button');
@@ -1127,7 +1264,21 @@ if (location.search) history.replaceState(null, '', location.pathname);
         nameSpan.title = label;
         nameCell.appendChild(dot);
         nameCell.appendChild(nameSpan);
-        row.appendChild(nameCell);
+        nameCol.appendChild(nameCell);
+
+        var projSessBtn = document.createElement('button');
+        projSessBtn.type = 'button';
+        projSessBtn.className = 'proj-sessions-btn';
+        projSessBtn.textContent = 'Sessions';
+        setTipAttrs(projSessBtn, label + ' Sessions', 'Inspect anonymized root sessions for ' + label + ' in the active filter window.');
+        (function (pid, pName, pLbl, btnEl) {
+          projSessBtn.addEventListener('click', function (ev) {
+            if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+            openSessionDrawer({ projId: pid, projName: pName, projLabel: pLbl, triggerEl: btnEl });
+          });
+        })(p.projId, p.projName || '', label, projSessBtn);
+        nameCol.appendChild(projSessBtn);
+        row.appendChild(nameCol);
 
         var barLane = document.createElement('div');
         barLane.className = 'proj-bar-lane';
@@ -1387,86 +1538,1080 @@ if (location.search) history.replaceState(null, '', location.pathname);
     }
   }
 
+  function healthSevRank(sev) {
+    if (sev === 'critical') return 3;
+    if (sev === 'warn') return 2;
+    return 1;
+  }
+
+  function healthTagOrderRank(tag) {
+    var idx = HEALTH_TAG_ORDER.indexOf(tag);
+    return idx >= 0 ? idx : HEALTH_TAG_ORDER.length;
+  }
+
+  function parseHealthAlertTokens(a) {
+    var msg = a && typeof a.message === 'string' ? a.message : '';
+    var tag = (a && a.tag) || '';
+    var m = null;
+    if (tag === 'FIREWALL') {
+      m = msg.match(/reached\s+(-?\d+)\s+tokens/i);
+      return { sumTokens: 0, peakTokens: m ? Math.max(0, Number(m[1]) || 0) : 0 };
+    }
+    if (tag === 'DELEGATE') {
+      m = msg.match(/at\s+(-?\d+)\s+tokens/i);
+      return { sumTokens: 0, peakTokens: m ? Math.max(0, Number(m[1]) || 0) : 0 };
+    }
+    if (tag === 'RETRY_TAX') {
+      m = msg.match(/cost\s+(-?\d+)\s+weighted/i);
+      var rVal = m ? Math.abs(Number(m[1]) || 0) : 0;
+      return { sumTokens: rVal, peakTokens: rVal };
+    }
+    if (tag === 'DENY_DUP') {
+      m = msg.match(/\((\d+)\s+tokens avoided/i);
+      var dVal = m ? Math.max(0, Number(m[1]) || 0) : 0;
+      return { sumTokens: dVal, peakTokens: dVal };
+    }
+    if (tag === 'OVER_DELEGATE') {
+      m = msg.match(/\((-?\d+)\s+weighted tokens/i);
+      var oVal = m ? Math.abs(Number(m[1]) || 0) : 0;
+      return { sumTokens: oVal, peakTokens: oVal };
+    }
+    return { sumTokens: 0, peakTokens: 0 };
+  }
+
+  function normalizeGateHealthSummary(snap) {
+    var rawSummary = snap && snap.gateHealthSummary;
+    if (rawSummary && Array.isArray(rawSummary.groups)) {
+      return {
+        totalCount: Number.isFinite(rawSummary.totalCount) ? rawSummary.totalCount : 0,
+        shownLimit: Number.isFinite(rawSummary.shownLimit) ? rawSummary.shownLimit : 50,
+        groups: rawSummary.groups,
+      };
+    }
+
+    var alerts = Array.isArray(snap && snap.gateHealth) ? snap.gateHealth : [];
+    var groupMap = new Map();
+    for (var i = 0; i < alerts.length; i++) {
+      var a = alerts[i];
+      if (!a) continue;
+      var tag = a.tag || 'GATE';
+      var sev = a.severity === 'critical' ? 'critical' : (a.severity === 'warn' ? 'warn' : 'info');
+      var ts = Number.isFinite(a.tsMs) ? a.tsMs : 0;
+      var pid = a.projId || 'unassigned';
+      var pname = a.projName || 'General / No Workspace';
+      var plabel = a.projLabel || pname;
+      var tok = parseHealthAlertTokens(a);
+
+      var g = groupMap.get(tag);
+      if (!g) {
+        g = {
+          tag: tag,
+          severity: sev,
+          count: 0,
+          latestTsMs: 0,
+          totalTokens: 0,
+          maxTokens: 0,
+          projMap: new Map(),
+          recentAlerts: [],
+        };
+        groupMap.set(tag, g);
+      }
+      g.count += 1;
+      if (healthSevRank(sev) > healthSevRank(g.severity)) g.severity = sev;
+      if (ts > g.latestTsMs) g.latestTsMs = ts;
+      g.totalTokens += tok.sumTokens;
+      if (tok.peakTokens > g.maxTokens) g.maxTokens = tok.peakTokens;
+
+      var pe = g.projMap.get(pid);
+      if (!pe) {
+        pe = { projId: pid, projName: pname, projLabel: plabel, count: 0, latestTsMs: 0 };
+        g.projMap.set(pid, pe);
+      }
+      pe.count += 1;
+      if (ts > pe.latestTsMs) pe.latestTsMs = ts;
+      if (g.recentAlerts.length < 50) g.recentAlerts.push(a);
+    }
+
+    var groups = [];
+    groupMap.forEach(function (g) {
+      var projects = Array.from(g.projMap.values()).sort(function (x, y) {
+        return (y.count - x.count) || (y.latestTsMs - x.latestTsMs) || x.projName.localeCompare(y.projName);
+      });
+      groups.push({
+        tag: g.tag,
+        severity: g.severity,
+        count: g.count,
+        latestTsMs: g.latestTsMs,
+        totalTokens: g.totalTokens,
+        maxTokens: g.maxTokens,
+        projectCount: projects.length,
+        projects: projects,
+        recentAlerts: g.recentAlerts,
+      });
+    });
+    groups.sort(function (x, y) {
+      return (healthTagOrderRank(x.tag) - healthTagOrderRank(y.tag)) || x.tag.localeCompare(y.tag);
+    });
+
+    return {
+      totalCount: alerts.length,
+      shownLimit: 50,
+      groups: groups,
+    };
+  }
+
+  function formatHealthGroupDetail(g) {
+    var projN = Number.isFinite(g.projectCount) ? g.projectCount : (Array.isArray(g.projects) ? g.projects.length : 0);
+    var projPhrase = projN + (projN === 1 ? ' project' : ' projects');
+    if (g.tag === 'FIREWALL') {
+      return (g.maxTokens > 0 ? ('Peak ' + fmtInt(g.maxTokens) + ' tokens (>= 135K)') : 'Reached >= 135K firewall ceiling') + ' across ' + projPhrase;
+    }
+    if (g.tag === 'DELEGATE') {
+      return (g.maxTokens > 0 ? ('Peak ' + fmtInt(g.maxTokens) + ' tokens (>= 80K)') : 'Entered >= 80K delegation zone') + ' across ' + projPhrase;
+    }
+    if (g.tag === 'RETRY_TAX') {
+      return 'Total retry cost: ' + fmtInt(g.totalTokens || 0) + ' weighted tokens across ' + projPhrase;
+    }
+    if (g.tag === 'DENY_DUP') {
+      return 'Total avoided: ' + fmtInt(g.totalTokens || 0) + ' turn-1 tokens across ' + projPhrase;
+    }
+    if (g.tag === 'OVER_DELEGATE') {
+      return 'Total penalty: ' + fmtInt(-(g.totalTokens || 0)) + ' weighted tokens across ' + projPhrase;
+    }
+    return g.count + (g.count === 1 ? ' event' : ' events') + ' across ' + projPhrase;
+  }
+
+  function syncHealthControls(summary) {
+    if (els.healthGroupToggle) {
+      if (els.healthGroupToggle.classList && typeof els.healthGroupToggle.classList.toggle === 'function') {
+        els.healthGroupToggle.classList.toggle('active', !!state.healthGroupByEvent);
+      }
+      if (typeof els.healthGroupToggle.setAttribute === 'function') {
+        els.healthGroupToggle.setAttribute('aria-pressed', state.healthGroupByEvent ? 'true' : 'false');
+      }
+    }
+
+    var btns = staticControls.healthFilterBtns;
+    if (!btns || !btns.length) return;
+    var countByTag = new Map();
+    var groups = summary && Array.isArray(summary.groups) ? summary.groups : [];
+    for (var i = 0; i < groups.length; i++) {
+      countByTag.set(groups[i].tag, groups[i].count || 0);
+    }
+    var total = summary && Number.isFinite(summary.totalCount) ? summary.totalCount : 0;
+
+    for (var k = 0; k < btns.length; k++) {
+      var btn = btns[k];
+      if (!btn || typeof btn.getAttribute !== 'function') continue;
+      var filterTag = btn.getAttribute('data-health-filter') || 'ALL';
+      var isAct = filterTag === (state.healthEventFilter || 'ALL');
+      var cnt = filterTag === 'ALL' ? total : (countByTag.get(filterTag) || 0);
+      if (btn.classList && typeof btn.classList.toggle === 'function') {
+        btn.classList.toggle('active', isAct);
+        btn.classList.toggle('is-empty', cnt === 0);
+      }
+      if (typeof btn.setAttribute === 'function') {
+        btn.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+      }
+      var baseLabel = filterTag === 'ALL' ? 'All' : filterTag;
+      btn.textContent = cnt > 0 ? (baseLabel + ' (' + cnt + ')') : baseLabel;
+    }
+  }
+
+  function renderHealthAlertRow(a, isNested) {
+    var sev = a.severity === 'critical' ? 'critical' : (a.severity === 'warn' ? 'warn' : 'info');
+    var tagKey = a.tag || 'GATE';
+    var tipInfo = HEALTH_TIPS[tagKey] || HEALTH_TIPS.GATE;
+    var projLabel = displayProjName(a.projId, a.projName, a.projLabel);
+    var row = document.createElement('div');
+    row.className = 'health-row sev-' + sev + (isNested ? ' is-nested' : '');
+    setTipAttrs(
+      row,
+      tipInfo.title + ' - ' + projLabel,
+      (a.message ? a.message + '\n' : '') + tipInfo.body
+    );
+
+    var dot = document.createElement('span');
+    dot.className = 'health-dot';
+    var tag = document.createElement('span');
+    tag.className = 'health-tag';
+    tag.textContent = tagKey;
+
+    var msgWrap = document.createElement('div');
+    msgWrap.className = 'health-msg-wrap';
+    var msg = document.createElement('span');
+    msg.className = 'health-msg';
+    msg.textContent = a.message || '';
+
+    var metaRow = document.createElement('div');
+    metaRow.className = 'health-meta';
+    var projBadge = document.createElement('span');
+    projBadge.className = 'health-proj';
+    projBadge.textContent = projLabel;
+    var ts = document.createElement('span');
+    ts.className = 'health-ts';
+    ts.textContent = fmtHms(a.tsMs);
+    var hSessBtn = document.createElement('button');
+    hSessBtn.type = 'button';
+    hSessBtn.className = 'health-sessions-btn';
+    hSessBtn.textContent = 'Sessions';
+    setTipAttrs(hSessBtn, tagKey + ' Sessions - ' + projLabel, 'Inspect anonymized sessions with ' + tagKey + ' events for ' + projLabel + '.');
+    (function (pid, pName, pLbl, evTag, btnEl) {
+      hSessBtn.addEventListener('click', function (ev) {
+        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        openSessionDrawer({ projId: pid, projName: pName, projLabel: pLbl, event: evTag, triggerEl: btnEl });
+      });
+    })(a.projId, a.projName || '', projLabel, tagKey, hSessBtn);
+    metaRow.appendChild(projBadge);
+    metaRow.appendChild(ts);
+    metaRow.appendChild(hSessBtn);
+
+    msgWrap.appendChild(msg);
+    msgWrap.appendChild(metaRow);
+
+    row.appendChild(dot);
+    row.appendChild(tag);
+    row.appendChild(msgWrap);
+    return row;
+  }
+
+  function renderHealthEmptyRow(activeTag, generatedAtMs) {
+    var isAll = !activeTag || activeTag === 'ALL';
+    var tipInfo = isAll ? HEALTH_TIPS.GATE : (HEALTH_TIPS[activeTag] || HEALTH_TIPS.GATE);
+    var okRow = document.createElement('div');
+    okRow.className = 'health-row sev-info';
+    setTipAttrs(okRow, tipInfo.title, isAll ? tipInfo.body : ('No ' + activeTag + ' events in current filter window.\n' + tipInfo.body));
+
+    var okDot = document.createElement('span');
+    okDot.className = 'health-dot';
+    var okTag = document.createElement('span');
+    okTag.className = 'health-tag';
+    okTag.textContent = isAll ? 'GATE' : activeTag;
+    var okMsgWrap = document.createElement('div');
+    okMsgWrap.className = 'health-msg-wrap';
+    var okMsg = document.createElement('span');
+    okMsg.className = 'health-msg';
+    okMsg.textContent = isAll
+      ? 'All governance checks nominal in current filter window'
+      : ('No ' + activeTag + ' events in current filter window');
+    var okMeta = document.createElement('div');
+    okMeta.className = 'health-meta';
+    var okTs = document.createElement('span');
+    okTs.className = 'health-ts';
+    okTs.textContent = fmtHms(generatedAtMs || Date.now());
+    okMeta.appendChild(okTs);
+    okMsgWrap.appendChild(okMsg);
+    okMsgWrap.appendChild(okMeta);
+
+    okRow.appendChild(okDot);
+    okRow.appendChild(okTag);
+    okRow.appendChild(okMsgWrap);
+    return okRow;
+  }
+
   function renderGateHealth(snap) {
     var alerts = Array.isArray(snap.gateHealth) ? snap.gateHealth : [];
-    els.healthCount.textContent = alerts.length + (alerts.length === 1 ? ' event' : ' events');
+    var summary = normalizeGateHealthSummary(snap);
+    var activeTag = state.healthEventFilter || 'ALL';
+    syncHealthControls(summary);
+
     while (els.healthList.firstChild) els.healthList.removeChild(els.healthList.firstChild);
 
-    if (alerts.length === 0) {
-      var okRow = document.createElement('div');
-      okRow.className = 'health-row sev-info';
-      setTipAttrs(okRow, HEALTH_TIPS.GATE.title, HEALTH_TIPS.GATE.body);
+    if (state.healthGroupByEvent) {
+      var visibleGroups = activeTag === 'ALL'
+        ? summary.groups
+        : summary.groups.filter(function (g) { return g && g.tag === activeTag; });
+      var totalGroupedEvents = 0;
+      for (var gi = 0; gi < visibleGroups.length; gi++) {
+        totalGroupedEvents += visibleGroups[gi].count || 0;
+      }
+      if (visibleGroups.length === 0) {
+        els.healthCount.textContent = activeTag === 'ALL' ? '0 events' : ('0 ' + activeTag);
+        els.healthList.appendChild(renderHealthEmptyRow(activeTag, snap.generatedAtMs));
+        return;
+      }
 
-      var okDot = document.createElement('span');
-      okDot.className = 'health-dot';
-      var okTag = document.createElement('span');
-      okTag.className = 'health-tag';
-      okTag.textContent = 'GATE';
-      var okMsgWrap = document.createElement('div');
-      okMsgWrap.className = 'health-msg-wrap';
-      var okMsg = document.createElement('span');
-      okMsg.className = 'health-msg';
-      okMsg.textContent = 'All governance checks nominal in current filter window';
-      var okMeta = document.createElement('div');
-      okMeta.className = 'health-meta';
-      var okTs = document.createElement('span');
-      okTs.className = 'health-ts';
-      okTs.textContent = fmtHms(snap.generatedAtMs || Date.now());
-      okMeta.appendChild(okTs);
-      okMsgWrap.appendChild(okMsg);
-      okMsgWrap.appendChild(okMeta);
+      els.healthCount.textContent =
+        visibleGroups.length + (visibleGroups.length === 1 ? ' group / ' : ' groups / ') +
+        totalGroupedEvents + (totalGroupedEvents === 1 ? ' event' : ' events');
 
-      okRow.appendChild(okDot);
-      okRow.appendChild(okTag);
-      okRow.appendChild(okMsgWrap);
-      els.healthList.appendChild(okRow);
+      for (var gIdx = 0; gIdx < visibleGroups.length; gIdx++) {
+        var grp = visibleGroups[gIdx];
+        var gSev = grp.severity === 'critical' ? 'critical' : (grp.severity === 'warn' ? 'warn' : 'info');
+        var gTip = HEALTH_TIPS[grp.tag] || HEALTH_TIPS.GATE;
+        var isExpanded = state.healthExpandedGroups.has(grp.tag);
+        var detailText = formatHealthGroupDetail(grp);
+
+        var card = document.createElement('div');
+        card.className = 'health-group-card sev-' + gSev;
+
+        var headBtn = document.createElement('button');
+        headBtn.type = 'button';
+        headBtn.className = 'health-group-head';
+        headBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+        setTipAttrs(
+          headBtn,
+          gTip.title + ' (' + grp.count + ')',
+          detailText + '\n' + gTip.body + '\nClick to ' + (isExpanded ? 'collapse' : 'expand') + ' recent events.'
+        );
+        (function (tagToToggle) {
+          headBtn.addEventListener('click', function () {
+            if (state.healthExpandedGroups.has(tagToToggle)) {
+              state.healthExpandedGroups.delete(tagToToggle);
+            } else {
+              state.healthExpandedGroups.add(tagToToggle);
+            }
+            if (state.snapshot) renderGateHealth(state.snapshot);
+          });
+        })(grp.tag);
+
+        var gDot = document.createElement('span');
+        gDot.className = 'health-dot';
+        var gTagEl = document.createElement('span');
+        gTagEl.className = 'health-tag';
+        gTagEl.textContent = grp.tag;
+
+        var gBody = document.createElement('div');
+        gBody.className = 'health-msg-wrap';
+
+        var gTop = document.createElement('div');
+        gTop.className = 'health-group-top';
+        var gMsg = document.createElement('span');
+        gMsg.className = 'health-msg';
+        gMsg.textContent = detailText;
+        var gRight = document.createElement('span');
+        gRight.className = 'health-group-right';
+        var gTotalBadge = document.createElement('span');
+        gTotalBadge.className = 'health-group-total';
+        gTotalBadge.textContent = grp.count + (grp.count === 1 ? ' event' : ' events');
+        var gCaret = document.createElement('span');
+        gCaret.className = 'health-group-caret';
+        gCaret.setAttribute('aria-hidden', 'true');
+        gRight.appendChild(gTotalBadge);
+        gRight.appendChild(gCaret);
+        gTop.appendChild(gMsg);
+        gTop.appendChild(gRight);
+
+        var gMeta = document.createElement('div');
+        gMeta.className = 'health-meta';
+        var gProjList = document.createElement('div');
+        gProjList.className = 'health-proj-list';
+        var grpProjs = Array.isArray(grp.projects) ? grp.projects : [];
+        var shownProjs = Math.min(3, grpProjs.length);
+        for (var pi = 0; pi < shownProjs; pi++) {
+          var gp = grpProjs[pi];
+          var gpBadge = document.createElement('span');
+          gpBadge.className = 'health-proj';
+          var gpLabel = displayProjName(gp.projId, gp.projName, gp.projLabel);
+          gpBadge.textContent = gp.count > 1 ? (gpLabel + ' (x' + gp.count + ')') : gpLabel;
+          gProjList.appendChild(gpBadge);
+        }
+        if (grpProjs.length > 3) {
+          var moreChip = document.createElement('span');
+          moreChip.className = 'health-proj';
+          moreChip.textContent = '+' + (grpProjs.length - 3) + ' more';
+          gProjList.appendChild(moreChip);
+        }
+        var gTs = document.createElement('span');
+        gTs.className = 'health-ts';
+        gTs.textContent = fmtHms(grp.latestTsMs);
+        gMeta.appendChild(gProjList);
+        gMeta.appendChild(gTs);
+
+        gBody.appendChild(gTop);
+        gBody.appendChild(gMeta);
+
+        headBtn.appendChild(gDot);
+        headBtn.appendChild(gTagEl);
+        headBtn.appendChild(gBody);
+        card.appendChild(headBtn);
+
+        var grpActions = document.createElement('div');
+        grpActions.className = 'health-group-actions';
+        var grpSessBtn = document.createElement('button');
+        grpSessBtn.type = 'button';
+        grpSessBtn.className = 'health-sessions-btn';
+        grpSessBtn.textContent = 'Sessions';
+        setTipAttrs(grpSessBtn, grp.tag + ' Sessions', 'Inspect anonymized sessions with ' + grp.tag + ' events in the active filter window.');
+        (function (evTag, btnEl) {
+          grpSessBtn.addEventListener('click', function (ev) {
+            if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+            openSessionDrawer({ event: evTag, triggerEl: btnEl });
+          });
+        })(grp.tag, grpSessBtn);
+        grpActions.appendChild(grpSessBtn);
+        card.appendChild(grpActions);
+
+        if (isExpanded && Array.isArray(grp.recentAlerts) && grp.recentAlerts.length > 0) {
+          var itemsWrap = document.createElement('div');
+          itemsWrap.className = 'health-group-items';
+          for (var ai = 0; ai < grp.recentAlerts.length; ai++) {
+            itemsWrap.appendChild(renderHealthAlertRow(grp.recentAlerts[ai], true));
+          }
+          if (grp.count > grp.recentAlerts.length) {
+            var moreNote = document.createElement('div');
+            moreNote.className = 'health-group-more';
+            moreNote.textContent =
+              'Showing newest ' + grp.recentAlerts.length + ' of ' + grp.count + ' ' + grp.tag + ' events in current filter window';
+            itemsWrap.appendChild(moreNote);
+          }
+          card.appendChild(itemsWrap);
+        }
+
+        els.healthList.appendChild(card);
+      }
       return;
     }
 
-    for (var i = 0; i < alerts.length; i++) {
-      var a = alerts[i];
-      var sev = a.severity === 'critical' ? 'critical' : (a.severity === 'warn' ? 'warn' : 'info');
-      var tagKey = a.tag || 'GATE';
-      var tipInfo = HEALTH_TIPS[tagKey] || HEALTH_TIPS.GATE;
-      var projLabel = displayProjName(a.projId, a.projName, a.projLabel);
-      var row = document.createElement('div');
-      row.className = 'health-row sev-' + sev;
-      setTipAttrs(
-        row,
-        tipInfo.title + ' - ' + projLabel,
-        (a.message ? a.message + '\n' : '') + tipInfo.body
-      );
+    var visibleAlerts = alerts;
+    var totalMatching = Math.max(alerts.length, summary.totalCount || 0);
+    if (activeTag !== 'ALL') {
+      var matchedGroup = null;
+      for (var mi = 0; mi < summary.groups.length; mi++) {
+        if (summary.groups[mi] && summary.groups[mi].tag === activeTag) {
+          matchedGroup = summary.groups[mi];
+          break;
+        }
+      }
+      if (matchedGroup && Array.isArray(matchedGroup.recentAlerts)) {
+        visibleAlerts = matchedGroup.recentAlerts;
+        totalMatching = Number.isFinite(matchedGroup.count) ? matchedGroup.count : visibleAlerts.length;
+      } else {
+        visibleAlerts = alerts.filter(function (x) { return x && x.tag === activeTag; });
+        totalMatching = visibleAlerts.length;
+      }
+    }
 
-      var dot = document.createElement('span');
-      dot.className = 'health-dot';
-      var tag = document.createElement('span');
-      tag.className = 'health-tag';
-      tag.textContent = tagKey;
+    if (totalMatching > visibleAlerts.length) {
+      els.healthCount.textContent = activeTag === 'ALL'
+        ? (visibleAlerts.length + ' of ' + totalMatching + ' events')
+        : (visibleAlerts.length + ' of ' + totalMatching + ' ' + activeTag);
+    } else if (activeTag !== 'ALL') {
+      els.healthCount.textContent = visibleAlerts.length + ' ' + activeTag;
+    } else {
+      els.healthCount.textContent = visibleAlerts.length + (visibleAlerts.length === 1 ? ' event' : ' events');
+    }
 
-      var msgWrap = document.createElement('div');
-      msgWrap.className = 'health-msg-wrap';
-      var msg = document.createElement('span');
-      msg.className = 'health-msg';
-      msg.textContent = a.message || '';
+    if (visibleAlerts.length === 0) {
+      els.healthList.appendChild(renderHealthEmptyRow(activeTag, snap.generatedAtMs));
+      return;
+    }
 
-      var metaRow = document.createElement('div');
-      metaRow.className = 'health-meta';
-      var projBadge = document.createElement('span');
-      projBadge.className = 'health-proj';
-      projBadge.textContent = projLabel;
-      var ts = document.createElement('span');
-      ts.className = 'health-ts';
-      ts.textContent = fmtHms(a.tsMs);
-      metaRow.appendChild(projBadge);
-      metaRow.appendChild(ts);
+    for (var i = 0; i < visibleAlerts.length; i++) {
+      els.healthList.appendChild(renderHealthAlertRow(visibleAlerts[i], false));
+    }
+  }
 
-      msgWrap.appendChild(msg);
-      msgWrap.appendChild(metaRow);
+  function clearChildren(node) {
+    if (!node) return;
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
 
-      row.appendChild(dot);
-      row.appendChild(tag);
-      row.appendChild(msgWrap);
-      els.healthList.appendChild(row);
+  function fmtRatio(val, digits) {
+    var d = Number.isFinite(digits) ? digits : 2;
+    return Number.isFinite(val) ? val.toFixed(d) : (0).toFixed(d);
+  }
+
+  function fmtSignedPct(val) {
+    if (!Number.isFinite(val)) return '--';
+    return (val > 0 ? '+' : '') + val.toFixed(1) + '%';
+  }
+
+  function renderDiagnostics(snap) {
+    if (!snap) return;
+    var ub = (snap && snap.usageBreakdown && typeof snap.usageBreakdown === 'object') ? snap.usageBreakdown : {};
+    var eff = (snap && snap.efficiency && typeof snap.efficiency === 'object') ? snap.efficiency : {};
+
+    var rawIn = Number(ub.rawInputTokens) || 0;
+    var cacheCr = Number(ub.cacheCreateTokens) || 0;
+    var cacheRd = Number(ub.cacheReadTokens) || 0;
+    var outTok = Number(ub.outputTokens) || 0;
+    var totalMix = rawIn + cacheCr + cacheRd + outTok;
+
+    var mixSegs = [
+      {
+        cls: 'mix-seg-raw',
+        label: 'Raw Input',
+        tokens: rawIn,
+        tip: 'Uncached fresh prompt input tokens sent without hitting an existing cache prefix.',
+      },
+      {
+        cls: 'mix-seg-cache-create',
+        label: 'Cache Write',
+        tokens: cacheCr,
+        tip: 'Prompt tokens written into the provider prompt cache for reuse across subsequent turns.',
+      },
+      {
+        cls: 'mix-seg-cache-read',
+        label: 'Cache Read',
+        tokens: cacheRd,
+        tip: 'Cached prompt tokens replayed from prompt cache at discounted read cost.',
+      },
+      {
+        cls: 'mix-seg-output',
+        label: 'Output',
+        tokens: outTok,
+        tip: 'Assistant output tokens generated across matching turns.',
+      },
+    ];
+
+    if (els.usageMixBar) {
+      clearChildren(els.usageMixBar);
+      if (totalMix > 0) {
+        for (var ms = 0; ms < mixSegs.length; ms++) {
+          var item = mixSegs[ms];
+          var share = (item.tokens / totalMix) * 100;
+          if (share <= 0.2) continue;
+          var seg = document.createElement('div');
+          seg.className = 'mix-seg ' + item.cls;
+          if (seg.style) seg.style.width = share.toFixed(2) + '%';
+          setTipAttrs(seg, item.label + ' (' + fmtPct(share) + ')', item.tip + '\nTokens: ' + fmtInt(item.tokens));
+          if (share >= 9) {
+            seg.textContent = fmtPct(share);
+          }
+          els.usageMixBar.appendChild(seg);
+        }
+      } else {
+        var emptyBar = document.createElement('div');
+        emptyBar.className = 'mix-empty';
+        emptyBar.textContent = 'No token breakdown in active window';
+        els.usageMixBar.appendChild(emptyBar);
+      }
+    }
+
+    if (els.usageMixChips) {
+      clearChildren(els.usageMixChips);
+      for (var mc = 0; mc < mixSegs.length; mc++) {
+        var ch = mixSegs[mc];
+        var chShare = totalMix > 0 ? (ch.tokens / totalMix) * 100 : 0;
+        var chip = document.createElement('div');
+        chip.className = 'mix-chip';
+        setTipAttrs(chip, ch.label + ' (' + fmtPct(chShare) + ')', ch.tip + '\nTokens: ' + fmtInt(ch.tokens));
+        var cHead = document.createElement('div');
+        cHead.className = 'mix-chip-head';
+        var cSw = document.createElement('span');
+        cSw.className = 'mix-chip-swatch ' + ch.cls;
+        var cLbl = document.createElement('span');
+        cLbl.textContent = ch.label;
+        cHead.appendChild(cSw);
+        cHead.appendChild(cLbl);
+
+        var cVal = document.createElement('div');
+        cVal.className = 'mix-chip-val';
+        var cTok = document.createElement('span');
+        cTok.textContent = fmtCompact(ch.tokens, false);
+        var cPct = document.createElement('span');
+        cPct.className = 'mix-chip-pct';
+        cPct.textContent = fmtPct(chShare);
+        cVal.appendChild(cTok);
+        cVal.appendChild(cPct);
+
+        chip.appendChild(cHead);
+        chip.appendChild(cVal);
+        els.usageMixChips.appendChild(chip);
+      }
+    }
+
+    if (els.efficiencyGrid) {
+      clearChildren(els.efficiencyGrid);
+      var effStats = [
+        {
+          label: 'Cache Hit Rate',
+          val: fmtPct(ub.cacheHitRatePct || 0),
+          sub: fmtCompact(cacheRd, false) + ' / ' + fmtCompact(ub.totalInputTokens || 0, false) + ' in',
+          tip: 'Share of total input tokens (raw + cache write + cache read) served from prompt cache reads.',
+        },
+        {
+          label: 'Turns / Prompt',
+          val: fmtRatio(eff.turnsPerPrompt, 2),
+          sub: fmtInt(ub.totalTurns || 0) + ' turns / ' + fmtInt(eff.userPrompts || 0) + ' prompts',
+          tip: 'Average model turns executed per user prompt in matching root session trees.',
+        },
+        {
+          label: 'Output / Prompt',
+          val: fmtCompact(eff.outputPerPrompt || 0, false),
+          sub: fmtPct(ub.outputSharePct || 0) + ' output share',
+          tip: 'Average output tokens generated per user prompt and share of total token volume.',
+        },
+        {
+          label: 'Denial Retries',
+          val: fmtPct(eff.denialRetryRatePct || 0),
+          sub: fmtInt(eff.denialRetryTurns || 0) + ' retry turns',
+          tip: 'Percentage of turns that hit a PreToolUse denial retry cost (1c).',
+        },
+        {
+          label: 'Friction Loss',
+          val: fmtPct(eff.frictionLossPct || 0),
+          sub: fmtCompact(eff.frictionPenaltyTokens || 0, false) + ' / ' + fmtCompact(eff.grossPositiveSavedTokens || 0, false),
+          tip: 'Share of gross positive savings offset by hook-denial retries (1c) and cold over-delegations (1e).',
+        },
+        {
+          label: 'Compactions / >=200K',
+          val: fmtInt(ub.compactionCount || 0) + ' / ' + fmtInt(ub.longContextTurns200k || 0),
+          sub: fmtInt(eff.sequentialMultiSliceCount || 0) + ' seq multi-slice',
+          tip: 'Context compactions recorded alongside >=200K-token turns and sequential multi-slice read chains.',
+        },
+      ];
+      for (var es = 0; es < effStats.length; es++) {
+        var st = effStats[es];
+        var box = document.createElement('div');
+        box.className = 'eff-stat';
+        setTipAttrs(box, st.label, st.tip);
+        var lEl = document.createElement('span');
+        lEl.className = 'eff-label';
+        lEl.textContent = st.label;
+        var vEl = document.createElement('span');
+        vEl.className = 'eff-value';
+        vEl.textContent = st.val;
+        var sEl = document.createElement('span');
+        sEl.className = 'eff-sub';
+        sEl.textContent = st.sub;
+        box.appendChild(lEl);
+        box.appendChild(vEl);
+        box.appendChild(sEl);
+        els.efficiencyGrid.appendChild(box);
+      }
+    }
+
+    if (els.observationalCohortBox) {
+      clearChildren(els.observationalCohortBox);
+      var obs = (eff && eff.observationalByCohort && typeof eff.observationalByCohort === 'object')
+        ? eff.observationalByCohort
+        : {};
+      var gov = obs.governed || {};
+      var ungov = obs.ungoverned || {};
+
+      var obsHead = document.createElement('div');
+      obsHead.className = 'obs-cohort-head';
+      var obsBadge = document.createElement('span');
+      obsBadge.className = 'obs-cohort-badge';
+      obsBadge.textContent = 'Observational cohort split (not causal)';
+      var obsNote = document.createElement('span');
+      obsNote.className = 'obs-cohort-note';
+      obsNote.textContent = 'Unadjusted window averages across governed vs ungoverned trees';
+      obsHead.appendChild(obsBadge);
+      obsHead.appendChild(obsNote);
+
+      var obsCols = document.createElement('div');
+      obsCols.className = 'obs-cohort-cols';
+      var cohortDefs = [
+        { title: 'Governed (' + fmtInt(gov.treeCount || 0) + ' trees)', data: gov },
+        { title: 'Ungoverned (' + fmtInt(ungov.treeCount || 0) + ' trees)', data: ungov },
+      ];
+      for (var cd = 0; cd < cohortDefs.length; cd++) {
+        var cDef = cohortDefs[cd];
+        var cBox = document.createElement('div');
+        cBox.className = 'obs-cohort-col';
+        var cTitle = document.createElement('div');
+        cTitle.className = 'obs-cohort-title';
+        cTitle.textContent = cDef.title;
+        var cMet = document.createElement('div');
+        cMet.className = 'obs-cohort-metrics';
+        cMet.textContent =
+          fmtRatio(cDef.data.turnsPerPrompt, 2) + ' turns/prompt | ' +
+          fmtCompact(cDef.data.outputPerPrompt || 0, false) + ' out/prompt | ' +
+          fmtPct(cDef.data.cacheHitRatePct || 0) + ' cache hit';
+        cBox.appendChild(cTitle);
+        cBox.appendChild(cMet);
+        obsCols.appendChild(cBox);
+      }
+      els.observationalCohortBox.appendChild(obsHead);
+      els.observationalCohortBox.appendChild(obsCols);
+    }
+
+    var models = Array.isArray(snap.byModel) ? snap.byModel : [];
+    var pricingConfigured = !!(snap.meta && snap.meta.pricingConfigured);
+    if (els.pricingStatusPill) {
+      var pricedCount = 0;
+      for (var pm = 0; pm < models.length; pm++) {
+        if (models[pm] && models[pm].priced === true) pricedCount += 1;
+      }
+      if (pricingConfigured) {
+        els.pricingStatusPill.textContent = pricedCount > 0 ? ('Local Rate Card (' + pricedCount + ' priced)') : 'Local Rate Card';
+        if (els.pricingStatusPill.classList) els.pricingStatusPill.classList.add('is-priced');
+      } else {
+        els.pricingStatusPill.textContent = 'Unpriced';
+        if (els.pricingStatusPill.classList) els.pricingStatusPill.classList.remove('is-priced');
+      }
+    }
+
+    if (els.modelUsageTable) {
+      clearChildren(els.modelUsageTable);
+      if (models.length === 0) {
+        var noModels = document.createElement('div');
+        noModels.className = 'diag-empty';
+        noModels.textContent = 'No model turn usage recorded in active filter window.';
+        els.modelUsageTable.appendChild(noModels);
+      } else {
+        var mTable = document.createElement('table');
+        mTable.className = 'diag-table';
+        var mHead = document.createElement('thead');
+        var mHeadRow = document.createElement('tr');
+        var mHeaders = ['Model', 'Turns', 'Raw In', 'Cache W / R', 'Output', '>=200K', 'API-Eq USD'];
+        for (var mh = 0; mh < mHeaders.length; mh++) {
+          var th = document.createElement('th');
+          th.textContent = mHeaders[mh];
+          mHeadRow.appendChild(th);
+        }
+        mHead.appendChild(mHeadRow);
+        mTable.appendChild(mHead);
+
+        var mBody = document.createElement('tbody');
+        for (var mr = 0; mr < models.length; mr++) {
+          var mod = models[mr];
+          if (!mod) continue;
+          var tr = document.createElement('tr');
+
+          var tdName = document.createElement('td');
+          tdName.textContent = mod.model || 'unknown';
+          tdName.title = mod.model || 'unknown';
+
+          var tdTurns = document.createElement('td');
+          tdTurns.textContent = fmtInt(mod.turns || 0);
+
+          var tdRaw = document.createElement('td');
+          tdRaw.textContent = fmtCompact(mod.rawInputTokens || 0, false);
+
+          var tdCache = document.createElement('td');
+          tdCache.textContent = fmtCompact(mod.cacheCreateTokens || 0, false) + ' / ' + fmtCompact(mod.cacheReadTokens || 0, false);
+
+          var tdOut = document.createElement('td');
+          tdOut.textContent = fmtCompact(mod.outputTokens || 0, false);
+
+          var tdLong = document.createElement('td');
+          tdLong.textContent = fmtInt(mod.longContextTurns200k || 0);
+
+          var tdCost = document.createElement('td');
+          var isPriced = mod.priced === true && Number.isFinite(mod.estimatedUsd);
+          tdCost.className = isPriced ? 'cost-priced' : 'cost-unpriced';
+          tdCost.textContent = isPriced ? ('$' + mod.estimatedUsd.toFixed(4)) : 'Unpriced';
+
+          tr.appendChild(tdName);
+          tr.appendChild(tdTurns);
+          tr.appendChild(tdRaw);
+          tr.appendChild(tdCache);
+          tr.appendChild(tdOut);
+          tr.appendChild(tdLong);
+          tr.appendChild(tdCost);
+          mBody.appendChild(tr);
+        }
+        mTable.appendChild(mBody);
+        els.modelUsageTable.appendChild(mTable);
+      }
+    }
+
+    if (els.abScorecard) {
+      clearChildren(els.abScorecard);
+      var sc = snap.abScorecard && typeof snap.abScorecard === 'object' ? snap.abScorecard : null;
+      var t2 = snap.meta && snap.meta.tier2Calibration && typeof snap.meta.tier2Calibration === 'object'
+        ? snap.meta.tier2Calibration
+        : null;
+
+      var scHead = document.createElement('div');
+      scHead.className = 'ab-score-head';
+      var scTitle = document.createElement('span');
+      scTitle.className = 'ab-score-title';
+      scTitle.textContent = 'Paired A/B Calibration Scorecard';
+      var scStatus = document.createElement('span');
+      scStatus.className = 'ab-score-status';
+
+      if (sc) {
+        var rawPct = Number.isFinite(sc.rawSavingsRatePct)
+          ? sc.rawSavingsRatePct
+          : (t2 && Number.isFinite(t2.rawRate) ? t2.rawRate * 100 : null);
+        var isClamped = !!(t2 && t2.clamped);
+        var tier2Pct = (t2 && Number.isFinite(t2.savingsRate))
+          ? t2.savingsRate * 100
+          : (rawPct !== null ? Math.max(0, rawPct) : 0);
+        scStatus.textContent =
+          (sc.summaryCount || 0) + ' paired | Unclamped raw: ' +
+          (rawPct !== null ? fmtSignedPct(rawPct) : '--') +
+          ' | Tier 2: ' + tier2Pct.toFixed(1) + '%' +
+          (isClamped ? ' (clamped to 0%)' : '');
+        scHead.appendChild(scTitle);
+        scHead.appendChild(scStatus);
+        els.abScorecard.appendChild(scHead);
+
+        var abRows = document.createElement('div');
+        abRows.className = 'ab-score-rows';
+        var metricDefs = [
+          { key: 'cumCtx', label: 'Cum Context', lowerGood: true },
+          { key: 'cumUncachedIn', label: 'Fresh Input', lowerGood: true },
+          { key: 'cumCacheCreate', label: 'Cache Write', lowerGood: true },
+          { key: 'cumCacheRead', label: 'Cache Read', lowerGood: true },
+          { key: 'cumOut', label: 'Output', lowerGood: true },
+          { key: 'turns', label: 'Turns', lowerGood: true },
+          { key: 'wallSeconds', label: 'Wall Time', isSec: true, lowerGood: true },
+          { key: 'totalReads', label: 'Total Reads', lowerGood: true },
+          { key: 'blockedReads', label: 'Blocked Reads', lowerGood: false },
+        ];
+        for (var md = 0; md < metricDefs.length; md++) {
+          var mDef = metricDefs[md];
+          var mv = sc[mDef.key];
+          if (!mv || typeof mv !== 'object') continue;
+
+          var mCard = document.createElement('div');
+          mCard.className = 'ab-metric-card';
+          var mName = document.createElement('span');
+          mName.className = 'ab-metric-name';
+          mName.textContent = mDef.label;
+
+          var mVals = document.createElement('span');
+          mVals.className = 'ab-metric-vals';
+          var offText = mDef.isSec ? (fmtRatio(mv.off, 1) + 's') : fmtCompact(mv.off || 0, false);
+          var onText = mDef.isSec ? (fmtRatio(mv.on, 1) + 's') : fmtCompact(mv.on || 0, false);
+          mVals.textContent = 'Off ' + offText + ' -> On ' + onText;
+
+          var mDelta = document.createElement('span');
+          var dVal = Number(mv.delta) || 0;
+          var dCls = 'delta-flat';
+          if (dVal !== 0) {
+            var isGood = mDef.lowerGood ? dVal < 0 : dVal > 0;
+            dCls = isGood ? 'delta-good' : 'delta-warn';
+          }
+          mDelta.className = 'ab-metric-delta ' + dCls;
+          var dStr = mDef.isSec
+            ? ((dVal > 0 ? '+' : '') + dVal.toFixed(1) + 's')
+            : fmtCompact(dVal, true);
+          var dPctStr = Number.isFinite(mv.deltaPct) ? (' (' + fmtSignedPct(mv.deltaPct) + ')') : '';
+          mDelta.textContent = 'Delta ' + dStr + dPctStr;
+
+          mCard.appendChild(mName);
+          mCard.appendChild(mVals);
+          mCard.appendChild(mDelta);
+          abRows.appendChild(mCard);
+        }
+        els.abScorecard.appendChild(abRows);
+      } else if (t2 && t2.summaryCount > 0) {
+        var rawT2 = Number.isFinite(t2.rawRate) ? t2.rawRate * 100 : null;
+        var activeT2 = Number.isFinite(t2.savingsRate) ? t2.savingsRate * 100 : 0;
+        scStatus.textContent =
+          t2.summaryCount + ' summaries | Unclamped raw: ' +
+          (rawT2 !== null ? fmtSignedPct(rawT2) : '--') +
+          ' | Tier 2: ' + activeT2.toFixed(1) + '%' +
+          (t2.clamped ? ' (clamped to 0%)' : '');
+        scHead.appendChild(scTitle);
+        scHead.appendChild(scStatus);
+        els.abScorecard.appendChild(scHead);
+      } else {
+        scStatus.textContent = '0 local A/B summaries';
+        scHead.appendChild(scTitle);
+        scHead.appendChild(scStatus);
+        els.abScorecard.appendChild(scHead);
+        var noAb = document.createElement('div');
+        noAb.className = 'diag-empty';
+        noAb.textContent = 'No paired local ab-summary.json benchmarks on disk (Tier 2 routing adds 0 tokens).';
+        els.abScorecard.appendChild(noAb);
+      }
+    }
+  }
+
+  function closeSessionDrawer(restoreFocus) {
+    var wasOpen = state.sessionDrawerOpen;
+    state.sessionDrawerOpen = false;
+    state.sessionDrawerSeq += 1;
+    if (state.sessionDrawerAbort && typeof state.sessionDrawerAbort.abort === 'function') {
+      state.sessionDrawerAbort.abort();
+      state.sessionDrawerAbort = null;
+    }
+    if (els.sessionDrawer && els.sessionDrawer.classList) {
+      els.sessionDrawer.classList.add('hidden');
+    }
+    var trig = state.sessionDrawerTrigger;
+    state.sessionDrawerTrigger = null;
+    if (restoreFocus && wasOpen && trig && typeof trig.focus === 'function') {
+      try {
+        trig.focus();
+      } catch (e) {
+        // Ignore detached trigger focus errors.
+      }
+    }
+  }
+
+  function renderSessionDrawer(data) {
+    if (!els.sessionDrawerBody) return;
+    var ctx = state.sessionDrawerCtx || {};
+    var sessions = Array.isArray(data && data.sessions) ? data.sessions : [];
+    var totalMatching = Number.isFinite(data && data.totalMatching) ? data.totalMatching : sessions.length;
+    var limit = Number.isFinite(data && data.limit) ? data.limit : 100;
+
+    var scopeTitle = 'Session Drill-Down';
+    if (ctx.projId) {
+      var pm = findProjMetaById(ctx.projId);
+      var projTitle = displayProjName(ctx.projId, ctx.projName || (pm ? pm.projName : ''), ctx.projLabel || (pm ? pm.projLabel : ''));
+      scopeTitle = ctx.event ? (ctx.event + ' Sessions - ' + projTitle) : ('Sessions - ' + projTitle);
+    } else if (ctx.event) {
+      scopeTitle = ctx.event + ' Sessions';
+    }
+    if (els.sessionDrawerTitle) {
+      els.sessionDrawerTitle.textContent = scopeTitle;
+    }
+    if (els.sessionDrawerSub) {
+      var countDesc = totalMatching > sessions.length
+        ? ('Showing newest ' + sessions.length + ' of ' + fmtInt(totalMatching) + ' anonymized sessions (limit ' + limit + ')')
+        : (fmtInt(totalMatching) + (totalMatching === 1 ? ' anonymized session' : ' anonymized sessions'));
+      els.sessionDrawerSub.textContent = countDesc;
+    }
+
+    clearChildren(els.sessionDrawerBody);
+    if (sessions.length === 0) {
+      var emptyMsg = document.createElement('div');
+      emptyMsg.className = 'diag-empty';
+      emptyMsg.textContent = 'No matching sessions found in the active filter window.';
+      els.sessionDrawerBody.appendChild(emptyMsg);
+      return;
+    }
+
+    var table = document.createElement('table');
+    table.className = 'session-table';
+    var thead = document.createElement('thead');
+    var hRow = document.createElement('tr');
+    var cols = ['Session', 'Project', 'Source / Status', 'Turns / Prompts', 'Peak Root Ctx', 'Net Saved', 'Savings %', 'Alerts & Last Active'];
+    for (var hi = 0; hi < cols.length; hi++) {
+      var th = document.createElement('th');
+      th.textContent = cols[hi];
+      hRow.appendChild(th);
+    }
+    thead.appendChild(hRow);
+    table.appendChild(thead);
+
+    var tbody = document.createElement('tbody');
+    for (var si = 0; si < sessions.length; si++) {
+      var s = sessions[si];
+      if (!s) continue;
+      var tr = document.createElement('tr');
+
+      var tdLbl = document.createElement('td');
+      tdLbl.textContent = s.sessionLabel || ('Session #' + (si + 1));
+
+      var tdProj = document.createElement('td');
+      var dispProj = displayProjName(s.projId, s.projName, s.projLabel);
+      tdProj.textContent = dispProj;
+      tdProj.title = dispProj;
+
+      var tdSrc = document.createElement('td');
+      var srcLabel = s.source || 'antigravity';
+      tdSrc.textContent = srcLabel + (s.isGoverned ? ' / Gov' : ' / Raw');
+
+      var tdTurns = document.createElement('td');
+      var turnParts = [fmtInt(s.turnCount || 0) + 't', fmtInt(s.userPrompts || 0) + 'p'];
+      if ((s.subagentCount || 0) > 0) turnParts.push(fmtInt(s.subagentCount) + ' sub');
+      if ((s.compactionCount || 0) > 0) turnParts.push(fmtInt(s.compactionCount) + 'C');
+      tdTurns.textContent = turnParts.join(' / ');
+
+      var tdCtx = document.createElement('td');
+      tdCtx.textContent = fmtCompact(s.peakRootCtx || 0, false) + ' [' + (s.firewallZone || 'COLD') + ']';
+
+      var tdSaved = document.createElement('td');
+      var netVal = Number(s.netSavedTokens) || 0;
+      tdSaved.className = netVal < 0 ? 'session-neg' : (netVal > 0 ? 'session-pos' : '');
+      tdSaved.textContent = fmtCompact(netVal, true);
+
+      var tdPct = document.createElement('td');
+      var pctVal = Number(s.savingsPct) || 0;
+      tdPct.className = pctVal < 0 ? 'session-neg' : '';
+      tdPct.textContent = fmtPct(pctVal);
+
+      var tdAlerts = document.createElement('td');
+      var alertsList = Array.isArray(s.alerts) ? s.alerts : [];
+      for (var ai = 0; ai < alertsList.length; ai++) {
+        var tag = alertsList[ai];
+        var pill = document.createElement('span');
+        var sevCls = tag === 'FIREWALL' ? ' sev-critical' : ((tag === 'DELEGATE' || tag === 'OVER_DELEGATE' || tag === 'RETRY_TAX') ? ' sev-warn' : '');
+        pill.className = 'session-alert-pill' + sevCls;
+        pill.textContent = tag;
+        tdAlerts.appendChild(pill);
+      }
+      var tsSpan = document.createElement('span');
+      tsSpan.textContent = fmtHms(s.lastActiveMs);
+      tdAlerts.appendChild(tsSpan);
+
+      tr.appendChild(tdLbl);
+      tr.appendChild(tdProj);
+      tr.appendChild(tdSrc);
+      tr.appendChild(tdTurns);
+      tr.appendChild(tdCtx);
+      tr.appendChild(tdSaved);
+      tr.appendChild(tdPct);
+      tr.appendChild(tdAlerts);
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    els.sessionDrawerBody.appendChild(table);
+  }
+
+  async function openSessionDrawer(ctx) {
+    if (!els.sessionDrawer) return;
+    hideHudTooltip();
+    state.sessionDrawerCtx = ctx || {};
+    state.sessionDrawerTrigger = (ctx && ctx.triggerEl) ? ctx.triggerEl : null;
+    state.sessionDrawerData = null;
+    state.sessionDrawerOpen = true;
+
+    if (state.sessionDrawerAbort && typeof state.sessionDrawerAbort.abort === 'function') {
+      state.sessionDrawerAbort.abort();
+    }
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    state.sessionDrawerAbort = controller;
+    var seq = ++state.sessionDrawerSeq;
+
+    if (els.sessionDrawer.classList) {
+      els.sessionDrawer.classList.remove('hidden');
+    }
+    if (els.sessionDrawerTitle) {
+      var initTitle = 'Session Drill-Down';
+      if (ctx && ctx.projId) {
+        var pm = findProjMetaById(ctx.projId);
+        var pDisp = displayProjName(ctx.projId, ctx.projName || (pm ? pm.projName : ''), ctx.projLabel || (pm ? pm.projLabel : ''));
+        initTitle = ctx.event ? (ctx.event + ' Sessions - ' + pDisp) : ('Sessions - ' + pDisp);
+      } else if (ctx && ctx.event) {
+        initTitle = ctx.event + ' Sessions';
+      }
+      els.sessionDrawerTitle.textContent = initTitle;
+    }
+    if (els.sessionDrawerSub) {
+      els.sessionDrawerSub.textContent = 'Loading anonymized sessions...';
+    }
+    if (els.sessionDrawerBody) {
+      clearChildren(els.sessionDrawerBody);
+      var loadEl = document.createElement('div');
+      loadEl.className = 'diag-empty';
+      loadEl.textContent = 'Loading anonymized sessions...';
+      els.sessionDrawerBody.appendChild(loadEl);
+    }
+    if (els.sessionDrawerClose && typeof els.sessionDrawerClose.focus === 'function') {
+      try {
+        els.sessionDrawerClose.focus();
+      } catch (e) {
+        // Ignore focus errors in non-visual environments.
+      }
+    }
+
+    try {
+      var sp = new URLSearchParams(buildSharedParams(false));
+      if (ctx && ctx.projId) sp.set('projects', ctx.projId);
+      if (ctx && ctx.event) sp.set('event', ctx.event);
+      var data = await apiGet('/api/sessions?' + sp.toString(), controller ? controller.signal : undefined);
+      if (seq !== state.sessionDrawerSeq || !state.sessionDrawerOpen) return;
+      state.sessionDrawerData = data;
+      renderSessionDrawer(data);
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (seq !== state.sessionDrawerSeq || !state.sessionDrawerOpen) return;
+      if (els.sessionDrawerSub) {
+        els.sessionDrawerSub.textContent = 'Unable to load sessions';
+      }
+      if (els.sessionDrawerBody) {
+        clearChildren(els.sessionDrawerBody);
+        var errEl = document.createElement('div');
+        errEl.className = 'diag-empty';
+        errEl.textContent = 'Failed to fetch anonymized sessions (' + ((err && err.message) ? err.message : 'error') + ').';
+        els.sessionDrawerBody.appendChild(errEl);
+      }
+    } finally {
+      if (seq === state.sessionDrawerSeq) {
+        state.sessionDrawerAbort = null;
+      }
     }
   }
 
@@ -1975,6 +3120,15 @@ if (location.search) history.replaceState(null, '', location.pathname);
       els.tsProjectLegend.removeChild(els.tsProjectLegend.firstChild);
     }
 
+    var hasCompactions = false;
+    var tsBuckets = state.timeseries && Array.isArray(state.timeseries.buckets) ? state.timeseries.buckets : [];
+    for (var bi = 0; bi < tsBuckets.length; bi++) {
+      if ((Number(tsBuckets[bi] && tsBuckets[bi].compactions) || 0) > 0) {
+        hasCompactions = true;
+        break;
+      }
+    }
+
     function addStaticItem(colorHex, labelText, valText) {
       var item = document.createElement('span');
       item.className = 'ts-legend-static';
@@ -1995,6 +3149,12 @@ if (location.search) history.replaceState(null, '', location.pathname);
       els.tsProjectLegend.appendChild(item);
     }
 
+    function appendCompactionLegend() {
+      if (hasCompactions) {
+        addStaticItem('#f0b44c', 'Compaction', '');
+      }
+    }
+
     if (state.tsColorMode === 'type') {
       addStaticItem('#34e89e', 'Enforced (causal)', '');
       if (state.tier !== 'causal') {
@@ -2006,6 +3166,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
       if (state.mode !== 4) {
         addStaticItem('#e84b5f', 'Over-delegation (negative)', '');
       }
+      appendCompactionLegend();
       return;
     }
 
@@ -2029,6 +3190,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
 
     if (visibleProjs.length === 0) {
       addStaticItem(OTHER_PROJ_COLOR, 'No active project savings in window', '');
+      appendCompactionLegend();
       return;
     }
 
@@ -2078,6 +3240,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     if (otherCount > 0) {
       addStaticItem(OTHER_PROJ_COLOR, 'Other (' + otherCount + ')', fmtCompact(otherTokens, true));
     }
+    appendCompactionLegend();
   }
 
   function drawTimeseries() {
@@ -2104,6 +3267,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
     var colEmerald = cs.getPropertyValue('--accent-emerald').trim() || '#34e89e';
     var colGuided = cs.getPropertyValue('--accent-guided').trim() || '#4ea8f5';
     var colCal = cs.getPropertyValue('--accent-calibrated').trim() || '#38a8b8';
+    var colAmber = cs.getPropertyValue('--accent-amber').trim() || '#f0b44c';
     var colCrimson = cs.getPropertyValue('--accent-crimson').trim() || '#e84b5f';
     var colText = cs.getPropertyValue('--text-secondary').trim() || '#8ba9b8';
     var colPrimary = cs.getPropertyValue('--text-primary').trim() || '#eaf6f8';
@@ -2367,6 +3531,41 @@ if (location.search) history.replaceState(null, '', location.pathname);
       ctx.fill();
     }
 
+    // Compaction markers
+    ctx.save();
+    ctx.font = 'bold 10px ' + monoFont;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (var ci = 0; ci < n; ci++) {
+      var cb = buckets[ci];
+      var compCount = Number(cb && cb.compactions) || 0;
+      if (compCount <= 0) continue;
+      var ccx = padL + (ci + 0.5) * slotW;
+      var compLineX = Math.round(ccx) + 0.5;
+      ctx.strokeStyle = 'rgba(240, 180, 76, 0.72)';
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(compLineX, padT);
+      ctx.lineTo(compLineX, padT + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      var badgeText = compCount > 1 ? ('C' + compCount) : 'C';
+      var badgeW = Math.max(16, badgeText.length * 7 + 8);
+      var badgeH = 14;
+      var badgeX = Math.max(padL, Math.min(padL + plotW - badgeW, ccx - badgeW / 2));
+      var badgeY = padT + 2;
+      ctx.fillStyle = 'rgba(11, 24, 34, 0.9)';
+      ctx.strokeStyle = colAmber;
+      ctx.lineWidth = 1;
+      ctx.fillRect(badgeX, badgeY, badgeW, badgeH);
+      ctx.strokeRect(badgeX, badgeY, badgeW, badgeH);
+      ctx.fillStyle = colAmber;
+      ctx.fillText(badgeText, badgeX + badgeW / 2, padT + 9);
+    }
+    ctx.restore();
+
     // X-axis time labels
     var spanMs = Math.max(60000, (ts.endMs || 0) - (ts.startMs || 0));
     var xLabelCount = Math.min(n, Math.max(2, Math.floor(plotW / 92)));
@@ -2506,6 +3705,25 @@ if (location.search) history.replaceState(null, '', location.pathname);
       r2.appendChild(k2);
       r2.appendChild(v2);
       els.tsTooltip.appendChild(r2);
+    }
+
+    var compN = Number(b.compactions) || 0;
+    if (compN > 0) {
+      var rComp = document.createElement('div');
+      rComp.className = 'tt-row';
+      var kComp = document.createElement('span');
+      kComp.className = 'tt-key';
+      var dComp = document.createElement('span');
+      dComp.className = 'tt-swatch';
+      if (dComp.style) dComp.style.background = '#f0b44c';
+      kComp.appendChild(dComp);
+      kComp.appendChild(document.createTextNode('Compactions:'));
+      var vComp = document.createElement('span');
+      vComp.className = 'tt-val';
+      vComp.textContent = fmtInt(compN);
+      rComp.appendChild(kComp);
+      rComp.appendChild(vComp);
+      els.tsTooltip.appendChild(rComp);
     }
 
     var div = document.createElement('div');
@@ -2771,6 +3989,7 @@ if (location.search) history.replaceState(null, '', location.pathname);
       renderChart1(state.snapshot);
       renderMechanisms(state.snapshot);
       renderGateHealth(state.snapshot);
+      renderDiagnostics(state.snapshot);
       updateTimeseriesMeta(state.timeseries);
       renderTimeseriesScope();
       renderTimeseriesLegend();
@@ -2877,21 +4096,61 @@ if (location.search) history.replaceState(null, '', location.pathname);
           modeBtns[k].classList.toggle('active', act);
           modeBtns[k].setAttribute('aria-pressed', act ? 'true' : 'false');
         }
-        els.cwGroup.classList.toggle('hidden', nextMode !== 1);
+        if (els.cwGroup && els.cwGroup.classList) els.cwGroup.classList.toggle('hidden', nextMode !== 1);
+        if (els.outputWeightGroup && els.outputWeightGroup.classList) els.outputWeightGroup.classList.toggle('hidden', nextMode !== 1);
+        if (els.cacheWriteWeightGroup && els.cacheWriteWeightGroup.classList) els.cacheWriteWeightGroup.classList.toggle('hidden', nextMode !== 1);
         refreshAll();
       });
     }
 
     // Cached weight toggle (Mode 1)
-    var cwBtns = staticControls.cwBtns;
+    var cwBtns = staticControls.cwBtns || [];
     for (var c = 0; c < cwBtns.length; c++) {
+      if (!cwBtns[c] || typeof cwBtns[c].addEventListener !== 'function') continue;
       cwBtns[c].addEventListener('click', function (ev) {
         var cw = Number(ev.currentTarget.getAttribute('data-cw')) === 0.25 ? 0.25 : 0.1;
         state.cachedWeight = cw;
         for (var k = 0; k < cwBtns.length; k++) {
+          if (!cwBtns[k]) continue;
           var act = Number(cwBtns[k].getAttribute('data-cw')) === cw;
-          cwBtns[k].classList.toggle('active', act);
-          cwBtns[k].setAttribute('aria-pressed', act ? 'true' : 'false');
+          if (cwBtns[k].classList) cwBtns[k].classList.toggle('active', act);
+          if (typeof cwBtns[k].setAttribute === 'function') cwBtns[k].setAttribute('aria-pressed', act ? 'true' : 'false');
+        }
+        refreshAll();
+      });
+    }
+
+    // Output weight toggle (Mode 1)
+    var owBtns = staticControls.owBtns || [];
+    for (var owIdx = 0; owIdx < owBtns.length; owIdx++) {
+      if (!owBtns[owIdx] || typeof owBtns[owIdx].addEventListener !== 'function') continue;
+      owBtns[owIdx].addEventListener('click', function (ev) {
+        var rawOw = Number(ev.currentTarget.getAttribute('data-ow'));
+        var ow = (rawOw === 3 || rawOw === 5) ? rawOw : 1;
+        state.outputWeight = ow;
+        for (var k = 0; k < owBtns.length; k++) {
+          if (!owBtns[k]) continue;
+          var act = Number(owBtns[k].getAttribute('data-ow')) === ow;
+          if (owBtns[k].classList) owBtns[k].classList.toggle('active', act);
+          if (typeof owBtns[k].setAttribute === 'function') owBtns[k].setAttribute('aria-pressed', act ? 'true' : 'false');
+        }
+        refreshAll();
+      });
+    }
+
+    // Cache write weight toggle (Mode 1)
+    var cwwBtns = staticControls.cwwBtns || [];
+    for (var cwwIdx = 0; cwwIdx < cwwBtns.length; cwwIdx++) {
+      if (!cwwBtns[cwwIdx] || typeof cwwBtns[cwwIdx].addEventListener !== 'function') continue;
+      cwwBtns[cwwIdx].addEventListener('click', function (ev) {
+        var rawCww = Number(ev.currentTarget.getAttribute('data-cww'));
+        var cww = rawCww === 1.25 ? 1.25 : 1;
+        state.cacheWriteWeight = cww;
+        for (var k = 0; k < cwwBtns.length; k++) {
+          if (!cwwBtns[k]) continue;
+          var act = Number(cwwBtns[k].getAttribute('data-cww')) === cww;
+          if (cwwBtns[k].classList) cwwBtns[k].classList.toggle('active', act);
+          if (typeof cwwBtns[k].setAttribute === 'function') cwwBtns[k].setAttribute('aria-pressed', act ? 'true' : 'false');
         }
         refreshAll();
       });
@@ -2944,6 +4203,43 @@ if (location.search) history.replaceState(null, '', location.pathname);
       els.chart1HideZero.addEventListener('click', function () {
         state.hideZeroProjects = !state.hideZeroProjects;
         if (state.snapshot) renderChart1(state.snapshot);
+      });
+    }
+
+    // Chart 1 column sorting buttons
+    var sortBtns = staticControls.projSortBtns;
+    if (sortBtns && sortBtns.length) {
+      for (var sb = 0; sb < sortBtns.length; sb++) {
+        var sortBtn = sortBtns[sb];
+        if (!sortBtn || typeof sortBtn.addEventListener !== 'function') continue;
+        sortBtn.addEventListener('click', function (ev) {
+          var targetBtn = ev && ev.currentTarget;
+          var col = targetBtn && typeof targetBtn.getAttribute === 'function' ? targetBtn.getAttribute('data-sort-col') : '';
+          toggleProjSort(col);
+        });
+      }
+    }
+
+    // Gate Health event filter pills & group-by-event toggle
+    var healthFilterBtns = staticControls.healthFilterBtns;
+    if (healthFilterBtns && healthFilterBtns.length) {
+      for (var hf = 0; hf < healthFilterBtns.length; hf++) {
+        var filterBtn = healthFilterBtns[hf];
+        if (!filterBtn || typeof filterBtn.addEventListener !== 'function') continue;
+        filterBtn.addEventListener('click', function (ev) {
+          var targetBtn = ev && ev.currentTarget;
+          var nextTag = targetBtn && typeof targetBtn.getAttribute === 'function'
+            ? (targetBtn.getAttribute('data-health-filter') || 'ALL')
+            : 'ALL';
+          state.healthEventFilter = nextTag;
+          if (state.snapshot) renderGateHealth(state.snapshot);
+        });
+      }
+    }
+    if (els.healthGroupToggle && typeof els.healthGroupToggle.addEventListener === 'function') {
+      els.healthGroupToggle.addEventListener('click', function () {
+        state.healthGroupByEvent = !state.healthGroupByEvent;
+        if (state.snapshot) renderGateHealth(state.snapshot);
       });
     }
 
@@ -3139,12 +4435,26 @@ if (location.search) history.replaceState(null, '', location.pathname);
       refreshAll();
     });
 
+    if (els.sessionDrawerClose && typeof els.sessionDrawerClose.addEventListener === 'function') {
+      els.sessionDrawerClose.addEventListener('click', function () {
+        closeSessionDrawer(true);
+      });
+    }
+    if (els.sessionDrawer && typeof els.sessionDrawer.addEventListener === 'function') {
+      els.sessionDrawer.addEventListener('click', function (ev) {
+        if (ev && ev.target === els.sessionDrawer) {
+          closeSessionDrawer(true);
+        }
+      });
+    }
+
     document.addEventListener('click', function () {
       closePopover(false);
     });
     document.addEventListener('keydown', function (ev) {
       if (ev && ev.key === 'Escape') {
         closePopover(true);
+        if (state.sessionDrawerOpen) closeSessionDrawer(true);
         hideHudTooltip();
       }
     });
@@ -3259,8 +4569,18 @@ if (location.search) history.replaceState(null, '', location.pathname);
   initReactorGeometry();
   applyTheme(state.theme);
   syncTsColorButtons();
+  syncProjSortHeaders();
   applyStreamerMode(state.streamerMode);
   applyLowGpu(state.lowGpu);
+  if (els.sessionDrawer && els.sessionDrawer.classList && !state.sessionDrawerOpen) {
+    els.sessionDrawer.classList.add('hidden');
+  }
+  if (els.outputWeightGroup && els.outputWeightGroup.classList) {
+    els.outputWeightGroup.classList.toggle('hidden', state.mode !== 1);
+  }
+  if (els.cacheWriteWeightGroup && els.cacheWriteWeightGroup.classList) {
+    els.cacheWriteWeightGroup.classList.toggle('hidden', state.mode !== 1);
+  }
   wireControls();
   connectSse();
   refreshAll();

@@ -5,3 +5,4 @@ Thumbs.db
 node_modules/
 .scratch/
 scratch/
+dashboard/pricing.local.json

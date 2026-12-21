@@ -8528,3 +8528,1716 @@ test('PR #17 Codex P2-3: Mode 2 positive-bucket project with 0 window-wide saved
   assert.equal(projAFills.some((c) => c.fillStyle === '#7c95a6'), false, 'positive buckets never fall back to gray OTHER_PROJ_COLOR');
   assert.equal(projAFills.some((c) => c.fillStyle === projBSwatch), true, 'drawTimeseries paints projB positive bucket with its exact legend swatch color');
 });
+
+test('buildSnapshotPayload: gateHealthSummary aggregates untruncated per-event totals beyond MAX_GATE_HEALTH 50 cap', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-gh-summary-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const CONV_GH_1 = '11111111-1111-4111-8111-111111111101';
+  const CONV_GH_2 = '11111111-1111-4111-8111-111111111102';
+  const CONV_GH_3 = '11111111-1111-4111-8111-111111111103';
+  const CONV_GH_4 = '11111111-1111-4111-8111-111111111104';
+  let idx = null;
+  try {
+    // CONV_GH_1 (alpha): early FIREWALL (>= 135K) at TS0 + 10s, followed by 30 duplicate-read denials
+    // (30 DENY_DUP + 30 RETRY_TAX = 60 newer events) that push FIREWALL past the 50-item gateHealth cap.
+    const bodyA = listing(1, 50, 50, () => 'y'.repeat(40));
+    const dupA = dupMsg('a.md', '0123abcd', 2);
+    const steps1 = [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'go' },
+      planner(1, 10, { input: 145000, output: 100, calls: [readCall('/w/a.md', 1, 50)] }),
+      generic(2, 12, bodyA),
+    ];
+    let stepNum = 3;
+    let secNum = 20;
+    for (let i = 0; i < 30; i++) {
+      steps1.push(planner(stepNum++, secNum, { input: 1000, cacheRead: 2000, output: 100, calls: [readCall('/w/a.md', 1, 50)] }));
+      steps1.push(denied(stepNum++, secNum + 1, dupA));
+      secNum += 2;
+    }
+    writeTranscript(brain, CONV_GH_1, steps1);
+
+    // CONV_GH_2 (beta): early DELEGATE (>= 80K, < 135K) at TS0 + 5s.
+    writeTranscript(brain, CONV_GH_2, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(4), content: 'mid' },
+      planner(1, 5, { input: 92000, output: 80, calls: [readCall('/w/b.md', 1, 20)] }),
+      generic(2, 6, listing(1, 20, 20, () => 'z'.repeat(30))),
+    ]);
+
+    // CONV_GH_3 + CONV_GH_4 (gamma, with secret path name to verify sanitization): cold over-delegation.
+    writeTranscript(brain, CONV_GH_3, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(7), content: 'quick' },
+      planner(1, 8, { input: 20000, output: 50, calls: [{ name: 'invoke_subagent', args: { Model: 'm', Prompt: 'tiny', Role: 'worker', TypeName: 'lean-worker' } }] }),
+      generic(2, 9, `Created the following subagent:\n{"conversationId": "${CONV_GH_4}"}`),
+      planner(3, 15, { input: 21000, output: 50 }),
+    ]);
+    writeTranscript(brain, CONV_GH_4, [
+      planner(1, 11, { input: 30000, output: 40 }),
+      planner(2, 12, { input: 30000, output: 40 }),
+    ]);
+
+    fs.writeFileSync(path.join(tel, 'events-2026-12.jsonl'), [
+      JSON.stringify({ v: 1, ts: TS0 + 11000, ev: 'confirm_read', convId: CONV_GH_1, projId: 'alpha', projName: 'Project Alpha' }),
+      JSON.stringify({ v: 1, ts: TS0 + 6000, ev: 'confirm_read', convId: CONV_GH_2, projId: 'beta', projName: 'Project Beta' }),
+      JSON.stringify({ v: 1, ts: TS0 + 9000, ev: 'noop', convId: CONV_GH_3, projId: 'gamma', projName: '/secret/home/alice/repo' }),
+    ].join('\n') + '\n');
+
+    idx = createIndexer({
+      brainRoots: [{ path: brain, env: 'ide' }],
+      telemetryDir: tel,
+      watchTelemetry: false,
+      now: () => TS0 + 300000,
+    });
+    await idx.start();
+
+    const snap = S.buildSnapshotPayload(
+      idx,
+      S.parseQueryParams(new URLSearchParams('mode=1&tier=verified&cohort=all&window=all')),
+      TS0 + 300000,
+    );
+
+    assert.equal(snap.gateHealth.length, 50, 'snap.gateHealth remains capped at MAX_GATE_HEALTH=50');
+    assert.equal(snap.gateHealth.some((g) => g.tag === 'FIREWALL'), false, 'older FIREWALL is pushed out of top-50 flat slice');
+    assert.ok(snap.gateHealthSummary && typeof snap.gateHealthSummary === 'object', 'snap.gateHealthSummary present');
+    assert.equal(snap.gateHealthSummary.shownLimit, 50);
+    assert.ok(snap.gateHealthSummary.totalCount > 50, `expected untruncated totalCount > 50, got ${snap.gateHealthSummary.totalCount}`);
+
+    const groupSum = snap.gateHealthSummary.groups.reduce((acc, g) => acc + g.count, 0);
+    assert.equal(groupSum, snap.gateHealthSummary.totalCount, 'group counts sum to totalCount');
+
+    const byTag = new Map(snap.gateHealthSummary.groups.map((g) => [g.tag, g]));
+    assert.equal(byTag.get('FIREWALL').count, 1);
+    assert.ok(byTag.get('FIREWALL').maxTokens >= 145000);
+    assert.equal(byTag.get('FIREWALL').totalTokens, 0);
+    assert.equal(byTag.get('FIREWALL').recentAlerts.length, 1);
+    assert.equal(byTag.get('FIREWALL').recentAlerts[0].projName, 'Project Alpha');
+
+    assert.equal(byTag.get('DELEGATE').count, 1);
+    assert.ok(byTag.get('DELEGATE').maxTokens >= 92000);
+
+    assert.equal(byTag.get('OVER_DELEGATE').count, 1);
+    assert.ok(byTag.get('OVER_DELEGATE').totalTokens > 0);
+    assert.equal(byTag.get('OVER_DELEGATE').projects[0].projName.includes('/secret/'), false, 'OS path sanitized in summary projects');
+
+    assert.equal(byTag.get('RETRY_TAX').count, 29);
+    assert.ok(byTag.get('RETRY_TAX').totalTokens > 0);
+
+    assert.equal(byTag.get('DENY_DUP').count, 29);
+    assert.ok(byTag.get('DENY_DUP').totalTokens > 0);
+    assert.equal(byTag.get('DENY_DUP').recentAlerts.length, 29);
+  } finally {
+    if (idx) idx.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Chart 1 column sorting and Gate Health event filter & group-by-event VM checks', async () => {
+  const vm = require('node:vm');
+  const pubDir = path.join(__dirname, '..', 'dashboard', 'public');
+  const html = fs.readFileSync(path.join(pubDir, 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(pubDir, 'styles.css'), 'utf8');
+  const appCode = fs.readFileSync(path.join(pubDir, 'app.js'), 'utf8');
+
+  for (const col of ['project', 'saved', 'scale', 'p50', 'p90', 'pct']) {
+    assert.ok(html.includes(`data-sort-col="${col}"`), `index.html contains sortable column ${col}`);
+  }
+  assert.ok(html.includes('id="health-group-toggle"'), 'index.html contains #health-group-toggle');
+  for (const fTag of ['ALL', 'FIREWALL', 'DELEGATE', 'OVER_DELEGATE', 'RETRY_TAX', 'DENY_DUP']) {
+    assert.ok(html.includes(`data-health-filter="${fTag}"`), `index.html contains Gate Health filter ${fTag}`);
+  }
+  assert.match(css, /\.col-sort-btn/);
+  assert.match(css, /\.health-group-card/);
+
+  const byId = new Map();
+  const docListeners = {};
+
+  function parseSelector(sel) {
+    return sel.trim().split(/\s+/).map((part) => {
+      const mId = part.match(/#([A-Za-z0-9_-]+)/);
+      const mTag = part.match(/^([A-Za-z0-9_-]+)/);
+      const classes = [...part.matchAll(/\.([A-Za-z0-9_-]+)/g)].map((m) => m[1]);
+      const attrs = [...part.matchAll(/\[([A-Za-z0-9_-]+)(?:="([^"]*)")?\]/g)].map((m) => [m[1], m[2]]);
+      return { id: mId ? mId[1] : null, tag: mTag ? mTag[1].toUpperCase() : null, classes, attrs };
+    });
+  }
+  function matchSimple(el, spec) {
+    if (!el || typeof el !== 'object') return false;
+    if (spec.id && el.id !== spec.id) return false;
+    if (spec.tag && el.tagName !== spec.tag) return false;
+    for (const c of spec.classes) if (!el.classList || !el.classList.contains(c)) return false;
+    for (const [k, v] of spec.attrs) {
+      const got = el.getAttribute(k);
+      if ((got === null || got === '') && (!el._hasAttr || !el._hasAttr(k))) return false;
+      if (v !== undefined && got !== v) return false;
+    }
+    return true;
+  }
+  function matchComplex(el, parts) {
+    if (!matchSimple(el, parts[parts.length - 1])) return false;
+    let cur = el.parentElement;
+    for (let i = parts.length - 2; i >= 0; i--) {
+      while (cur && !matchSimple(cur, parts[i])) cur = cur.parentElement;
+      if (!cur) return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  }
+  function queryInside(root, sel) {
+    const out = [];
+    const groups = sel.split(',').map(parseSelector);
+    const seen = new Set();
+    const visit = (node) => {
+      for (const parts of groups) {
+        if (matchComplex(node, parts) && !seen.has(node)) {
+          seen.add(node);
+          out.push(node);
+        }
+      }
+      for (const ch of node.children || []) visit(ch);
+    };
+    for (const ch of root.children || []) visit(ch);
+    return out;
+  }
+
+  const mockCtx2d = {
+    fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: 'left', textBaseline: 'alphabetic', globalAlpha: 1,
+    save() {}, restore() {}, scale() {}, setTransform() {}, clearRect() {}, fillRect() {}, strokeRect() {},
+    beginPath() {}, moveTo() {}, lineTo() {}, bezierCurveTo() {}, quadraticCurveTo() {}, arc() {}, closePath() {},
+    fill() {}, stroke() {}, setLineDash() {}, fillText() {},
+    measureText(t) { return { width: String(t || '').length * 7 }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+  };
+
+  function makeEl(tag = 'div', id = '', initAttrs = {}, initClasses = []) {
+    const attrs = new Map();
+    const classes = new Set(initClasses);
+    const listeners = {};
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      id,
+      style: {},
+      textContent: '',
+      value: id === 'filter-duration' || id === 'filter-depth' ? 'all' : '',
+      width: 640,
+      height: 240,
+      parentNode: null,
+      parentElement: null,
+      firstChild: null,
+      children: [],
+      _hasAttr(k) { return attrs.has(k); },
+      get className() { return [...classes].join(' '); },
+      set className(v) { classes.clear(); for (const c of String(v || '').trim().split(/\s+/)) if (c) classes.add(c); },
+      classList: {
+        add(...n) { for (const x of n) if (x) classes.add(x); },
+        remove(...n) { for (const x of n) classes.delete(x); },
+        toggle(x, force) { const nx = force === undefined ? !classes.has(x) : !!force; if (nx) classes.add(x); else classes.delete(x); return nx; },
+        contains(x) { return classes.has(x); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : ''; },
+      addEventListener(n, fn) { (listeners[n] ||= []).push(fn); },
+      trigger(n, ev = {}) {
+        const evt = { target: el, currentTarget: el, preventDefault() {}, stopPropagation() {}, ...ev };
+        for (const fn of listeners[n] || []) fn(evt);
+        return evt;
+      },
+      appendChild(c) { if (c && typeof c === 'object') { c.parentNode = el; c.parentElement = el; el.children.push(c); el.firstChild = el.children[0] || null; } return c; },
+      removeChild(c) { const i = el.children.indexOf(c); if (i >= 0) el.children.splice(i, 1); el.firstChild = el.children[0] || null; },
+      getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 240 }; },
+      getContext(k) { return id === 'timeseries-canvas' && k === '2d' ? mockCtx2d : null; },
+    };
+    for (const [k, v] of Object.entries(initAttrs)) el.setAttribute(k, v);
+    if (id) byId.set(id, el);
+    return el;
+  }
+
+  const bodyEl = makeEl('body', 'doc-body');
+  const htmlEl = makeEl('html', 'doc-html', { 'data-theme': 'astral-teal' });
+  htmlEl.appendChild(bodyEl);
+  const getEl = (id) => {
+    if (!byId.has(id)) bodyEl.appendChild(makeEl(id === 'timeseries-canvas' ? 'canvas' : 'div', id));
+    return byId.get(id);
+  };
+
+  // Sortable header cells + buttons
+  const sortDefs = [
+    ['chart1-head-proj', 'project', 'descending', false],
+    ['chart1-head-saved', 'saved', 'descending', true],
+    ['chart1-head-scale', 'scale', 'none', false],
+    ['chart1-head-p50', 'p50', 'none', false],
+    ['chart1-head-p90', 'p90', 'none', false],
+    ['chart1-head-pct', 'pct', 'none', false],
+  ];
+  for (const [hid, col, ariaSort, isDefault] of sortDefs) {
+    const hCell = makeEl('span', hid, { role: 'columnheader', 'aria-sort': hid === 'chart1-head-saved' ? ariaSort : 'none' });
+    const hBtn = makeEl('button', `sort-btn-${col}`, { 'data-sort-col': col }, isDefault ? ['col-sort-btn', 'is-sorted', 'sort-desc'] : ['col-sort-btn']);
+    hCell.appendChild(hBtn);
+    bodyEl.appendChild(hCell);
+  }
+
+  // Gate Health filter bar + group toggle
+  const healthToggleBtn = makeEl('button', 'health-group-toggle', { 'aria-pressed': 'false' }, ['pill-btn', 'pill-sm']);
+  bodyEl.appendChild(healthToggleBtn);
+  const healthFilterBar = makeEl('div', 'health-filter-bar', { role: 'group' }, ['health-filter-bar']);
+  for (const fTag of ['ALL', 'FIREWALL', 'DELEGATE', 'OVER_DELEGATE', 'RETRY_TAX', 'DENY_DUP']) {
+    const fb = makeEl('button', `hf-${fTag}`, { 'data-health-filter': fTag, 'aria-pressed': fTag === 'ALL' ? 'true' : 'false' }, fTag === 'ALL' ? ['pill-btn', 'pill-sm', 'health-filter-btn', 'active'] : ['pill-btn', 'pill-sm', 'health-filter-btn']);
+    fb.textContent = fTag === 'ALL' ? 'All' : fTag;
+    healthFilterBar.appendChild(fb);
+  }
+  bodyEl.appendChild(healthFilterBar);
+
+  for (const id of [
+    'proj-rows', 'proj-total-label', 'proj-total-saved', 'proj-total-pct', 'chart1-hide-zero',
+    'mech-bar', 'mech-list', 'health-list', 'health-count',
+    'ts-canvas-wrap', 'timeseries-canvas', 'timeseries-tooltip', 'ts-project-legend',
+    'ts-scope-bar', 'ts-scope-summary', 'ts-filter-chips', 'ts-loading-pill', 'ts-reset-filters',
+    'filter-start', 'filter-end', 'filter-duration', 'filter-depth',
+    'project-filter-btn', 'project-filter-label', 'project-popover', 'project-checklist', 'proj-select-all', 'proj-select-none',
+    'toggle-streamer', 'toggle-gpu', 'gpu-label-cinema', 'gpu-label-low',
+    'zone-pill-cold', 'zone-pill-warm', 'zone-pill-delegate', 'zone-pill-firewall',
+    'kpi-saved-card', 'kpi-saved-label', 'kpi-saved-value', 'kpi-saved-pill', 'kpi-saved-sub',
+    'kpi-p50-col', 'kpi-p50-value', 'kpi-p90-col', 'kpi-p90-value', 'kpi-dist-sub', 'kpi-ceiling-strip',
+    'reactor-donut-wrap', 'reactor-svg', 'savings-donut-track', 'savings-donut-fill',
+    'reactor-ticks', 'reactor-donut-tip', 'reactor-title', 'reactor-pct', 'reactor-sub',
+    'live-ctx-dock', 'reactor-badge', 'reactor-ctx-val',
+    'ctx-seg-cold', 'ctx-seg-warm', 'ctx-seg-delegate', 'ctx-seg-firewall', 'ctx-bar-marker',
+    'sse-pill', 'sse-label', 'last-sync', 'auth-banner', 'coarsen-badge', 'cached-weight-group',
+  ]) {
+    getEl(id);
+  }
+
+  const fwAlert1 = { tsMs: TS0 + 10000, severity: 'critical', tag: 'FIREWALL', message: 'Coordinator reached 150000 tokens (>= 135K firewall ceiling)', projId: 'zeta', projName: 'zeta', projLabel: 'zeta', convId: 'c1' };
+  const fwAlert2 = { tsMs: TS0 + 8000, severity: 'critical', tag: 'FIREWALL', message: 'Coordinator reached 138000 tokens (>= 135K firewall ceiling)', projId: 'alpha', projName: 'alpha', projLabel: 'alpha', convId: 'c2' };
+  const rtAlert1 = { tsMs: TS0 + 90000, severity: 'warn', tag: 'RETRY_TAX', message: 'Hook denial retry cost 450 weighted tokens', projId: 'mid', projName: 'mid', projLabel: 'mid', convId: 'c3' };
+  const ddAlert1 = { tsMs: TS0 + 120000, severity: 'info', tag: 'DENY_DUP', message: 'Blocked duplicate read (600 tokens avoided on turn 1)', projId: 'alpha', projName: 'alpha', projLabel: 'alpha', convId: 'c4' };
+  const ddAlert2 = { tsMs: TS0 + 115000, severity: 'info', tag: 'DENY_DUP', message: 'Blocked duplicate read (400 tokens avoided on turn 1)', projId: 'zeta', projName: 'zeta', projLabel: 'zeta', convId: 'c5' };
+
+  const mockSnap = {
+    generatedAtMs: TS0 + 180000,
+    meta: { mode: 1, tier: 'verified', cachedWeight: 0.1, firewallZone: 'COLD', liveContextTokens: 0, mostRecentContextTokens: 0, mostRecentFirewallZone: 'COLD', maxActiveContextTokens: 0, totalTrees: 3, governedTrees: 3, filteredGovernedTrees: 3, activeConversations: 0, filteredActiveConversations: 0 },
+    overall: { treeCount: 3, netSavedTokens: 16500, verifiedTokens: 16500, enforcedDirectTokens: 16500, guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 50000, savingsPct: 24.8, p50Tokens: 5000, p90Tokens: 9000 },
+    kpis: { totalSavedTokens: 16500, totalActualTokens: 50000, savingsPct: 24.8, p50Tokens: 5000, p90Tokens: 9000, enforcedDirectTokens: 16500, guidedDirectTokens: 0, calibratedTokens: 0, peakSavedTokens: 0, ceilingMarginTokens: 135000 },
+    // Intentionally crafted so every column sorts into a unique order:
+    // saved desc: zeta (9000), mid (5000), alpha (2500)
+    // project asc: alpha, mid, zeta
+    // scale (p90-p50) desc: mid (11000), alpha (5000), zeta (1000)
+    // p50 desc: zeta (8000), mid (1000), alpha (4000)? Wait:
+    // Let's make:
+    // - zeta:  saved=9000, p50=7000, p90=8000  (spread=1000), pct=12.0
+    // - mid:   saved=5000, p50=1000, p90=12000 (spread=11000), pct=40.0
+    // - alpha: saved=2500, p50=4000, p90=9000  (spread=5000), pct=25.0
+    projects: [
+      { projId: 'zeta', projName: 'zeta', projLabel: 'zeta', treeCount: 1, readCount: 3, netSavedTokens: 9000, verifiedTokens: 9000, enforcedDirectTokens: 9000, guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 66000, savingsPct: 12.0, p50Tokens: 7000, p90Tokens: 8000 },
+      { projId: 'mid', projName: 'mid', projLabel: 'mid', treeCount: 1, readCount: 2, netSavedTokens: 5000, verifiedTokens: 5000, enforcedDirectTokens: 5000, guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 7500, savingsPct: 40.0, p50Tokens: 1000, p90Tokens: 12000 },
+      { projId: 'alpha', projName: 'alpha', projLabel: 'alpha', treeCount: 1, readCount: 4, netSavedTokens: 2500, verifiedTokens: 2500, enforcedDirectTokens: 2500, guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 7500, savingsPct: 25.0, p50Tokens: 4000, p90Tokens: 9000 },
+    ],
+    mechanisms: [],
+    mechanismsDetailed: [],
+    gateHealth: [ddAlert1, ddAlert2],
+    gateHealthSummary: {
+      totalCount: 53,
+      shownLimit: 50,
+      groups: [
+        {
+          tag: 'FIREWALL', severity: 'critical', count: 2, latestTsMs: TS0 + 10000, totalTokens: 0, maxTokens: 150000, projectCount: 2,
+          projects: [
+            { projId: 'zeta', projName: 'zeta', projLabel: 'zeta', count: 1, latestTsMs: TS0 + 10000 },
+            { projId: 'alpha', projName: 'alpha', projLabel: 'alpha', count: 1, latestTsMs: TS0 + 8000 },
+          ],
+          recentAlerts: [fwAlert1, fwAlert2],
+        },
+        {
+          tag: 'RETRY_TAX', severity: 'warn', count: 1, latestTsMs: TS0 + 90000, totalTokens: 450, maxTokens: 450, projectCount: 1,
+          projects: [{ projId: 'mid', projName: 'mid', projLabel: 'mid', count: 1, latestTsMs: TS0 + 90000 }],
+          recentAlerts: [rtAlert1],
+        },
+        {
+          tag: 'DENY_DUP', severity: 'info', count: 50, latestTsMs: TS0 + 120000, totalTokens: 12000, maxTokens: 600, projectCount: 2,
+          projects: [
+            { projId: 'alpha', projName: 'alpha', projLabel: 'alpha', count: 30, latestTsMs: TS0 + 120000 },
+            { projId: 'zeta', projName: 'zeta', projLabel: 'zeta', count: 20, latestTsMs: TS0 + 115000 },
+          ],
+          recentAlerts: [ddAlert1, ddAlert2],
+        },
+      ],
+    },
+  };
+
+  function MockES() { this.readyState = 1; }
+  MockES.prototype.addEventListener = function () {};
+  MockES.prototype.close = function () {};
+  const vmTimers = [];
+  const sandbox = {
+    window: { localStorage: { getItem() { return null; }, setItem() {} }, matchMedia() { return { matches: false }; }, EventSource: MockES, devicePixelRatio: 1, addEventListener() {}, removeEventListener() {} },
+    location: { search: '', pathname: '/' },
+    history: { replaceState() {} },
+    document: { hidden: false, activeElement: null, documentElement: htmlEl, body: bodyEl, getElementById: getEl, querySelectorAll(sel) { return queryInside(htmlEl, sel); }, createElement(t) { return makeEl(t); }, createElementNS(_ns, t) { return makeEl(t); }, createTextNode(s) { return { textContent: s }; }, addEventListener(n, fn) { (docListeners[n] ||= []).push(fn); } },
+    getComputedStyle() { return { getPropertyValue() { return ''; } }; },
+    EventSource: MockES,
+    URLSearchParams,
+    setTimeout(fn) { vmTimers.push(fn); return vmTimers.length; },
+    clearTimeout() {},
+    setInterval() { return 1; },
+    clearInterval() {},
+    fetch(url) {
+      const u = String(url);
+      if (u.startsWith('/api/snapshot')) return Promise.resolve({ status: 200, ok: true, json: async () => mockSnap });
+      if (u.startsWith('/api/timeseries')) return Promise.resolve({ status: 200, ok: true, json: async () => ({ startMs: TS0, endMs: TS0 + 180000, effectiveBucketMs: 60000, autoCoarsened: false, summary: { savedTokens: 0, negativeTokens: 0, netTokens: 0 }, projects: [], buckets: [] }) });
+      return Promise.resolve({ status: 200, ok: true, json: async () => ({ projects: [] }) });
+    },
+  };
+
+  vm.runInNewContext(appCode, sandbox);
+  for (let i = 0; i < 4; i++) {
+    while (vmTimers.length > 0) vmTimers.shift()();
+    await new Promise((r) => setImmediate(r));
+  }
+
+  const rowNames = () => queryInside(getEl('proj-rows'), '.proj-name-text').map((el) => el.textContent);
+
+  // 1. Chart 1 default & column click sorting (ascending / descending)
+  assert.deepEqual(rowNames(), ['zeta', 'mid', 'alpha'], 'default sort is saved desc');
+  assert.equal(getEl('chart1-head-saved').getAttribute('aria-sort'), 'descending');
+
+  getEl('sort-btn-saved').trigger('click');
+  assert.deepEqual(rowNames(), ['alpha', 'mid', 'zeta'], 'clicking saved toggles to asc');
+  assert.equal(getEl('chart1-head-saved').getAttribute('aria-sort'), 'ascending');
+  assert.equal(getEl('sort-btn-saved').classList.contains('sort-asc'), true);
+
+  getEl('sort-btn-project').trigger('click');
+  assert.deepEqual(rowNames(), ['alpha', 'mid', 'zeta'], 'project defaults to asc');
+  assert.equal(getEl('chart1-head-proj').getAttribute('aria-sort'), 'ascending');
+  getEl('sort-btn-project').trigger('click');
+  assert.deepEqual(rowNames(), ['zeta', 'mid', 'alpha'], 'project second click sorts desc');
+  assert.equal(getEl('chart1-head-proj').getAttribute('aria-sort'), 'descending');
+
+  getEl('sort-btn-scale').trigger('click');
+  assert.deepEqual(rowNames(), ['mid', 'alpha', 'zeta'], 'scale sorts by P90-P50 spread desc');
+  getEl('sort-btn-scale').trigger('click');
+  assert.deepEqual(rowNames(), ['zeta', 'alpha', 'mid'], 'scale second click sorts asc');
+
+  getEl('sort-btn-p50').trigger('click');
+  assert.deepEqual(rowNames(), ['zeta', 'alpha', 'mid'], 'p50 sorts desc');
+  getEl('sort-btn-p50').trigger('click');
+  assert.deepEqual(rowNames(), ['mid', 'alpha', 'zeta'], 'p50 second click sorts asc');
+
+  getEl('sort-btn-p90').trigger('click');
+  assert.deepEqual(rowNames(), ['mid', 'alpha', 'zeta'], 'p90 sorts desc');
+  getEl('sort-btn-p90').trigger('click');
+  assert.deepEqual(rowNames(), ['zeta', 'alpha', 'mid'], 'p90 second click sorts asc');
+
+  getEl('sort-btn-pct').trigger('click');
+  assert.deepEqual(rowNames(), ['mid', 'alpha', 'zeta'], 'pct sorts desc');
+  getEl('sort-btn-pct').trigger('click');
+  assert.deepEqual(rowNames(), ['zeta', 'alpha', 'mid'], 'pct second click sorts asc');
+
+  // 2. Gate Health filtering (including alerts outside top-50 global slice) and zero-match empty state
+  assert.equal(getEl('health-count').textContent, '2 of 53 events');
+  assert.equal(getEl('hf-ALL').textContent, 'All (53)');
+  assert.equal(getEl('hf-FIREWALL').textContent, 'FIREWALL (2)');
+  assert.equal(getEl('hf-DELEGATE').textContent, 'DELEGATE');
+
+  getEl('hf-FIREWALL').trigger('click');
+  assert.equal(getEl('health-count').textContent, '2 FIREWALL');
+  assert.equal(getEl('hf-FIREWALL').getAttribute('aria-pressed'), 'true');
+  assert.equal(getEl('health-list').children.length, 2, 'FIREWALL filter restores alerts from gateHealthSummary.recentAlerts');
+
+  getEl('hf-DELEGATE').trigger('click');
+  assert.equal(getEl('health-count').textContent, '0 DELEGATE');
+  assert.match(getEl('health-list').children[0].textContent || queryInside(getEl('health-list'), '.health-msg')[0].textContent, /No DELEGATE events/);
+
+  // 3. Group by event + expand/collapse + Streamer Mode masking inside grouped cards
+  getEl('hf-ALL').trigger('click');
+  healthToggleBtn.trigger('click');
+  assert.equal(healthToggleBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(getEl('health-count').textContent, '3 groups / 53 events');
+  const groupCards = queryInside(getEl('health-list'), '.health-group-card');
+  assert.equal(groupCards.length, 3, 'renders 3 grouped event cards');
+  const groupTotals = queryInside(getEl('health-list'), '.health-group-total').map((el) => el.textContent);
+  assert.deepEqual(groupTotals, ['2 events', '1 event', '50 events']);
+  const groupMsgs = queryInside(getEl('health-list'), '.health-msg').map((el) => el.textContent);
+  assert.match(groupMsgs[0], /Peak 150,000 tokens/);
+  assert.match(groupMsgs[1], /Total retry cost: 450/);
+  assert.match(groupMsgs[2], /Total avoided: 12,000/);
+
+  const fwHeadBtn = queryInside(groupCards[0], '.health-group-head')[0];
+  assert.equal(fwHeadBtn.getAttribute('aria-expanded'), 'false');
+  fwHeadBtn.trigger('click');
+  const expandedCards = queryInside(getEl('health-list'), '.health-group-card');
+  const fwHeadAfter = queryInside(expandedCards[0], '.health-group-head')[0];
+  assert.equal(fwHeadAfter.getAttribute('aria-expanded'), 'true');
+  const nestedRows = queryInside(expandedCards[0], '.health-group-items .health-row');
+  assert.equal(nestedRows.length, 2, 'expanding FIREWALL group renders its 2 recent alerts');
+
+  // Streamer Mode masks project chips in grouped cards, nested alerts, and sorts masked names alphabetically
+  getEl('sort-btn-project').trigger('click');
+  getEl('toggle-streamer').trigger('click');
+  assert.ok(rowNames().every((n) => /^Project #\d+$/.test(n)), 'Chart 1 sorted with Streamer Mode masks');
+  const maskedHealthProjects = queryInside(getEl('health-list'), '.health-proj').map((el) => el.textContent);
+  assert.ok(maskedHealthProjects.some((t) => /^Project #\d+/.test(t)), 'grouped health projects masked in Streamer Mode');
+  assert.equal(maskedHealthProjects.some((t) => /\bzeta\b|\balpha\b|\bmid\b/.test(t)), false, 'no raw project names leak in Gate Health under Streamer Mode');
+
+  // Collapse FIREWALL group
+  const fwHeadToCollapse = queryInside(queryInside(getEl('health-list'), '.health-group-card')[0], '.health-group-head')[0];
+  fwHeadToCollapse.trigger('click');
+  assert.equal(queryInside(getEl('health-list'), '.health-group-items').length, 0, 'clicking group header collapses items');
+});
+
+test('Tier 1b credits hook-enforced slicing on adaptively denied <= 32 KB file (e.g. 20 KB at max 300-line span)', () => {
+  const fileMid = '/repo/mid.md';
+  const line = (i) => 'm'.repeat(46); // ~50 bytes/line with prefix -> 400 lines ~= 20 KB
+  const recordsEnforced = [
+    planner(1, 1, { calls: [readCall(fileMid)] }),
+    denied(2, 2, rangeMsg('mid.md', 20000, 400, 300)),
+    planner(3, 3, { calls: [readCall(fileMid, 1, 150)], input: 2000, cacheRead: 1000, output: 100 }),
+    generic(4, 4, listing(1, 150, 400, line)),
+    planner(5, 5, { calls: [], input: 2200, cacheRead: 1200, output: 100 }),
+  ];
+  const aEnforced = E.analyzeConversation(recordsEnforced, { convId: 'conv-1b-adaptive-enf', bytesPerToken: 4.0 });
+  const ev1bEnf = aEnforced.events.filter((e) => e.tier === '1b');
+  assert.equal(ev1bEnf.length, 1, 'adaptively denied 20 KB file receives Tier 1b credit');
+  assert.equal(ev1bEnf[0].enforced, true, 'credited Tier 1b event is marked hook-enforced');
+  assert.ok(ev1bEnf[0].uncached > 0, 'Tier 1b uncached savings > 0');
+
+  // Same 20 KB file read bounded voluntarily WITHOUT deny_range remains excluded from Tier 1b
+  const recordsVoluntary = [
+    planner(1, 1, { calls: [readCall(fileMid, 1, 150)], input: 2000, cacheRead: 1000, output: 100 }),
+    generic(2, 2, listing(1, 150, 400, line)),
+    planner(3, 3, { calls: [], input: 2200, cacheRead: 1200, output: 100 }),
+  ];
+  const aVol = E.analyzeConversation(recordsVoluntary, { convId: 'conv-1b-adaptive-vol', bytesPerToken: 4.0 });
+  assert.equal(aVol.events.filter((e) => e.tier === '1b').length, 0, 'voluntary bounded read on <= 32 KB file stays excluded');
+});
+
+test('Stage 2: Chart 2 compactions bucket alignment & rolling invariance (Antigravity + Claude)', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-s2-comp-'));
+  const brain = path.join(tmp, 'brain');
+  const claudeRoot = path.join(tmp, 'claude');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(path.join(claudeRoot, 'proj-c'), { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const ID_AG = '66666666-0000-4000-8000-000000000001';
+  const ID_CL = '66666666-0000-4000-8000-000000000002';
+  const fileBig = '/w/big.js';
+  const bigLine = () => 'x'.repeat(55);
+
+  // Antigravity: compaction CHECKPOINT at TS0 + 75s (minute TS0 + 60s)
+  writeTranscript(brain, ID_AG, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(10), content: 'inspect' },
+    planner(1, 20, { input: 2000, cacheRead: 1000, output: 100, calls: [readCall(fileBig, 1, 100)] }),
+    generic(2, 21, listing(1, 100, 1000, bigLine)),
+    { step_index: 3, source: 'SYSTEM', type: 'CHECKPOINT', created_at: iso(75), content: '# Resuming from a compaction of 1 turns' },
+    planner(4, 80, { input: 1500, cacheRead: 500, output: 100 }),
+  ]);
+
+  // Claude: compact_boundary without timestamp (falls back to first epoch-1 turn at iso(190), minute TS0 + 180s)
+  // followed by isCompactSummary (must count as ONE compaction, not two).
+  const clLines = [
+    { type: 'user', timestamp: iso(125), cwd: '/w/proj', message: { role: 'user', content: 'read' } },
+    {
+      type: 'assistant', timestamp: iso(130),
+      message: {
+        id: 'm1', model: 'claude-sonnet-4',
+        usage: { input_tokens: 800, cache_creation_input_tokens: 200, cache_read_input_tokens: 1000, output_tokens: 50 },
+        content: [{ type: 'tool_use', id: 'tu1', name: 'Read', input: { file_path: '/w/proj/a.js', offset: 1, limit: 50 } }],
+      },
+    },
+    {
+      type: 'user', timestamp: iso(132),
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: '1: ok\n2: ok' }] },
+      toolUseResult: { type: 'text', file: { filePath: '/w/proj/a.js', content: 'ok\nok', numLines: 2, startLine: 1, totalLines: 2 } },
+    },
+    { type: 'system', subtype: 'compact_boundary' },
+    { type: 'user', timestamp: iso(188), isCompactSummary: true, message: { role: 'user', content: 'summary' } },
+    {
+      type: 'assistant', timestamp: iso(190),
+      message: {
+        id: 'm2', model: 'claude-sonnet-4',
+        usage: { input_tokens: 400, cache_creation_input_tokens: 0, cache_read_input_tokens: 500, output_tokens: 40 },
+        content: [],
+      },
+    },
+  ];
+  fs.writeFileSync(path.join(claudeRoot, 'proj-c', ID_CL + '.jsonl'), clLines.map((r) => JSON.stringify(r)).join('\n') + '\n');
+
+  const idx = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    claudeProjectsRoots: [claudeRoot],
+    telemetryDir: tel,
+    pricingPath: null,
+    watchTelemetry: false,
+    now: () => TS0 + 600000,
+    resolveIdentity: () => ({ projId: 'p-comp', projName: 'comp-proj' }),
+  });
+
+  try {
+    await idx.start();
+    const q1 = S.parseQueryParams(new URLSearchParams({
+      mode: '1', tier: 'verified', cohort: 'all',
+      startMs: String(TS0), endMs: String(TS0 + 600000), bucket: '1m',
+    }));
+    const q2 = S.parseQueryParams(new URLSearchParams({
+      mode: '1', tier: 'verified', cohort: 'all',
+      startMs: String(TS0 + 60000), endMs: String(TS0 + 660000), bucket: '1m',
+    }));
+    const ts1 = S.buildTimeseriesPayload(idx, q1, TS0 + 600000);
+    const ts2 = S.buildTimeseriesPayload(idx, q2, TS0 + 660000);
+    assert.equal(ts1.summary.compactions, 2);
+    assert.equal(ts2.summary.compactions, 2);
+
+    const b1Min1 = ts1.buckets.find((b) => b.tsMs === TS0 + 60000);
+    const b1Min3 = ts1.buckets.find((b) => b.tsMs === TS0 + 180000);
+    const b2Min1 = ts2.buckets.find((b) => b.tsMs === TS0 + 60000);
+    const b2Min3 = ts2.buckets.find((b) => b.tsMs === TS0 + 180000);
+    assert.equal(b1Min1.compactions, 1);
+    assert.equal(b1Min3.compactions, 1);
+    assert.deepEqual(b2Min1, b1Min1, 'completed compaction bucket stays invariant across rolling refresh');
+    assert.deepEqual(b2Min3, b1Min3, 'completed Claude compaction bucket stays invariant across rolling refresh');
+
+    const q4 = S.parseQueryParams(new URLSearchParams({
+      mode: '4', tier: 'verified', cohort: 'all',
+      startMs: String(TS0), endMs: String(TS0 + 600000), bucket: '1m',
+    }));
+    const ts4 = S.buildTimeseriesPayload(idx, q4, TS0 + 600000);
+    assert.equal(ts4.summary.compactions, 2);
+    assert.equal(ts4.buckets.find((b) => b.tsMs === TS0 + 60000).compactions, 1);
+    assert.equal(ts4.buckets.find((b) => b.tsMs === TS0 + 180000).compactions, 1);
+  } finally {
+    idx.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Stage 2: /api/sessions anonymization, project & event filtering, limit clamping, and HEAD', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-s2-sess-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const ID_FW = '77777777-0000-4000-8000-000000000001';
+  const ID_RT = '77777777-0000-4000-8000-000000000002';
+  const ID_CLN = '77777777-0000-4000-8000-000000000003';
+
+  const bigLine = () => 'f'.repeat(50);
+  // Session 1 (proj-alpha): hits FIREWALL (>= 135K) + DENY_DUP
+  writeTranscript(brain, ID_FW, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'fw' },
+    planner(1, 10, { input: 10000, cacheRead: 130000, output: 200, calls: [readCall('/alpha/a.js', 1, 10)] }),
+    generic(2, 11, listing(1, 10, 10, bigLine)),
+    planner(3, 20, { input: 2000, cacheRead: 138000, output: 150, calls: [readCall('/alpha/a.js', 1, 10)] }),
+    denied(4, 21, dupMsg('a.js', 'abcd1234', 2)),
+    planner(5, 30, { input: 1000, cacheRead: 140000, output: 100 }),
+  ]);
+
+  // Session 2 (proj-beta): hits RETRY_TAX (1c)
+  writeTranscript(brain, ID_RT, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(100), content: 'rt' },
+    planner(1, 110, { input: 1000, cacheRead: 1000, output: 50, calls: [readCall('/beta/b.js')] }),
+    denied(2, 111, rangeMsg('b.js', 50000, 1000, 600)),
+    planner(3, 120, { input: 800, cacheRead: 1200, output: 80, calls: [readCall('/beta/b.js', 1, 50)] }),
+    generic(4, 121, listing(1, 50, 1000, bigLine)),
+    planner(5, 130, { input: 900, cacheRead: 1500, output: 90 }),
+  ]);
+
+  // Session 3 (proj-alpha): clean newest session with no alerts
+  writeTranscript(brain, ID_CLN, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(200), content: 'clean' },
+    planner(1, 210, { input: 500, cacheRead: 500, output: 60, calls: [readCall('/alpha/c.js', 1, 20)] }),
+    generic(2, 211, listing(1, 20, 20, bigLine)),
+  ]);
+
+  let srv = null;
+  try {
+    srv = S.createDashboardServer({
+      port: 0,
+      now: () => TS0 + 400000,
+      indexerOptions: {
+        brainRoots: [{ path: brain, env: 'ide' }],
+        telemetryDir: tel,
+        pricingPath: null,
+        watchTelemetry: false,
+        inferWorkspace: (paths) => (Array.isArray(paths) && paths.some((p) => String(p).includes('beta')))
+          ? path.join(tmp, 'ws-beta')
+          : path.join(tmp, 'ws-alpha'),
+        resolveIdentity: (ws) => ws && ws.includes('beta')
+          ? { projId: 'proj-beta', projName: 'beta-app' }
+          : { projId: 'proj-alpha', projName: 'alpha-app' },
+      },
+    });
+    const info = await srv.start();
+    const auth = { Authorization: 'Bearer ' + info.launchToken };
+
+    const allRes = await httpReq(info.port, '/api/sessions?mode=1&tier=verified&cohort=all&window=all', { headers: auth });
+    assert.equal(allRes.status, 200);
+    assert.equal(allRes.json.totalMatching, 3);
+    assert.equal(allRes.json.limit, 100);
+    assert.deepEqual(
+      allRes.json.sessions.map((s) => [s.sessionIndex, s.sessionLabel, s.projId]),
+      [[1, 'Session #1', 'proj-alpha'], [2, 'Session #2', 'proj-beta'], [3, 'Session #3', 'proj-alpha']],
+    );
+    assert.equal(allRes.json.sessions[0].lastActiveMs, TS0 + 210000);
+    assert.equal(allRes.json.sessions[2].firewallZone, 'FIREWALL');
+    assert.deepEqual(allRes.json.sessions[2].alerts, ['FIREWALL', 'DENY_DUP']);
+    assert.ok(allRes.json.sessions[1].alerts.includes('RETRY_TAX'));
+
+    // Strict anonymization check: zero convIds, rootIds, members, or raw OS paths.
+    for (const s of allRes.json.sessions) {
+      assert.equal('convId' in s, false);
+      assert.equal('rootId' in s, false);
+      assert.equal('members' in s, false);
+    }
+    assert.equal(allRes.text.includes(ID_FW), false);
+    assert.equal(allRes.text.includes(ID_RT), false);
+    assert.equal(allRes.text.includes(ID_CLN), false);
+    assert.equal(allRes.text.includes(tmp), false);
+
+    const byProj = (await httpReq(info.port, '/api/sessions?cohort=all&window=all&projects=proj-beta', { headers: auth })).json;
+    assert.equal(byProj.totalMatching, 1);
+    assert.equal(byProj.sessions[0].projId, 'proj-beta');
+
+    const byEv = (await httpReq(info.port, '/api/sessions?cohort=all&window=all&event=FIREWALL', { headers: auth })).json;
+    assert.equal(byEv.totalMatching, 1);
+    assert.equal(byEv.event, 'FIREWALL');
+    assert.deepEqual(byEv.sessions[0].alerts, ['FIREWALL', 'DENY_DUP']);
+
+    const clampLow = (await httpReq(info.port, '/api/sessions?cohort=all&window=all&limit=0', { headers: auth })).json;
+    assert.equal(clampLow.limit, 1);
+    assert.equal(clampLow.sessions.length, 1);
+    assert.equal(clampLow.totalMatching, 3);
+
+    const clampHigh = (await httpReq(info.port, '/api/sessions?cohort=all&window=all&limit=999', { headers: auth })).json;
+    assert.equal(clampHigh.limit, 200);
+    assert.equal(clampHigh.sessions.length, 3);
+
+    const headRes = await httpReq(info.port, '/api/sessions?cohort=all', { method: 'HEAD', headers: auth });
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.text, '');
+    assert.equal(headRes.headers['x-content-type-options'], 'nosniff');
+  } finally {
+    if (srv) await srv.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Stage 2: usageBreakdown, Mode 1 weights, efficiency, byModel pricing, and abScorecard', async () => {
+  const { loadPricingConfig } = require('../dashboard/indexer');
+  assert.equal(E.actualValue({ input: 1500, rawInput: 500, cacheCreate: 1000, cacheRead: 2000, output: 500, ctx: 3500 }, 1), 2200);
+  assert.equal(
+    E.actualValue({ input: 1500, rawInput: 500, cacheCreate: 1000, cacheRead: 2000, output: 500, ctx: 3500 }, 1, 0.1, { outputWeight: 1, cacheWriteWeight: 1 }),
+    2200,
+  );
+  assert.equal(
+    E.actualValue({ input: 1500, rawInput: 500, cacheCreate: 1000, cacheRead: 2000, output: 500, ctx: 3500 }, 1, 0.1, { outputWeight: 5, cacheWriteWeight: 2 }),
+    5200,
+  );
+
+  // Sequential multi-slice count checks consecutive distinct bounded reads on the same file.
+  const sliceConv = E.analyzeConversation([
+    planner(1, 10, { calls: [readCall('/s/file.js', 1, 50)] }),
+    generic(2, 11, listing(1, 50, 200, () => 's'.repeat(20))),
+    planner(3, 20, { calls: [readCall('/s/file.js', 51, 100)] }),
+    generic(4, 21, listing(51, 100, 200, () => 's'.repeat(20))),
+    planner(5, 30, { calls: [readCall('/s/file.js', 51, 100)] }),
+    generic(6, 31, listing(51, 100, 200, () => 's'.repeat(20))),
+  ], { convId: 'conv-slices' });
+  assert.equal(sliceConv.sequentialMultiSliceCount, 1);
+
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-s2-snap-'));
+  const brain = path.join(tmp, 'brain');
+  const claudeRoot = path.join(tmp, 'claude');
+  const tel = path.join(tmp, 'tel');
+  const abDir = path.join(tmp, 'ab-results');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(path.join(claudeRoot, 'proj-m'), { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+  fs.mkdirSync(path.join(abDir, 'run-1'), { recursive: true });
+
+  // Fail-open pricing tests.
+  const missingPricing = path.join(tmp, 'missing.json');
+  assert.deepEqual(loadPricingConfig(missingPricing), { loaded: false, models: {} });
+  const badPricing = path.join(tmp, 'bad.json');
+  fs.writeFileSync(badPricing, '{not-json');
+  assert.deepEqual(loadPricingConfig(badPricing), { loaded: false, models: {} });
+  const negPricing = path.join(tmp, 'neg.json');
+  fs.writeFileSync(negPricing, JSON.stringify({
+    models: {
+      bad: { inputPer1M: -1, outputPer1M: 5 },
+      good: { inputPer1M: 2, outputPer1M: 10 },
+    },
+  }));
+  const negLoaded = loadPricingConfig(negPricing);
+  assert.equal(negLoaded.loaded, true);
+  assert.equal('bad' in negLoaded.models, false);
+  assert.equal(negLoaded.models.good.cacheWritePer1M, 0);
+  assert.equal(negLoaded.models.good.longCtxMultiplier, 1);
+
+  // Paired ab-summary.json without cumCacheCreate (verifies null when absent across paired runs).
+  const abSummary = {
+    tgOff: {
+      wallSeconds: 100,
+      combinedTotal: { cumCtx: 100000, cumUncachedIn: 20000, cumCacheRead: 80000, cumOut: 4000, turns: 10, totalReads: 8, blockedReads: 0 },
+    },
+    tgOn: {
+      wallSeconds: 80,
+      combinedTotal: { cumCtx: 75000, cumUncachedIn: 15000, cumCacheRead: 60000, cumOut: 3000, turns: 8, totalReads: 6, blockedReads: 2 },
+    },
+  };
+  fs.writeFileSync(path.join(abDir, 'run-1', 'ab-summary.json'), JSON.stringify(abSummary));
+
+  // Governed Claude conversation with 2 turns (1 long-context >= 200k), 1 retry turn, and sequential slicing.
+  const ID_CL = '88888888-0000-4000-8000-000000000001';
+  const clRecs = [
+    { type: 'user', timestamp: iso(0), cwd: '/w/p', message: { role: 'user', content: 'start' } },
+    {
+      type: 'assistant', timestamp: iso(10),
+      message: {
+        id: 'cm1', model: 'claude-sonnet-4',
+        usage: { input_tokens: 1000, cache_creation_input_tokens: 2000, cache_read_input_tokens: 10000, output_tokens: 200 },
+        content: [{ type: 'tool_use', id: 'ctu1', name: 'Read', input: { file_path: '/w/p/big.js' } }],
+      },
+    },
+    {
+      type: 'user', timestamp: iso(12),
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'ctu1', is_error: true, content: 'tool call denied by pre-tool hook: big.js is 50000 bytes (1000 lines). Pass both StartLine and EndLine (max 600-line span, e.g. StartLine: 1, EndLine: 600) ' }],
+      },
+    },
+    {
+      type: 'assistant', timestamp: iso(20),
+      message: {
+        id: 'cm2', model: 'claude-sonnet-4',
+        usage: { input_tokens: 5000, cache_creation_input_tokens: 10000, cache_read_input_tokens: 200000, output_tokens: 500 },
+        content: [{ type: 'tool_use', id: 'ctu2', name: 'Read', input: { file_path: '/w/p/big.js', offset: 1, limit: 100 } }],
+      },
+    },
+    {
+      type: 'user', timestamp: iso(22),
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ctu2', content: '1: a\n2: b' }] },
+      toolUseResult: { type: 'text', file: { filePath: '/w/p/big.js', content: 'a\nb', numLines: 2, startLine: 1, totalLines: 1000 } },
+    },
+    {
+      type: 'assistant', timestamp: iso(30),
+      message: {
+        id: 'cm3', model: 'claude-sonnet-4',
+        usage: { input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 50000, output_tokens: 100 },
+        content: [{ type: 'tool_use', id: 'ctu3', name: 'Read', input: { file_path: '/w/p/big.js', offset: 101, limit: 100 } }],
+      },
+    },
+    {
+      type: 'user', timestamp: iso(32),
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ctu3', content: '101: c\n102: d' }] },
+      toolUseResult: { type: 'text', file: { filePath: '/w/p/big.js', content: 'c\nd', numLines: 2, startLine: 101, totalLines: 1000 } },
+    },
+  ];
+  fs.writeFileSync(path.join(claudeRoot, 'proj-m', ID_CL + '.jsonl'), clRecs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+
+  // Ungoverned Antigravity conversation (model: 'unconfigured-model')
+  const ID_AG = '88888888-0000-4000-8000-000000000002';
+  writeTranscript(brain, ID_AG, [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(40), content: 'ag' },
+    { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(50), model: 'unconfigured-model', input_tokens: 1000, cache_read_tokens: 3000, output_tokens: 300, thinking: '', tool_calls: [readCall('/w/p/small.js', 1, 10)] },
+    generic(2, 51, listing(1, 10, 10, () => 'u'.repeat(20))),
+  ]);
+
+  const validPricing = path.join(tmp, 'pricing.local.json');
+  fs.writeFileSync(validPricing, JSON.stringify({
+    models: {
+      'claude-sonnet-4': {
+        inputPer1M: 3.0,
+        cacheWritePer1M: 3.75,
+        cacheReadPer1M: 0.3,
+        outputPer1M: 15.0,
+        longCtxThreshold: 200000,
+        longCtxMultiplier: 2.0,
+      },
+    },
+  }));
+
+  let srvUnpriced = null;
+  let srvPriced = null;
+  try {
+    srvUnpriced = S.createDashboardServer({
+      port: 0,
+      now: () => TS0 + 200000,
+      indexerOptions: {
+        brainRoots: [{ path: brain, env: 'ide' }],
+        claudeProjectsRoots: [claudeRoot],
+        telemetryDir: tel,
+        abResultsDir: abDir,
+        pricingPath: missingPricing,
+        watchTelemetry: false,
+        resolveIdentity: () => ({ projId: 'proj-m', projName: 'model-proj' }),
+      },
+    });
+    const info1 = await srvUnpriced.start();
+    const auth1 = { Authorization: 'Bearer ' + info1.launchToken };
+    const snap1 = (await httpReq(info1.port, '/api/snapshot?mode=1&tier=verified&cohort=all&window=all', { headers: auth1 })).json;
+    assert.equal(snap1.meta.pricingConfigured, false);
+    assert.equal(snap1.meta.outputWeight, 1);
+    assert.equal(snap1.meta.cacheWriteWeight, 1);
+    for (const m of snap1.byModel) {
+      assert.equal(m.priced, false);
+      assert.equal(m.estimatedUsd, null);
+    }
+    assert.ok(snap1.abScorecard);
+    assert.equal(snap1.abScorecard.summaryCount, 1);
+    assert.equal(snap1.abScorecard.rawSavingsRatePct, 25);
+    assert.equal(snap1.abScorecard.cumCtx.delta, -25000);
+    assert.equal(snap1.abScorecard.cumCtx.deltaPct, -25);
+    assert.equal(snap1.abScorecard.cumCacheCreate, null);
+    assert.equal(snap1.abScorecard.wallSeconds.delta, -20);
+
+    await srvUnpriced.stop();
+    srvUnpriced = null;
+
+    srvPriced = S.createDashboardServer({
+      port: 0,
+      now: () => TS0 + 200000,
+      indexerOptions: {
+        brainRoots: [{ path: brain, env: 'ide' }],
+        claudeProjectsRoots: [claudeRoot],
+        telemetryDir: tel,
+        abResultsDir: abDir,
+        pricingPath: validPricing,
+        watchTelemetry: false,
+        resolveIdentity: () => ({ projId: 'proj-m', projName: 'model-proj' }),
+      },
+    });
+    const info2 = await srvPriced.start();
+    const auth2 = { Authorization: 'Bearer ' + info2.launchToken };
+    const snapBase = (await httpReq(info2.port, '/api/snapshot?mode=1&tier=verified&cohort=all&window=all', { headers: auth2 })).json;
+    const snapExplicitDef = (await httpReq(info2.port, '/api/snapshot?mode=1&tier=verified&cohort=all&window=all&outputWeight=1&cacheWriteWeight=1', { headers: auth2 })).json;
+    assert.equal(snapBase.overall.actualTokens, snapExplicitDef.overall.actualTokens);
+
+    const snapWeighted = (await httpReq(info2.port, '/api/snapshot?mode=1&tier=verified&cohort=all&window=all&outputWeight=5&cacheWriteWeight=1.25', { headers: auth2 })).json;
+    assert.equal(snapWeighted.meta.outputWeight, 5);
+    assert.equal(snapWeighted.meta.cacheWriteWeight, 1.25);
+    assert.ok(snapWeighted.overall.actualTokens > snapBase.overall.actualTokens);
+    assert.equal(snapWeighted.kpis.totalActualTokens, snapWeighted.overall.actualTokens);
+
+    assert.equal(snapBase.meta.pricingConfigured, true);
+    assert.deepEqual(snapBase.usageBreakdown, {
+      rawInputTokens: 8000,
+      cacheCreateTokens: 12000,
+      cacheReadTokens: 263000,
+      outputTokens: 1100,
+      totalInputTokens: 283000,
+      cacheHitRatePct: (263000 / 283000) * 100,
+      outputSharePct: (1100 / 284100) * 100,
+      longContextTurns200k: 1,
+      totalTurns: 4,
+      compactionCount: 0,
+    });
+
+    assert.equal(snapBase.efficiency.userPrompts, 2);
+    assert.equal(snapBase.efficiency.turnsPerPrompt, 2);
+    assert.equal(snapBase.efficiency.outputPerPrompt, 550);
+    assert.equal(snapBase.efficiency.denialRetryTurns, 1);
+    assert.equal(snapBase.efficiency.denialRetryRatePct, 25);
+    assert.equal(snapBase.efficiency.sequentialMultiSliceCount, 1);
+    assert.ok(snapBase.efficiency.frictionPenaltyTokens > 0);
+    assert.ok(snapBase.efficiency.grossPositiveSavedTokens >= 0);
+    assert.equal(snapBase.efficiency.observationalByCohort.governed.treeCount, 1);
+    assert.equal(snapBase.efficiency.observationalByCohort.governed.turnsPerPrompt, 3);
+    assert.equal(snapBase.efficiency.observationalByCohort.ungoverned.treeCount, 1);
+    assert.equal(snapBase.efficiency.observationalByCohort.ungoverned.turnsPerPrompt, 1);
+    assert.equal(snapBase.efficiency.observationalByCohort.ungoverned.cacheHitRatePct, 75);
+
+    const claudeModel = snapBase.byModel.find((m) => m.model === 'claude-sonnet-4');
+    const unconfModel = snapBase.byModel.find((m) => m.model === 'unconfigured-model');
+    assert.equal(claudeModel.priced, true);
+    assert.equal(claudeModel.longContextTurns200k, 1);
+    // Turn 1: (1000*3 + 2000*3.75 + 10000*0.3 + 200*15)/1e6 = 0.0165
+    // Turn 2 (ctx=215000 >= 200k -> 2x): ((5000*3 + 10000*3.75 + 200000*0.3 + 500*15)/1e6)*2 = 0.12*2 = 0.24
+    // Turn 3: (1000*3 + 0 + 50000*0.3 + 100*15)/1e6 = 0.0195
+    // Total = 0.276
+    assert.ok(Math.abs(claudeModel.estimatedUsd - 0.276) < 1e-9, `expected 0.276, got ${claudeModel.estimatedUsd}`);
+    assert.equal(unconfModel.priced, false);
+    assert.equal(unconfModel.estimatedUsd, null);
+  } finally {
+    if (srvUnpriced) await srvUnpriced.stop();
+    if (srvPriced) await srvPriced.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function createStage3FrontendHarness({ getSnap, getTs, getSessions }) {
+  const vm = require('node:vm');
+  const pubDir = path.join(__dirname, '..', 'dashboard', 'public');
+  const html = fs.readFileSync(path.join(pubDir, 'index.html'), 'utf8');
+  const appCode = fs.readFileSync(path.join(pubDir, 'app.js'), 'utf8');
+
+  const byId = new Map();
+  const docListeners = {};
+  const fetchUrls = [];
+  const vmTimers = [];
+
+  const canvasTrace = {
+    lineDashCalls: [],
+    moveToCalls: [],
+    lineToCalls: [],
+    fillTextCalls: [],
+    fillRectCalls: [],
+    strokeRectCalls: [],
+    strokeCalls: 0,
+  };
+  const mockCtx2d = {
+    fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: 'left', textBaseline: 'alphabetic', globalAlpha: 1,
+    save() {}, restore() {}, scale() {}, setTransform() {}, clearRect() {},
+    fillRect(x, y, w, h) { canvasTrace.fillRectCalls.push({ x, y, w, h, fillStyle: this.fillStyle }); },
+    strokeRect(x, y, w, h) { canvasTrace.strokeRectCalls.push({ x, y, w, h, strokeStyle: this.strokeStyle }); },
+    beginPath() {},
+    moveTo(x, y) { canvasTrace.moveToCalls.push({ x, y }); },
+    lineTo(x, y) { canvasTrace.lineToCalls.push({ x, y }); },
+    bezierCurveTo() {}, quadraticCurveTo() {}, arc() {}, closePath() {},
+    fill() {},
+    stroke() { canvasTrace.strokeCalls += 1; },
+    setLineDash(arr) { canvasTrace.lineDashCalls.push(Array.isArray(arr) ? arr.slice() : []); },
+    fillText(text, x, y) { canvasTrace.fillTextCalls.push({ text: String(text), x, y, fillStyle: this.fillStyle }); },
+    measureText(t) { return { width: String(t || '').length * 7 }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+  };
+
+  function parseSelector(sel) {
+    return sel.trim().split(/\s+/).map((part) => {
+      const mId = part.match(/#([A-Za-z0-9_-]+)/);
+      const mTag = part.match(/^([A-Za-z0-9_-]+)/);
+      const classes = [...part.matchAll(/\.([A-Za-z0-9_-]+)/g)].map((m) => m[1]);
+      const attrs = [...part.matchAll(/\[([A-Za-z0-9_-]+)(?:="([^"]*)")?\]/g)].map((m) => [m[1], m[2]]);
+      return { id: mId ? mId[1] : null, tag: mTag ? mTag[1].toUpperCase() : null, classes, attrs };
+    });
+  }
+  function matchSimple(el, spec) {
+    if (!el || typeof el !== 'object') return false;
+    if (spec.id && el.id !== spec.id) return false;
+    if (spec.tag && el.tagName !== spec.tag) return false;
+    for (const c of spec.classes) if (!el.classList || !el.classList.contains(c)) return false;
+    for (const [k, v] of spec.attrs) {
+      const got = typeof el.getAttribute === 'function' ? el.getAttribute(k) : '';
+      if ((got === null || got === '') && (!el._hasAttr || !el._hasAttr(k))) return false;
+      if (v !== undefined && got !== v) return false;
+    }
+    return true;
+  }
+  function matchComplex(el, parts) {
+    if (!matchSimple(el, parts[parts.length - 1])) return false;
+    let cur = el.parentElement;
+    for (let i = parts.length - 2; i >= 0; i--) {
+      while (cur && !matchSimple(cur, parts[i])) cur = cur.parentElement;
+      if (!cur) return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  }
+  function queryInside(root, sel) {
+    const out = [];
+    const groups = sel.split(',').map(parseSelector);
+    const seen = new Set();
+    const visit = (node) => {
+      for (const parts of groups) {
+        if (matchComplex(node, parts) && !seen.has(node)) {
+          seen.add(node);
+          out.push(node);
+        }
+      }
+      for (const ch of node.children || []) visit(ch);
+    };
+    for (const ch of root.children || []) visit(ch);
+    return out;
+  }
+  function textOf(node) {
+    if (!node || typeof node !== 'object') return '';
+    let out = typeof node.textContent === 'string' ? node.textContent : '';
+    for (const ch of node.children || []) {
+      out += textOf(ch);
+    }
+    return out;
+  }
+
+  let docObj = null;
+  function makeEl(tag = 'div', id = '', initAttrs = {}, initClasses = []) {
+    const attrs = new Map();
+    const classes = new Set(initClasses);
+    const listeners = {};
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      id,
+      style: {},
+      textContent: '',
+      value: id === 'filter-duration' || id === 'filter-depth' ? 'all' : '',
+      width: 640,
+      height: 240,
+      offsetWidth: id === 'timeseries-tooltip' ? 220 : 280,
+      offsetHeight: id === 'timeseries-tooltip' ? 180 : 96,
+      parentNode: null,
+      parentElement: null,
+      firstChild: null,
+      children: [],
+      _focusCount: 0,
+      _hasAttr(k) { return attrs.has(k); },
+      get className() { return [...classes].join(' '); },
+      set className(v) { classes.clear(); for (const c of String(v || '').trim().split(/\s+/)) if (c) classes.add(c); },
+      classList: {
+        add(...n) { for (const x of n) if (x) classes.add(x); },
+        remove(...n) { for (const x of n) classes.delete(x); },
+        toggle(x, force) { const nx = force === undefined ? !classes.has(x) : !!force; if (nx) classes.add(x); else classes.delete(x); return nx; },
+        contains(x) { return classes.has(x); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : ''; },
+      addEventListener(n, fn) { (listeners[n] ||= []).push(fn); },
+      focus() {
+        el._focusCount += 1;
+        if (docObj) docObj.activeElement = el;
+      },
+      trigger(n, ev = {}) {
+        const evt = { target: el, currentTarget: el, preventDefault() {}, stopPropagation() {}, ...ev };
+        for (const fn of listeners[n] || []) fn(evt);
+        return evt;
+      },
+      appendChild(c) {
+        if (c && typeof c === 'object') {
+          c.parentNode = el;
+          c.parentElement = el;
+          el.children.push(c);
+          el.firstChild = el.children[0] || null;
+        }
+        return c;
+      },
+      removeChild(c) {
+        const i = el.children.indexOf(c);
+        if (i >= 0) el.children.splice(i, 1);
+        el.firstChild = el.children[0] || null;
+      },
+      getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 240 }; },
+      getContext(k) { return id === 'timeseries-canvas' && k === '2d' ? mockCtx2d : null; },
+    };
+    for (const [k, v] of Object.entries(initAttrs)) el.setAttribute(k, v);
+    if (id) byId.set(id, el);
+    return el;
+  }
+
+  const bodyEl = makeEl('body', 'doc-body');
+  const htmlEl = makeEl('html', 'doc-html', { 'data-theme': 'astral-teal' });
+  htmlEl.appendChild(bodyEl);
+  docObj = {
+    hidden: false,
+    activeElement: null,
+    documentElement: htmlEl,
+    body: bodyEl,
+    getElementById(id) {
+      if (!byId.has(id)) bodyEl.appendChild(makeEl(id === 'timeseries-canvas' ? 'canvas' : 'div', id));
+      return byId.get(id);
+    },
+    querySelectorAll(sel) { return queryInside(htmlEl, sel); },
+    createElement(t) { return makeEl(t); },
+    createElementNS(_ns, t) { return makeEl(t); },
+    createTextNode(s) { return { textContent: s }; },
+    addEventListener(n, fn) { (docListeners[n] ||= []).push(fn); },
+  };
+  const getEl = (id) => docObj.getElementById(id);
+
+  // Mode controls + Mode 1 weight groups
+  const modeGroup = makeEl('div', 'mode-group', { role: 'group' }, ['mode-group']);
+  for (const m of ['1', '2', '3', '4']) {
+    const mb = makeEl('button', `mode-btn-${m}`, { 'data-mode': m, 'aria-pressed': m === '1' ? 'true' : 'false' }, m === '1' ? ['mode-btn', 'active'] : ['mode-btn']);
+    modeGroup.appendChild(mb);
+  }
+  bodyEl.appendChild(modeGroup);
+
+  const cwGroup = makeEl('div', 'cached-weight-group', { role: 'group' }, ['cw-group']);
+  for (const cw of ['0.1', '0.25']) {
+    cwGroup.appendChild(makeEl('button', `cw-btn-${cw}`, { 'data-cw': cw, 'aria-pressed': cw === '0.1' ? 'true' : 'false' }, cw === '0.1' ? ['cw-btn', 'active'] : ['cw-btn']));
+  }
+  bodyEl.appendChild(cwGroup);
+
+  const owGroup = makeEl('div', 'output-weight-group', { role: 'group' }, ['cw-group']);
+  for (const ow of ['1', '3', '5']) {
+    owGroup.appendChild(makeEl('button', `ow-btn-${ow}`, { 'data-ow': ow, 'aria-pressed': ow === '1' ? 'true' : 'false' }, ow === '1' ? ['ow-btn', 'active'] : ['ow-btn']));
+  }
+  bodyEl.appendChild(owGroup);
+
+  const cwwGroup = makeEl('div', 'cache-write-weight-group', { role: 'group' }, ['cw-group']);
+  for (const cww of ['1', '1.25']) {
+    cwwGroup.appendChild(makeEl('button', `cww-btn-${cww}`, { 'data-cww': cww, 'aria-pressed': cww === '1' ? 'true' : 'false' }, cww === '1' ? ['cww-btn', 'active'] : ['cww-btn']));
+  }
+  bodyEl.appendChild(cwwGroup);
+
+  // Cohort + Tier controls so tests can trigger refreshes cleanly
+  const tierGroup = makeEl('div', 'tier-group', { role: 'group' }, ['tier-group']);
+  for (const tr of ['causal', 'verified', 'all']) {
+    tierGroup.appendChild(makeEl('button', `tier-btn-${tr}`, { 'data-tier': tr, 'aria-pressed': tr === 'verified' ? 'true' : 'false' }, tr === 'verified' ? ['tier-btn', 'active'] : ['tier-btn']));
+  }
+  bodyEl.appendChild(tierGroup);
+
+  // Gate Health filter bar + group toggle
+  bodyEl.appendChild(makeEl('button', 'health-group-toggle', { 'aria-pressed': 'false' }, ['pill-btn', 'pill-sm']));
+  const healthFilterBar = makeEl('div', 'health-filter-bar', { role: 'group' }, ['health-filter-bar']);
+  for (const fTag of ['ALL', 'FIREWALL', 'DELEGATE', 'OVER_DELEGATE', 'RETRY_TAX', 'DENY_DUP']) {
+    healthFilterBar.appendChild(makeEl('button', `hf-${fTag}`, { 'data-health-filter': fTag, 'aria-pressed': fTag === 'ALL' ? 'true' : 'false' }, fTag === 'ALL' ? ['pill-btn', 'pill-sm', 'health-filter-btn', 'active'] : ['pill-btn', 'pill-sm', 'health-filter-btn']));
+  }
+  bodyEl.appendChild(healthFilterBar);
+
+  // Session Drawer + Diagnostics + Core dashboard containers
+  const drawer = makeEl('div', 'session-drawer', { role: 'dialog', 'aria-modal': 'true' }, ['session-drawer-backdrop', 'hidden']);
+  const drawerCard = makeEl('div', 'session-drawer-card', {}, ['session-drawer-card']);
+  drawerCard.appendChild(makeEl('h2', 'session-drawer-title', {}, ['session-drawer-title']));
+  drawerCard.appendChild(makeEl('div', 'session-drawer-sub', {}, ['session-drawer-sub']));
+  drawerCard.appendChild(makeEl('button', 'session-drawer-close', {}, ['pill-btn', 'pill-sm', 'session-drawer-close']));
+  drawerCard.appendChild(makeEl('div', 'session-drawer-body', {}, ['session-drawer-body']));
+  drawer.appendChild(drawerCard);
+  bodyEl.appendChild(drawer);
+
+  for (const id of [
+    'proj-rows', 'proj-total-label', 'proj-total-saved', 'proj-total-pct', 'chart1-hide-zero',
+    'mech-bar', 'mech-list', 'health-list', 'health-count',
+    'ts-canvas-wrap', 'timeseries-canvas', 'timeseries-tooltip', 'ts-project-legend',
+    'ts-scope-bar', 'ts-scope-summary', 'ts-filter-chips', 'ts-loading-pill', 'ts-reset-filters',
+    'filter-start', 'filter-end', 'filter-duration', 'filter-depth',
+    'project-filter-btn', 'project-filter-label', 'project-popover', 'project-checklist', 'proj-select-all', 'proj-select-none',
+    'toggle-streamer', 'toggle-gpu', 'gpu-label-cinema', 'gpu-label-low',
+    'zone-pill-cold', 'zone-pill-warm', 'zone-pill-delegate', 'zone-pill-firewall',
+    'kpi-saved-card', 'kpi-saved-label', 'kpi-saved-value', 'kpi-saved-pill', 'kpi-saved-sub',
+    'kpi-p50-col', 'kpi-p50-value', 'kpi-p90-col', 'kpi-p90-value', 'kpi-dist-sub', 'kpi-ceiling-strip', 'kpi-ceiling-value',
+    'reactor-donut-wrap', 'reactor-svg', 'savings-donut-track', 'savings-donut-fill',
+    'reactor-ticks', 'reactor-donut-tip', 'reactor-title', 'reactor-pct', 'reactor-sub',
+    'live-ctx-dock', 'reactor-badge', 'reactor-ctx-val',
+    'ctx-seg-cold', 'ctx-seg-warm', 'ctx-seg-delegate', 'ctx-seg-firewall', 'ctx-bar-marker',
+    'sse-pill', 'sse-label', 'last-sync', 'auth-banner', 'coarsen-badge',
+    'usage-mix-bar', 'usage-mix-chips', 'efficiency-grid', 'observational-cohort-box',
+    'pricing-status-pill', 'model-usage-table', 'ab-scorecard',
+    'hud-tooltip', 'hud-tooltip-title', 'hud-tooltip-body',
+  ]) {
+    getEl(id);
+  }
+
+  function MockES() { this.readyState = 1; }
+  MockES.prototype.addEventListener = function () {};
+  MockES.prototype.close = function () {};
+
+  const sandbox = {
+    window: {
+      innerWidth: 1280,
+      innerHeight: 800,
+      localStorage: { getItem() { return null; }, setItem() {} },
+      matchMedia() { return { matches: false }; },
+      EventSource: MockES,
+      devicePixelRatio: 1,
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    location: { search: '', pathname: '/' },
+    history: { replaceState() {} },
+    document: docObj,
+    getComputedStyle() { return { getPropertyValue() { return ''; } }; },
+    EventSource: MockES,
+    URLSearchParams,
+    setTimeout(fn) { vmTimers.push(fn); return vmTimers.length; },
+    clearTimeout() {},
+    setInterval() { return 1; },
+    clearInterval() {},
+    fetch(url) {
+      const u = String(url);
+      fetchUrls.push(u);
+      if (u.startsWith('/api/snapshot')) return Promise.resolve({ status: 200, ok: true, json: async () => getSnap(u) });
+      if (u.startsWith('/api/timeseries')) return Promise.resolve({ status: 200, ok: true, json: async () => getTs(u) });
+      if (u.startsWith('/api/sessions')) return Promise.resolve({ status: 200, ok: true, json: async () => getSessions(u) });
+      if (u.startsWith('/api/projects')) {
+        const snap = getSnap(u);
+        return Promise.resolve({
+          status: 200,
+          ok: true,
+          json: async () => ({
+            projects: (snap.projects || []).map((p) => ({
+              projId: p.projId,
+              projName: p.projName,
+              projLabel: p.projLabel,
+              treeCount: p.treeCount,
+              matchingTreeCount: p.treeCount,
+            })),
+          }),
+        });
+      }
+      return Promise.resolve({ status: 200, ok: true, json: async () => ({}) });
+    },
+  };
+
+  async function flushVm() {
+    for (let i = 0; i < 4; i++) {
+      while (vmTimers.length > 0) vmTimers.shift()();
+      await new Promise((r) => setImmediate(r));
+    }
+  }
+
+  vm.runInNewContext(appCode, sandbox);
+  return {
+    html,
+    sandbox,
+    docObj,
+    docListeners,
+    getEl,
+    queryInside,
+    textOf,
+    fetchUrls,
+    canvasTrace,
+    flushVm,
+  };
+}
+
+test('Stage 3: Chart 2 compaction markers, session drill-down isolation, and Mode 1 weight controls VM checks', async () => {
+  const fwAlert = { tsMs: TS0 + 10000, severity: 'critical', tag: 'FIREWALL', message: 'Coordinator reached 142000 tokens (>= 135K firewall ceiling)', projId: 'alpha', projName: 'alpha', projLabel: 'alpha', convId: 'raw-conv-secret-111' };
+  const mockSnap = {
+    generatedAtMs: TS0 + 180000,
+    meta: {
+      mode: 1, tier: 'verified', cachedWeight: 0.1, outputWeight: 1, cacheWriteWeight: 1,
+      firewallZone: 'FIREWALL', liveContextTokens: 142000, mostRecentContextTokens: 142000, mostRecentFirewallZone: 'FIREWALL', maxActiveContextTokens: 142000,
+      totalTrees: 2, governedTrees: 2, filteredGovernedTrees: 2, activeConversations: 1, filteredActiveConversations: 1,
+      pricingConfigured: false,
+    },
+    overall: { treeCount: 2, netSavedTokens: 10000, verifiedTokens: 10000, enforcedDirectTokens: 10000, guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 40000, savingsPct: 20.0, p50Tokens: 5000, p90Tokens: 6000 },
+    kpis: { totalSavedTokens: 10000, totalActualTokens: 40000, savingsPct: 20.0, p50Tokens: 5000, p90Tokens: 6000, enforcedDirectTokens: 10000, guidedDirectTokens: 0, calibratedTokens: 0, peakSavedTokens: 0, ceilingMarginTokens: 0 },
+    projects: [
+      { projId: 'beta', projName: 'beta', projLabel: 'beta', treeCount: 1, readCount: 3, netSavedTokens: 6000, verifiedTokens: 6000, enforcedDirectTokens: 6000, guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 20000, savingsPct: 23.1, p50Tokens: 6000, p90Tokens: 6000 },
+      { projId: 'alpha', projName: 'alpha', projLabel: 'alpha', treeCount: 1, readCount: 4, netSavedTokens: 4000, verifiedTokens: 4000, enforcedDirectTokens: 4000, guidedDirectTokens: 0, negativeTokens: 0, calibratedTokens: 0, actualTokens: 20000, savingsPct: 16.7, p50Tokens: 4000, p90Tokens: 4000 },
+    ],
+    mechanisms: [],
+    mechanismsDetailed: [],
+    gateHealth: [fwAlert],
+    gateHealthSummary: {
+      totalCount: 1,
+      shownLimit: 50,
+      groups: [
+        {
+          tag: 'FIREWALL', severity: 'critical', count: 1, latestTsMs: TS0 + 10000, totalTokens: 0, maxTokens: 142000, projectCount: 1,
+          projects: [{ projId: 'alpha', projName: 'alpha', projLabel: 'alpha', count: 1, latestTsMs: TS0 + 10000 }],
+          recentAlerts: [fwAlert],
+        },
+      ],
+    },
+    usageBreakdown: { rawInputTokens: 1000, cacheCreateTokens: 500, cacheReadTokens: 2000, outputTokens: 200, totalInputTokens: 3500, cacheHitRatePct: 57.1, outputSharePct: 5.4, longContextTurns200k: 0, totalTurns: 2, compactionCount: 3 },
+    efficiency: { userPrompts: 1, turnsPerPrompt: 2, outputPerPrompt: 200, denialRetryTurns: 0, denialRetryRatePct: 0, frictionPenaltyTokens: 0, grossPositiveSavedTokens: 10000, frictionLossPct: 0, sequentialMultiSliceCount: 0, observationalByCohort: { governed: { treeCount: 2, turnsPerPrompt: 2, outputPerPrompt: 200, cacheHitRatePct: 57.1 }, ungoverned: { treeCount: 0, turnsPerPrompt: 0, outputPerPrompt: 0, cacheHitRatePct: 0 } } },
+    byModel: [],
+    abScorecard: null,
+  };
+  const mockTs = {
+    startMs: TS0,
+    endMs: TS0 + 120000,
+    effectiveBucketMs: 60000,
+    autoCoarsened: false,
+    summary: { savedTokens: 10000, negativeTokens: 0, netTokens: 10000, treeCount: 2 },
+    projects: [
+      { projId: 'beta', projName: 'beta', projLabel: 'beta', savedTokens: 6000, negativeTokens: 0, netTokens: 6000, treeCount: 1 },
+      { projId: 'alpha', projName: 'alpha', projLabel: 'alpha', savedTokens: 4000, negativeTokens: 0, netTokens: 4000, treeCount: 1 },
+    ],
+    buckets: [
+      {
+        tsMs: TS0, savedTokens: 4000, enforcedDirectTokens: 4000, guidedDirectTokens: 0, negativeTokens: 0, netTokens: 4000, compactions: 1,
+        byProject: [{ projId: 'alpha', projName: 'alpha', projLabel: 'alpha', savedTokens: 4000, negativeTokens: 0, netTokens: 4000 }],
+      },
+      {
+        tsMs: TS0 + 60000, savedTokens: 6000, enforcedDirectTokens: 6000, guidedDirectTokens: 0, negativeTokens: 0, netTokens: 6000, compactions: 2,
+        byProject: [{ projId: 'beta', projName: 'beta', projLabel: 'beta', savedTokens: 6000, negativeTokens: 0, netTokens: 6000 }],
+      },
+    ],
+  };
+
+  const vmH = createStage3FrontendHarness({
+    getSnap: () => mockSnap,
+    getTs: () => mockTs,
+    getSessions: (u) => {
+      const qs = new URLSearchParams(u.split('?')[1] || '');
+      const evFilter = qs.get('event') || '';
+      return {
+        totalMatching: 1,
+        limit: 100,
+        event: evFilter,
+        sessions: [{
+          sessionIndex: 1,
+          sessionLabel: 'Session #1',
+          convId: 'raw-conv-secret-111',
+          projId: 'alpha',
+          projName: 'alpha',
+          projLabel: 'alpha',
+          source: 'antigravity',
+          isGoverned: true,
+          turnCount: 6,
+          subagentCount: 1,
+          userPrompts: 2,
+          compactionCount: 1,
+          peakRootCtx: 142000,
+          firewallZone: 'FIREWALL',
+          netSavedTokens: 4000,
+          savingsPct: 16.7,
+          lastActiveMs: TS0 + 50000,
+          alerts: ['FIREWALL'],
+        }],
+      };
+    },
+  });
+
+  for (const reqId of ['output-weight-group', 'cache-write-weight-group', 'usage-mix-card', 'model-cost-card', 'session-drawer']) {
+    assert.ok(vmH.html.includes(`id="${reqId}"`), `index.html contains #${reqId}`);
+  }
+  await vmH.flushVm();
+
+  // 1. Chart 2 compaction markers: dashed line + badge ('C', 'C2'), legend item, and tooltip row
+  assert.equal(vmH.canvasTrace.lineDashCalls.some((d) => d.length === 2 && d[0] === 3 && d[1] === 3), true, 'drawTimeseries draws dashed line for compaction markers');
+  assert.ok(vmH.canvasTrace.strokeCalls > 0 && vmH.canvasTrace.moveToCalls.length > 0 && vmH.canvasTrace.lineToCalls.length > 0);
+  assert.equal(vmH.canvasTrace.fillTextCalls.some((c) => c.text === 'C'), true, 'drawTimeseries renders C badge for 1 compaction');
+  assert.equal(vmH.canvasTrace.fillTextCalls.some((c) => c.text === 'C2'), true, 'drawTimeseries renders C2 badge for 2 compactions');
+  assert.equal(vmH.queryInside(vmH.getEl('ts-project-legend'), '.ts-legend-name').some((el) => el.textContent === 'Compaction'), true, 'legend renders Compaction item');
+
+  const tsCanvas = vmH.getEl('timeseries-canvas');
+  tsCanvas.trigger('keydown', { key: 'ArrowRight' });
+  const tipEl = vmH.getEl('timeseries-tooltip');
+  assert.equal(tipEl.classList.contains('hidden'), false, 'ArrowRight opens Chart 2 tooltip');
+  assert.match(vmH.textOf(tipEl), /Compactions:1/, 'bucket 0 tooltip includes Compactions: 1');
+  tsCanvas.trigger('keydown', { key: 'ArrowRight' });
+  assert.match(vmH.textOf(tipEl), /Compactions:2/, 'bucket 1 tooltip includes Compactions: 2');
+
+  // 2. Session Drill-Down & .proj-name-cell isolation
+  vmH.fetchUrls.length = 0;
+  const projCells = vmH.queryInside(vmH.getEl('proj-rows'), '.proj-name-cell');
+  const alphaCell = projCells.find((el) => vmH.textOf(el).includes('alpha'));
+  assert.ok(alphaCell, 'found .proj-name-cell for alpha');
+  alphaCell.trigger('click');
+  await vmH.flushVm();
+  assert.equal(vmH.fetchUrls.some((u) => u.startsWith('/api/snapshot') && u.includes('projects=alpha')), true, 'clicking .proj-name-cell filters snapshot by project');
+  assert.equal(vmH.fetchUrls.some((u) => u.startsWith('/api/sessions')), false, 'clicking .proj-name-cell never fetches /api/sessions');
+  assert.equal(vmH.getEl('session-drawer').classList.contains('hidden'), true, 'clicking .proj-name-cell keeps #session-drawer hidden');
+
+  // Clear project selection so subsequent checks test full-scope URLs cleanly
+  vmH.queryInside(vmH.getEl('proj-rows'), '.proj-name-cell').find((el) => vmH.textOf(el).includes('alpha')).trigger('click');
+  await vmH.flushVm();
+
+  vmH.fetchUrls.length = 0;
+  const projRows = vmH.queryInside(vmH.getEl('proj-rows'), '.proj-row');
+  const alphaRow = projRows.find((r) => vmH.textOf(r).includes('alpha'));
+  const alphaSessBtn = vmH.queryInside(alphaRow, '.proj-sessions-btn')[0];
+  assert.ok(alphaSessBtn, 'Chart 1 row includes .proj-sessions-btn');
+  alphaSessBtn.trigger('click');
+  await vmH.flushVm();
+
+  const drawerEl = vmH.getEl('session-drawer');
+  assert.equal(drawerEl.classList.contains('hidden'), false, 'clicking .proj-sessions-btn opens #session-drawer');
+  assert.equal(vmH.fetchUrls.some((u) => u.startsWith('/api/sessions') && u.includes('projects=alpha')), true, '.proj-sessions-btn fetches /api/sessions with projects filter');
+  const drawerBodyText = vmH.textOf(vmH.getEl('session-drawer-body'));
+  assert.equal(drawerBodyText.includes('Session #1'), true, 'drawer renders anonymized Session #1 row');
+  assert.equal(vmH.textOf(drawerEl).includes('raw-conv-secret-111'), false, 'drawer never exposes raw convId');
+  assert.equal(vmH.docObj.activeElement, vmH.getEl('session-drawer-close'), 'opening drawer moves focus to #session-drawer-close');
+
+  vmH.getEl('session-drawer-close').trigger('click');
+  assert.equal(drawerEl.classList.contains('hidden'), true, 'clicking #session-drawer-close closes #session-drawer');
+  assert.equal(vmH.docObj.activeElement, alphaSessBtn, 'closing drawer restores focus to trigger button');
+
+  // Gate Health .health-sessions-btn + Streamer Mode masking inside open drawer + Escape close
+  vmH.fetchUrls.length = 0;
+  const healthSessBtn = vmH.queryInside(vmH.getEl('health-list'), '.health-sessions-btn')[0];
+  assert.ok(healthSessBtn, 'Gate Health alert renders .health-sessions-btn');
+  healthSessBtn.trigger('click');
+  await vmH.flushVm();
+  assert.equal(drawerEl.classList.contains('hidden'), false, 'clicking .health-sessions-btn opens #session-drawer');
+  assert.equal(vmH.fetchUrls.some((u) => u.startsWith('/api/sessions') && u.includes('event=FIREWALL')), true, '.health-sessions-btn fetches /api/sessions with event= filter');
+
+  vmH.getEl('toggle-streamer').trigger('click');
+  const maskedDrawerText = vmH.textOf(vmH.getEl('session-drawer-body'));
+  assert.match(maskedDrawerText, /Project #\d+/, 'Streamer Mode masks project names inside open drawer rows');
+  assert.equal(maskedDrawerText.includes('alpha'), false, 'no raw project name leaks in open drawer under Streamer Mode');
+  vmH.getEl('toggle-streamer').trigger('click');
+
+  for (const fn of vmH.docListeners.keydown || []) fn({ key: 'Escape' });
+  assert.equal(drawerEl.classList.contains('hidden'), true, 'pressing Escape closes #session-drawer');
+  assert.equal(vmH.docObj.activeElement, healthSessBtn, 'Escape restores focus to Gate Health trigger button');
+
+  // 3. Mode 1 Output & Cache-Write weights + Mode 2 hiding
+  assert.equal(vmH.getEl('output-weight-group').classList.contains('hidden'), false);
+  assert.equal(vmH.getEl('cache-write-weight-group').classList.contains('hidden'), false);
+
+  vmH.fetchUrls.length = 0;
+  vmH.getEl('ow-btn-3').trigger('click');
+  await vmH.flushVm();
+  assert.equal(vmH.fetchUrls.some((u) => u.startsWith('/api/snapshot') && u.includes('outputWeight=3')), true);
+  assert.equal(vmH.fetchUrls.some((u) => u.startsWith('/api/timeseries') && u.includes('outputWeight=3')), true);
+  assert.equal(vmH.getEl('kpi-saved-sub').textContent.includes('3x out'), true, 'kpi-saved-sub reflects 3x out weight');
+
+  vmH.fetchUrls.length = 0;
+  vmH.getEl('cww-btn-1.25').trigger('click');
+  await vmH.flushVm();
+  assert.equal(vmH.fetchUrls.some((u) => u.startsWith('/api/snapshot') && u.includes('outputWeight=3') && u.includes('cacheWriteWeight=1.25')), true);
+  assert.equal(vmH.fetchUrls.some((u) => u.startsWith('/api/timeseries') && u.includes('outputWeight=3') && u.includes('cacheWriteWeight=1.25')), true);
+  assert.equal(vmH.getEl('kpi-saved-sub').textContent.includes('3x out, 1.25x cache-write'), true, 'kpi-saved-sub reflects both Mode 1 weights');
+
+  vmH.fetchUrls.length = 0;
+  vmH.getEl('mode-btn-2').trigger('click');
+  await vmH.flushVm();
+  assert.equal(vmH.getEl('output-weight-group').classList.contains('hidden'), true, 'Mode 2 hides #output-weight-group');
+  assert.equal(vmH.getEl('cache-write-weight-group').classList.contains('hidden'), true, 'Mode 2 hides #cache-write-weight-group');
+  assert.equal(vmH.fetchUrls.some((u) => u.includes('outputWeight=') || u.includes('cacheWriteWeight=')), false, 'Mode 2 omits Mode 1 weights from API queries');
+});
+
+test('Stage 3: renderDiagnostics usage mix, observational cohort split, pricing toggle, and paired A/B scorecard VM checks', async () => {
+  let pricingEnabled = false;
+  const makeSnap = () => ({
+    generatedAtMs: TS0 + 180000,
+    meta: {
+      mode: 1, tier: 'all', cachedWeight: 0.1, outputWeight: 1, cacheWriteWeight: 1,
+      firewallZone: 'COLD', liveContextTokens: 25000, mostRecentContextTokens: 25000, mostRecentFirewallZone: 'COLD', maxActiveContextTokens: 25000,
+      totalTrees: 2, governedTrees: 1, filteredGovernedTrees: 1, activeConversations: 1, filteredActiveConversations: 1,
+      pricingConfigured: pricingEnabled,
+      tier2Calibration: {
+        source: 'scratch/ab-results/run1/ab-summary.json',
+        summaryCount: 1,
+        baselineTokens: 100000,
+        governedTokens: 105200,
+        rawRate: -0.052,
+        savingsRate: 0,
+        clamped: true,
+      },
+    },
+    overall: { treeCount: 2, netSavedTokens: 11700, verifiedTokens: 12000, enforcedDirectTokens: 10000, guidedDirectTokens: 2000, negativeTokens: -300, calibratedTokens: 0, actualTokens: 50000, savingsPct: 19.0, p50Tokens: 5850, p90Tokens: 11700 },
+    kpis: { totalSavedTokens: 11700, totalActualTokens: 50000, savingsPct: 19.0, p50Tokens: 5850, p90Tokens: 11700, enforcedDirectTokens: 10000, guidedDirectTokens: 2000, calibratedTokens: 0, peakSavedTokens: 0, ceilingMarginTokens: 110000 },
+    projects: [
+      { projId: 'alpha', projName: 'alpha', projLabel: 'alpha', treeCount: 2, readCount: 5, netSavedTokens: 11700, verifiedTokens: 12000, enforcedDirectTokens: 10000, guidedDirectTokens: 2000, negativeTokens: -300, calibratedTokens: 0, actualTokens: 50000, savingsPct: 19.0, p50Tokens: 5850, p90Tokens: 11700 },
+    ],
+    mechanisms: [],
+    mechanismsDetailed: [],
+    gateHealth: [],
+    gateHealthSummary: { totalCount: 0, shownLimit: 50, groups: [] },
+    usageBreakdown: {
+      rawInputTokens: 8000,
+      cacheCreateTokens: 12000,
+      cacheReadTokens: 263000,
+      outputTokens: 1100,
+      totalInputTokens: 283000,
+      cacheHitRatePct: (263000 / 283000) * 100,
+      outputSharePct: (1100 / 284100) * 100,
+      longContextTurns200k: 1,
+      totalTurns: 4,
+      compactionCount: 1,
+    },
+    efficiency: {
+      userPrompts: 2,
+      turnsPerPrompt: 2.0,
+      outputPerPrompt: 550,
+      denialRetryTurns: 1,
+      denialRetryRatePct: 25.0,
+      frictionPenaltyTokens: 300,
+      grossPositiveSavedTokens: 12000,
+      frictionLossPct: 2.5,
+      sequentialMultiSliceCount: 1,
+      observationalByCohort: {
+        governed: { treeCount: 1, turnsPerPrompt: 3.0, outputPerPrompt: 600, cacheHitRatePct: 95.0 },
+        ungoverned: { treeCount: 1, turnsPerPrompt: 1.0, outputPerPrompt: 500, cacheHitRatePct: 75.0 },
+      },
+    },
+    byModel: [
+      { model: 'claude-sonnet-4', turns: 3, rawInputTokens: 7000, cacheCreateTokens: 12000, cacheReadTokens: 260000, outputTokens: 800, longContextTurns200k: 1, priced: pricingEnabled, estimatedUsd: pricingEnabled ? 0.276 : null },
+      { model: 'unconfigured-model', turns: 1, rawInputTokens: 1000, cacheCreateTokens: 0, cacheReadTokens: 3000, outputTokens: 300, longContextTurns200k: 0, priced: false, estimatedUsd: null },
+    ],
+    abScorecard: {
+      summaryCount: 1,
+      rawSavingsRatePct: -5.2,
+      cumCtx: { off: 100000, on: 105200, delta: 5200, deltaPct: 5.2 },
+      cumUncachedIn: { off: 20000, on: 18000, delta: -2000, deltaPct: -10.0 },
+      cumCacheCreate: { off: 5000, on: 4000, delta: -1000, deltaPct: -20.0 },
+      cumCacheRead: { off: 75000, on: 83200, delta: 8200, deltaPct: 10.9 },
+      cumOut: { off: 4000, on: 3500, delta: -500, deltaPct: -12.5 },
+      turns: { off: 10, on: 9, delta: -1, deltaPct: -10.0 },
+      wallSeconds: { off: 60, on: 48, delta: -12, deltaPct: -20.0 },
+      totalReads: { off: 8, on: 6, delta: -2, deltaPct: -25.0 },
+      blockedReads: { off: 0, on: 2, delta: 2, deltaPct: null },
+    },
+  });
+
+  const vmH = createStage3FrontendHarness({
+    getSnap: makeSnap,
+    getTs: () => ({ startMs: TS0, endMs: TS0 + 180000, effectiveBucketMs: 60000, autoCoarsened: false, summary: { savedTokens: 0, negativeTokens: 0, netTokens: 0 }, projects: [], buckets: [] }),
+    getSessions: () => ({ totalMatching: 0, limit: 100, event: '', sessions: [] }),
+  });
+
+  await vmH.flushVm();
+
+  // 1. Usage mix bar + chips + efficiency grid + observational cohort disclaimer
+  const mixSegs = vmH.queryInside(vmH.getEl('usage-mix-bar'), '.mix-seg');
+  assert.equal(mixSegs.length, 4, 'usage-mix-bar renders all 4 segments > 0.2%');
+  const mixChipText = vmH.textOf(vmH.getEl('usage-mix-chips'));
+  for (const lbl of ['Raw Input', 'Cache Write', 'Cache Read', 'Output']) {
+    assert.equal(mixChipText.includes(lbl), true, `usage-mix-chips contains ${lbl}`);
+  }
+  const effStats = vmH.queryInside(vmH.getEl('efficiency-grid'), '.eff-stat');
+  assert.equal(effStats.length, 6, 'efficiency-grid renders 6 summary stats');
+  const obsText = vmH.textOf(vmH.getEl('observational-cohort-box'));
+  assert.equal(obsText.includes('Observational cohort split (not causal)'), true);
+  assert.equal(obsText.includes('Governed (1 trees)'), true);
+  assert.equal(obsText.includes('Ungoverned (1 trees)'), true);
+
+  // 2. Unpriced -> Priced transition in #model-usage-table + #pricing-status-pill
+  const pill = vmH.getEl('pricing-status-pill');
+  assert.equal(pill.textContent, 'Unpriced');
+  assert.equal(pill.classList.contains('is-priced'), false);
+  const unpricedCells = vmH.queryInside(vmH.getEl('model-usage-table'), '.cost-unpriced');
+  assert.equal(unpricedCells.length, 2, 'both models show Unpriced when pricingConfigured is false');
+  assert.equal(vmH.queryInside(vmH.getEl('model-usage-table'), '.cost-priced').length, 0);
+
+  pricingEnabled = true;
+  vmH.getEl('tier-btn-all').trigger('click');
+  await vmH.flushVm();
+
+  assert.equal(pill.textContent, 'Local Rate Card (1 priced)');
+  assert.equal(pill.classList.contains('is-priced'), true);
+  const pricedCells = vmH.queryInside(vmH.getEl('model-usage-table'), '.cost-priced');
+  assert.equal(pricedCells.length, 1);
+  assert.equal(pricedCells[0].textContent, '$0.2760');
+  assert.equal(vmH.queryInside(vmH.getEl('model-usage-table'), '.cost-unpriced').length, 1, 'unconfigured model stays Unpriced');
+
+  // 3. Paired A/B scorecard: TG=OFF vs TG=ON, Cache Write, deltas, honest unclamped raw % + clamped status
+  const abText = vmH.textOf(vmH.getEl('ab-scorecard'));
+  assert.equal(abText.includes('Paired A/B Calibration Scorecard'), true);
+  assert.equal(abText.includes('1 paired | Unclamped raw: -5.2% | Tier 2: 0.0% (clamped to 0%)'), true);
+  assert.equal(abText.includes('Cache Write'), true, 'ab-scorecard includes cumCacheCreate row');
+  assert.equal(abText.includes('Off 100K -> On 105K'), true);
+  assert.equal(abText.includes('Delta +5.2K (+5.2%)'), true);
+  assert.equal(abText.includes('Off 5.0K -> On 4.0K'), true);
+  assert.equal(abText.includes('Delta -1.0K (-20.0%)'), true);
+});
+
+test('PR #19 Codex P2-1: bounded window scopes userPrompts and sequentialMultiSliceCount across snapshot and sessions', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-p2-win-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const CONV_W = '99999999-1111-4111-8111-111111111101';
+  let idx = null;
+  try {
+    writeTranscript(brain, CONV_W, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(10), content: 'slice one' },
+      planner(1, 12, { input: 1000, output: 100, calls: [readCall('/w/big.md', 1, 20)] }),
+      generic(2, 13, listing(1, 20, 200, () => 'x'.repeat(30))),
+      planner(3, 14, { input: 1200, output: 100, calls: [readCall('/w/big.md', 21, 40)] }),
+      generic(4, 15, listing(21, 40, 200, () => 'y'.repeat(30))),
+      { step_index: 5, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(100), content: 'later prompt' },
+      planner(6, 102, { input: 2000, output: 300, calls: [readCall('/w/other.md', 1, 10)] }),
+      generic(7, 103, listing(1, 10, 50, () => 'z'.repeat(30))),
+    ]);
+    fs.writeFileSync(
+      path.join(tel, 'events-2026-12.jsonl'),
+      JSON.stringify({ v: 1, ts: TS0 + 16000, ev: 'confirm_read', convId: CONV_W, projId: 'winproj', projName: 'WinProj' }) + '\n',
+    );
+
+    idx = createIndexer({
+      brainRoots: [{ path: brain, env: 'ide' }],
+      telemetryDir: tel,
+      watchTelemetry: false,
+      now: () => TS0 + 150000,
+    });
+    await idx.start();
+
+    const fullSnap = S.buildSnapshotPayload(
+      idx,
+      S.parseQueryParams(new URLSearchParams('mode=1&tier=verified&cohort=all&window=all')),
+      TS0 + 150000,
+    );
+    assert.equal(fullSnap.efficiency.userPrompts, 2);
+    assert.equal(fullSnap.efficiency.turnsPerPrompt, 1.5);
+    assert.equal(fullSnap.efficiency.sequentialMultiSliceCount, 1);
+
+    const boundedParams = S.parseQueryParams(
+      new URLSearchParams(`mode=1&tier=verified&cohort=all&startMs=${TS0 + 90000}&endMs=${TS0 + 120000}`),
+    );
+    const winSnap = S.buildSnapshotPayload(idx, boundedParams, TS0 + 150000);
+    assert.equal(winSnap.efficiency.userPrompts, 1, 'only the in-window prompt is counted');
+    assert.equal(winSnap.efficiency.turnsPerPrompt, 1, 'in-window turn / in-window prompt');
+    assert.equal(winSnap.efficiency.outputPerPrompt, 300, 'in-window output / in-window prompt');
+    assert.equal(winSnap.efficiency.sequentialMultiSliceCount, 0, 'earlier sequential slice outside window excluded');
+    assert.equal(winSnap.efficiency.observationalByCohort.governed.turnsPerPrompt, 1);
+
+    const winSessions = S.buildSessionsPayload(idx, boundedParams, TS0 + 150000);
+    assert.equal(winSessions.sessions.length, 1);
+    assert.equal(winSessions.sessions[0].userPrompts, 1);
+  } finally {
+    if (idx) idx.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('PR #19 Codex P2-2: pollOnce and sweepOnce bump version and notify onChange when pricing.local.json changes', async () => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-p2-price-'));
+  const brain = path.join(tmp, 'brain');
+  const tel = path.join(tmp, 'tel');
+  const pricingFile = path.join(tmp, 'pricing.local.json');
+  fs.mkdirSync(brain, { recursive: true });
+  fs.mkdirSync(tel, { recursive: true });
+
+  const CONV_P = '99999999-1111-4111-8111-111111111102';
+  writeTranscript(brain, CONV_P, [planner(1, 10, { input: 500, output: 50 })]);
+
+  const changes = [];
+  const idx = createIndexer({
+    brainRoots: [{ path: brain, env: 'ide' }],
+    telemetryDir: tel,
+    pricingPath: pricingFile,
+    watchTelemetry: false,
+    pollMs: 600000,
+    sweepMs: 600000,
+    now: () => TS0 + 20000,
+    onChange: (ids) => changes.push(ids),
+  });
+  try {
+    await idx.start();
+    changes.length = 0;
+    const v0 = idx.getVersion();
+
+    // Unchanged absent pricing file: idle polls must NOT increment version or notify.
+    idx.pollOnce();
+    idx.sweepOnce();
+    assert.equal(idx.getVersion(), v0);
+    assert.equal(changes.length, 0);
+    assert.equal(idx.getPricingConfig().loaded, false);
+
+    // Adding pricing.local.json while transcripts are idle notifies via pollOnce.
+    fs.writeFileSync(pricingFile, JSON.stringify({
+      models: { 'm-test': { inputPer1M: 2.0, cacheWritePer1M: 2.5, cacheReadPer1M: 0.2, outputPer1M: 10.0 } },
+    }));
+    idx.pollOnce();
+    const v1 = idx.getVersion();
+    assert.ok(v1 > v0, 'pollOnce bumps version on pricing creation');
+    assert.equal(changes.length, 1, 'pollOnce calls onChange on pricing creation');
+    assert.equal(idx.getPricingConfig().loaded, true);
+
+    // Repeating idle polls with unchanged pricing file stays silent.
+    idx.pollOnce();
+    idx.sweepOnce();
+    assert.equal(idx.getVersion(), v1);
+    assert.equal(changes.length, 1);
+
+    // Editing rate card notifies via sweepOnce.
+    fs.writeFileSync(pricingFile, JSON.stringify({
+      models: { 'm-test': { inputPer1M: 3.0, cacheWritePer1M: 3.75, cacheReadPer1M: 0.3, outputPer1M: 15.0 } },
+    }));
+    idx.sweepOnce();
+    const v2 = idx.getVersion();
+    assert.ok(v2 > v1, 'sweepOnce bumps version on pricing update');
+    assert.equal(changes.length, 2, 'sweepOnce calls onChange on pricing update');
+    assert.equal(idx.getPricingConfig().models['m-test'].outputPer1M, 15.0);
+
+    // Deleting pricing.local.json notifies via pollOnce.
+    fs.unlinkSync(pricingFile);
+    idx.pollOnce();
+    assert.ok(idx.getVersion() > v2, 'pollOnce bumps version on pricing deletion');
+    assert.equal(changes.length, 3, 'pollOnce calls onChange on pricing deletion');
+    assert.equal(idx.getPricingConfig().loaded, false);
+  } finally {
+    idx.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
