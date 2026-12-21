@@ -403,7 +403,8 @@ function appendQuotaSnapshot(filePath, record, opts = {}) {
     if (!isPureAsciiText(line)) {
       return { ok: false, written: false, reason: 'non_ascii' };
     }
-    if (Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES) {
+    const lineBytes = Buffer.byteLength(line, 'utf8');
+    if (lineBytes > MAX_LINE_BYTES) {
       return { ok: false, written: false, reason: 'line_too_large' };
     }
 
@@ -438,7 +439,7 @@ function appendQuotaSnapshot(filePath, record, opts = {}) {
       if (!isSingleLink(preLstat)) {
         return { ok: false, written: false, reason: 'multi_link' };
       }
-      if (Number(preLstat.size) >= MAX_FILE_BYTES) {
+      if (Number(preLstat.size) + lineBytes > MAX_FILE_BYTES) {
         return { ok: false, written: false, reason: 'file_too_large' };
       }
     }
@@ -469,7 +470,7 @@ function appendQuotaSnapshot(filePath, record, opts = {}) {
       if (!isSingleLink(fstat)) {
         return { ok: false, written: false, reason: 'multi_link_fd' };
       }
-      if (Number(fstat.size) >= MAX_FILE_BYTES) {
+      if (Number(fstat.size) + lineBytes > MAX_FILE_BYTES) {
         return { ok: false, written: false, reason: 'file_too_large_fd' };
       }
       if (preLstat && !statMatches(preLstat, fstat)) {

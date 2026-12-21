@@ -1399,12 +1399,28 @@ function computeTurnUsd(rawIn, cacheCr, cacheRd, outTok, ctx, rate) {
   return computeRateUsd(rawIn, cacheCr, cacheRd, outTok, ctx, rate);
 }
 
-function computeEventSavedUsd(ev, ctx, rate) {
+function computeEventSavedUsd(ev, ctx, rate, turn = null) {
   if (!ev || !rate) return null;
-  const uncached = Number.isFinite(ev.uncached) ? ev.uncached : 0;
+  let uncached = Number.isFinite(ev.uncached) ? ev.uncached : 0;
+  let cacheWrite = 0;
+  if (ev.tier === '1c') {
+    if (Number.isFinite(ev.retryRawInput) || Number.isFinite(ev.retryCacheCreate)) {
+      uncached = Number.isFinite(ev.retryRawInput) ? ev.retryRawInput : 0;
+      cacheWrite = Number.isFinite(ev.retryCacheCreate) ? ev.retryCacheCreate : 0;
+    } else if (turn && typeof turn === 'object') {
+      const tInputs = extractTurnPricingInputs(turn);
+      const turnInTotal = tInputs.rawIn + tInputs.cacheCr;
+      if (tInputs.cacheCr > 0 && turnInTotal > 0 && uncached < 0) {
+        const totalMag = Math.abs(uncached);
+        const cwMag = Math.min(totalMag, tInputs.cacheCr);
+        cacheWrite = -cwMag;
+        uncached = -(totalMag - cwMag);
+      }
+    }
+  }
   const cached = Number.isFinite(ev.cached) ? ev.cached : 0;
   const retryOutput = Number.isFinite(ev.retryOutput) ? ev.retryOutput : 0;
-  return computeRateUsd(uncached, 0, cached, retryOutput, ctx, rate);
+  return computeRateUsd(uncached, cacheWrite, cached, retryOutput, ctx, rate);
 }
 
 function extractTurnPricingInputs(u) {
@@ -1546,7 +1562,7 @@ function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, sta
       const evCtx = (typeof e.ctx === 'number' && Number.isFinite(e.ctx) && (e.ctx > 0 || !turn))
         ? e.ctx
         : (turn && Number.isFinite(turn.ctx) ? turn.ctx : 0);
-      const evUsd = computeEventSavedUsd(e, evCtx, rate);
+      const evUsd = computeEventSavedUsd(e, evCtx, rate, turn);
       if (!Number.isFinite(evUsd)) continue;
       const mEntry = ensureModelEntry(modelMap, evModelKey, rate);
       mEntry.savedUsd += evUsd;

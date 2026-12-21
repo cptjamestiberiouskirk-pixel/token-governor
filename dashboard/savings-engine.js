@@ -1580,7 +1580,14 @@ function analyzeConversation(records, opts = {}) {
     if (denied.size === 0 || t.calls.length === 0) continue;
     const retryOnly = t.calls.every((c) => READ_TOOLS.has(c.name) &&
       denied.has(normalizeTargetPath(c.args.Path || c.args.AbsolutePath || c.args.file_path || '')));
-    if (retryOnly) push('1c', t, -t.input, -t.cacheRead, -t.output);
+    if (retryOnly) {
+      const rRaw = num(t.rawInput, Math.max(0, t.input - num(t.cacheCreate, 0)));
+      const rCw = num(t.cacheCreate, 0);
+      push('1c', t, -t.input, -t.cacheRead, -t.output, {
+        retryRawInput: rRaw > 0 ? -rRaw : 0,
+        retryCacheCreate: rCw > 0 ? -rCw : 0,
+      });
+    }
   }
 
   conv.events = events;

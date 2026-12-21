@@ -11497,3 +11497,153 @@ test('Stage 3 audit fixes: symlink/proto guards, negative-friction null pct, ISO
   assert.equal(sqText.includes('node ./dashboard/quota-snapshot.js --claude-statusline'), true);
   assert.ok(vmH.queryInside(sqBox, '.sub-bucket-card').length >= 1);
 });
+
+test('PR #20 Codex P2 fixes: retry cache-write pricing split and snapshot file-size bound including pending record', () => {
+  const QS = require('../dashboard/quota-snapshot');
+
+  // 1. Claude Tier 1c retry preserves rawInput / cacheCreate split (and falls back via matched turn)
+  const ts1 = TS0 + 1000;
+  const ts2 = TS0 + 2000;
+  const claudeRecs = [
+    { type: 'user', timestamp: new Date(TS0).toISOString(), message: { role: 'user', content: 'read file' } },
+    {
+      type: 'assistant',
+      timestamp: new Date(ts1).toISOString(),
+      message: {
+        id: 'm1',
+        model: 'claude-sonnet-4',
+        usage: { input_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 },
+        content: [{ type: 'tool_use', id: 'tu1', name: 'Read', input: { file_path: '/repo/big.txt' } }],
+      },
+    },
+    {
+      type: 'user',
+      timestamp: new Date(ts1 + 100).toISOString(),
+      message: {
+        role: 'user',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'tu1',
+          is_error: true,
+          content: '[token-governor] big.txt is 45000 bytes (1200 lines). Pass explicit offset and limit (max 600-line span).',
+        }],
+      },
+    },
+    {
+      type: 'assistant',
+      timestamp: new Date(ts2).toISOString(),
+      message: {
+        id: 'm2',
+        model: 'claude-sonnet-4',
+        usage: { input_tokens: 0, cache_creation_input_tokens: 10000, cache_read_input_tokens: 0, output_tokens: 0 },
+        content: [{ type: 'tool_use', id: 'tu2', name: 'Read', input: { file_path: '/repo/big.txt', offset: 1, limit: 100 } }],
+      },
+    },
+  ];
+  const conv = E.analyzeConversation(claudeRecs, { convId: 'conv-1c-cw', source: 'claude' });
+  const c1 = conv.events.find((ev) => ev.tier === '1c');
+  assert.ok(c1, 'expected Tier 1c retry event');
+  assert.equal(c1.uncached, -10000);
+  assert.equal(c1.retryRawInput, 0);
+  assert.equal(c1.retryCacheCreate, -10000);
+
+  const tree = E.analyzeTree(
+    { rootId: conv.convId, members: [conv.convId], parentOf: {} },
+    new Map([[conv.convId, conv]]),
+    { envOf: () => 'claude' },
+  );
+  const pricing = {
+    loaded: true,
+    models: {
+      'claude-sonnet-4': { inputPer1M: 3.0, cacheWritePer1M: 3.75, cacheReadPer1M: 0.3, outputPer1M: 15.0, longCtxThreshold: null, longCtxMultiplier: 1 },
+    },
+  };
+  const mockIndexer = {
+    getTrees: () => [tree],
+    getActiveConvIds: () => [],
+    getTier2CalibrationStatus: () => ({ summaryCount: 0, baselineTokens: 0, governedTokens: 0, rawRate: null, savingsRate: 0, clamped: false, scorecard: null }),
+    getPricingConfig: () => pricing,
+    getQuotaSnapshots: () => [],
+    getVersion: () => 1,
+    listConversations: () => [{ convId: conv.convId, source: 'claude', projId: 'p1', projName: 'p1' }],
+  };
+  const snap = S.buildSnapshotPayload(mockIndexer, S.parseQueryParams(new URLSearchParams('window=all')), TS0 + 10000);
+  const mRow = snap.byModel.find((m) => m.model === 'claude-sonnet-4');
+  assert.ok(mRow);
+  assert.ok(Math.abs(mRow.savedUsd - (-0.0375)) < 1e-9, `expected -0.0375 friction, got ${mRow.savedUsd}`);
+  assert.ok(Math.abs(snap.subscriptionSavings.costWeighted.frictionUsd - 0.0375) < 1e-9);
+
+  // Fallback path when legacy 1c event lacks retryRawInput/retryCacheCreate fields
+  const fallbackTurn = { rawInput: 0, cacheCreate: 10000, cacheRead: 0, output: 0, ctx: 10000, model: 'claude-sonnet-4' };
+  const fallbackUsd = S.computeEventSavedUsd(
+    { tier: '1c', uncached: -10000, cached: 0, retryOutput: 0 },
+    10000,
+    pricing.models['claude-sonnet-4'],
+    fallbackTurn,
+  );
+  assert.ok(Math.abs(fallbackUsd - (-0.0375)) < 1e-9, `expected fallback -0.0375, got ${fallbackUsd}`);
+
+  // 2. appendQuotaSnapshot checks size + lineBytes <= MAX_FILE_BYTES pre-open and post-open
+  const validRec = {
+    v: 1,
+    ts: TS0 + 1000,
+    source: 'antigravity',
+    buckets: { 'gemini-5h': { usedPct: 12, remainingPct: 88, resetAt: '2026-12-21T07:00:00Z', disabled: false } },
+  };
+  const lineBytes = Buffer.byteLength(JSON.stringify(validRec) + '\n', 'utf8');
+  const mockDir = 'C:\\tg-mock\\cap';
+  const mockTarget = 'C:\\tg-mock\\cap\\quota-snapshots.jsonl';
+  const makeCapFs = (preSize, fdSize) => {
+    let writes = 0;
+    const mkStat = (opts = {}) => ({
+      dev: 1n,
+      ino: 200n,
+      nlink: 1n,
+      size: BigInt(opts.size || 0),
+      isSymbolicLink: () => false,
+      isDirectory: () => Boolean(opts.dir),
+      isFile: () => Boolean(opts.file),
+    });
+    const fakeFs = {
+      constants: fs.constants,
+      lstatSync: (p) => {
+        if (p === 'C:\\' || p === 'C:\\tg-mock' || p === mockDir) return mkStat({ dir: true });
+        if (p === mockTarget) return mkStat({ file: true, size: preSize });
+        const err = new Error('ENOENT');
+        err.code = 'ENOENT';
+        throw err;
+      },
+      realpathSync: Object.assign((p) => p, { native: (p) => p }),
+      openSync: () => 9,
+      fstatSync: () => mkStat({ file: true, size: fdSize }),
+      writeSync: () => { writes += 1; },
+      closeSync: () => {},
+    };
+    return { fakeFs, getWrites: () => writes };
+  };
+
+  // Pre-open overflow (1 byte short of cap)
+  const preOver = makeCapFs(QS.MAX_FILE_BYTES - 1, QS.MAX_FILE_BYTES - 1);
+  assert.deepEqual(
+    QS.appendQuotaSnapshot(mockTarget, validRec, { fs: preOver.fakeFs, platform: 'win32' }),
+    { ok: false, written: false, reason: 'file_too_large' },
+  );
+  assert.equal(preOver.getWrites(), 0);
+
+  // Post-open race growth beyond cap
+  const fdOver = makeCapFs(QS.MAX_FILE_BYTES - lineBytes, QS.MAX_FILE_BYTES - lineBytes + 1);
+  assert.deepEqual(
+    QS.appendQuotaSnapshot(mockTarget, validRec, { fs: fdOver.fakeFs, platform: 'win32' }),
+    { ok: false, written: false, reason: 'file_too_large_fd' },
+  );
+  assert.equal(fdOver.getWrites(), 0);
+
+  // Exact fit succeeds
+  const exactFit = makeCapFs(QS.MAX_FILE_BYTES - lineBytes, QS.MAX_FILE_BYTES - lineBytes);
+  assert.deepEqual(
+    QS.appendQuotaSnapshot(mockTarget, validRec, { fs: exactFit.fakeFs, platform: 'win32' }),
+    { ok: true, written: true },
+  );
+  assert.equal(exactFit.getWrites(), 1);
+});
+
