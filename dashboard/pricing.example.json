@@ -1,0 +1,13 @@
+{
+  "_comment": "Opt-in local rate-card template. Copy to dashboard/pricing.local.json and set explicit USD per-1M token rates for your models. Unconfigured models remain Unpriced.",
+  "models": {
+    "claude-sonnet-4": {
+      "inputPer1M": 3.0,
+      "cacheWritePer1M": 3.75,
+      "cacheReadPer1M": 0.3,
+      "outputPer1M": 15.0,
+      "longCtxThreshold": 200000,
+      "longCtxMultiplier": 2.0
+    }
+  }
+}

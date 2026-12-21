@@ -2785,3 +2785,208 @@ test('24. Safe small-tail reads (<= 16 KB and <= maxSpan) and unknown-size agent
     else process.env.TOKEN_GOVERNOR_TELEMETRY = prevTel;
   }
 });
+
+test('25. Adaptive 80K/115K read tightening, zero-token user_markdown 115K notice, compaction reset, and 140K jump', t => {
+  const fx = makeFixture(t);
+  const telDir = path.join(fx.root, 'tel-adaptive');
+  const nowMs = Date.UTC(2026, 11, 21, 1, 0, 0);
+  const evFile = path.join(telDir, 'events-2026-12.jsonl');
+  const readEvents = () => fs.existsSync(evFile)
+    ? fs.readFileSync(evFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+    : [];
+
+  const file7k = path.join(fx.ws, 'f7k.txt');
+  const file9k = path.join(fx.ws, 'f9k.txt');
+  const file15k = path.join(fx.ws, 'f15k.txt');
+  const file17k = path.join(fx.ws, 'f17k.txt');
+  const file34k = path.join(fx.ws, 'f34k.txt');
+  fs.writeFileSync(file7k, buildLinesText(7500).content, 'utf8');
+  fs.writeFileSync(file9k, buildLinesText(9000).content, 'utf8');
+  fs.writeFileSync(file15k, buildLinesText(15500).content, 'utf8');
+  fs.writeFileSync(file17k, buildLinesText(17000).content, 'utf8');
+  fs.writeFileSync(file34k, buildLinesText(34000).content, 'utf8');
+  assert.equal(fs.statSync(file7k).size <= 8000, true);
+  assert.equal(fs.statSync(file9k).size > 8000 && fs.statSync(file9k).size <= 16000, true);
+  assert.equal(fs.statSync(file15k).size <= 16000, true);
+  assert.equal(fs.statSync(file17k).size > 16000, true);
+  assert.equal(fs.statSync(file34k).size > 32000 && fs.statSync(file34k).size <= 36000, true);
+
+  // Small-tail test files: > 50 KB total, lines 96..98 ~15 KB vs ~17 KB
+  const tail15k = path.join(fx.ws, 'tail-15k.md');
+  const tail17k = path.join(fx.ws, 'tail-17k.md');
+  const padHead = Array.from({ length: 95 }, (_, i) => `# h-${i} ${'h'.repeat(550)}\n`).join('');
+  fs.writeFileSync(tail15k, padHead + 't'.repeat(14999) + '\nline97\n', 'utf8');
+  fs.writeFileSync(tail17k, padHead + 't'.repeat(16999) + '\nline97\n', 'utf8');
+
+  const tr85 = path.join(fx.root, 'tr-adapt.jsonl');
+  const trSub = path.join(fx.root, 'tr-sub-adapt.jsonl');
+  const trJump = path.join(fx.root, 'tr-jump.jsonl');
+  fs.writeFileSync(
+    tr85,
+    JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'hi' }) + '\n' +
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 85000, cache_read_tokens: 0, output_tokens: 0 }) + '\n',
+    'utf8'
+  );
+  fs.writeFileSync(
+    trSub,
+    JSON.stringify({ step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: 'subtask' }) + '\n' +
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 120000, cache_read_tokens: 0, output_tokens: 0 }) + '\n',
+    'utf8'
+  );
+  fs.writeFileSync(
+    trJump,
+    JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'hi' }) + '\n' +
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 40000, cache_read_tokens: 0, output_tokens: 0 }) + '\n',
+    'utf8'
+  );
+
+  const prevTel = process.env.TOKEN_GOVERNOR_TELEMETRY;
+  try {
+    delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+    const deps = { telemetryDir: telDir, nowMs };
+    const coordBase = {
+      conversationId: 'conv-adapt-1',
+      workspacePaths: [fx.ws],
+      transcriptPath: tr85,
+      artifactDirectoryPath: fx.artDir,
+    };
+
+    // 1. At 85K: 17 KB denied with max 300-line span, <= 16 KB allowed, 15 KB tail allowed, 17 KB tail denied
+    const d17 = tg.runHook(['--pre-read'], { ...coordBase, stepIdx: 2, toolCall: { id: 'a17', name: 'read_file', args: { Path: file17k } } }, deps);
+    assertValidPreToolOutput(d17);
+    assert.equal(d17.decision, 'deny');
+    assert.match(d17.reason, /max 300-line span, e\.g\. StartLine: 1, EndLine: 300/);
+    assert.match(d17.reason, />= 80K/);
+
+    const a15 = tg.runHook(['--pre-read'], { ...coordBase, stepIdx: 3, toolCall: { id: 'a15', name: 'read_file', args: { Path: file15k } } }, deps);
+    assert.equal(a15.decision, 'allow');
+
+    const t15 = tg.runHook(['--pre-read'], { ...coordBase, stepIdx: 4, toolCall: { id: 't15', name: 'read_file', args: { Path: tail15k, StartLine: 96 } } }, deps);
+    assert.equal(t15.decision, 'allow');
+
+    const t17 = tg.runHook(['--pre-read'], { ...coordBase, stepIdx: 5, toolCall: { id: 't17', name: 'read_file', args: { Path: tail17k, StartLine: 96 } } }, deps);
+    assert.equal(t17.decision, 'deny');
+    assert.match(t17.reason, /max 300-line span/);
+
+    // 2. At 118K: 9 KB denied with max 150-line span, <= 8 KB allowed, PreInvocation emits user_markdown once + firewall_115k
+    fs.appendFileSync(
+      tr85,
+      JSON.stringify({ step_index: 6, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 118000, cache_read_tokens: 0, output_tokens: 0 }) + '\n',
+      'utf8'
+    );
+    const d9 = tg.runHook(['--pre-read'], { ...coordBase, stepIdx: 7, toolCall: { id: 'a9', name: 'read_file', args: { Path: file9k } } }, deps);
+    assert.equal(d9.decision, 'deny');
+    assert.match(d9.reason, /max 150-line span, e\.g\. StartLine: 1, EndLine: 150/);
+    assert.match(d9.reason, />= 115K/);
+
+    const a7 = tg.runHook(['--pre-read'], { ...coordBase, stepIdx: 8, toolCall: { id: 'a7', name: 'read_file', args: { Path: file7k } } }, deps);
+    assert.equal(a7.decision, 'allow');
+
+    const inv115 = tg.runHook(['--pre-invocation'], { ...coordBase, invocationNum: 0 }, deps);
+    assert.deepEqual(Object.keys(inv115).sort(), ['injectSteps', 'terminationBehavior']);
+    assert.equal(inv115.terminationBehavior, '');
+    assert.equal(inv115.injectSteps.length, 1);
+    assert.equal(inv115.injectSteps[0].systemMessage.systemMessage, '');
+    assert.match(inv115.injectSteps[0].systemMessage.metadata.user_markdown, /~118K tokens \(approaching the 135K firewall ceiling\)/);
+
+    const statePath = path.join(fx.artDir, 'scratch', '.token-governor-conv-adapt-1.json');
+    const st115 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    assert.equal(st115.buckets.coord_80k, true);
+    assert.equal(st115.buckets.coord_115k, true);
+    assert.equal(st115.buckets.coord_135k, undefined);
+
+    const ev115 = readEvents().filter(e => e.ev === 'firewall_115k');
+    assert.equal(ev115.length, 1);
+    assert.equal(ev115[0].ctxTokens, 118000);
+    assert.equal(ev115[0].sub, 0);
+
+    // Debounced on subsequent PreInvocation
+    assert.deepEqual(tg.runHook(['--pre-invocation'], { ...coordBase, invocationNum: 1 }, deps), {});
+
+    // Write-Before-Inject: lock failure returns {} and emits zero firewall_115k telemetry
+    const lockFailTelDir = path.join(fx.root, 'tel-lock-115');
+    const lockFailFs = {
+      ...fs,
+      openSync(p, ...rest) {
+        if (String(p).endsWith('.lock')) {
+          const e = new Error('EACCES');
+          e.code = 'EACCES';
+          throw e;
+        }
+        return fs.openSync(p, ...rest);
+      },
+    };
+    const wbiOut = tg.runHook(
+      ['--pre-invocation'],
+      { ...coordBase, conversationId: 'conv-wbi-115', invocationNum: 0 },
+      { fs: lockFailFs, telemetryDir: lockFailTelDir, nowMs }
+    );
+    assert.deepEqual(wbiOut, {});
+    assert.equal(fs.existsSync(path.join(lockFailTelDir, 'events-2026-12.jsonl')), false);
+
+    // 3. Subagent unaffected (36 KB / 800 lines) even at 120K transcript
+    const sub34 = tg.runHook(
+      ['--pre-read'],
+      {
+        conversationId: 'conv-sub-adapt',
+        workspacePaths: [fx.ws],
+        transcriptPath: trSub,
+        artifactDirectoryPath: fx.artDir,
+        stepIdx: 2,
+        toolCall: { id: 'sub34', name: 'read_file', args: { Path: file34k } },
+      },
+      deps
+    );
+    assert.equal(sub34.decision, 'allow');
+
+    // 4. Compaction resets buckets and restores 32 KB / 600 lines
+    fs.appendFileSync(
+      tr85,
+      JSON.stringify({ step_index: 9, source: 'SYSTEM', type: 'CHECKPOINT', content: '# Resuming from a compaction\nSummary.' }) + '\n',
+      'utf8'
+    );
+    const afterCmp = tg.runHook(['--pre-read'], { ...coordBase, stepIdx: 10, toolCall: { id: 'cmp34', name: 'read_file', args: { Path: file34k } } }, deps);
+    assert.equal(afterCmp.decision, 'deny');
+    assert.match(afterCmp.reason, /max 600-line span/);
+    const stAfterCmp = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    assert.deepEqual(stAfterCmp.buckets, {});
+
+    // 5. < 65K reset restores buckets and 32 KB / 600 lines
+    fs.appendFileSync(
+      tr85,
+      JSON.stringify({ step_index: 11, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 118000, cache_read_tokens: 0, output_tokens: 0 }) + '\n',
+      'utf8'
+    );
+    const re115 = tg.runHook(['--pre-invocation'], { ...coordBase, invocationNum: 0 }, deps);
+    assert.match(re115.injectSteps[0].systemMessage.metadata.user_markdown, /~118K tokens/);
+    fs.appendFileSync(
+      tr85,
+      JSON.stringify({ step_index: 12, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 50000, cache_read_tokens: 0, output_tokens: 0 }) + '\n',
+      'utf8'
+    );
+    assert.deepEqual(tg.runHook(['--pre-invocation'], { ...coordBase, invocationNum: 0 }, deps), {});
+    const stReset65 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    assert.deepEqual(stReset65.buckets, {});
+    const after65 = tg.runHook(['--pre-read'], { ...coordBase, stepIdx: 13, toolCall: { id: 'r65', name: 'read_file', args: { Path: file34k } } }, deps);
+    assert.match(after65.reason, /max 600-line span/);
+
+    // 6. Direct jump < 80K -> 140K still fires coord_135k and sets coord_80k, coord_115k, coord_135k
+    fs.appendFileSync(
+      trJump,
+      JSON.stringify({ step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 140000, cache_read_tokens: 0, output_tokens: 0 }) + '\n',
+      'utf8'
+    );
+    const jumpOut = tg.runHook(
+      ['--pre-invocation'],
+      { conversationId: 'conv-jump-140', workspacePaths: [fx.ws], transcriptPath: trJump, artifactDirectoryPath: fx.artDir, invocationNum: 0 },
+      deps
+    );
+    assertValidPreInvocationOutput(jumpOut);
+    assert.match(jumpOut.injectSteps[0].systemMessage.systemMessage, /hard orchestrator threshold: 135K/);
+    const jumpState = JSON.parse(fs.readFileSync(path.join(fx.artDir, 'scratch', '.token-governor-conv-jump-140.json'), 'utf8'));
+    assert.deepEqual(jumpState.buckets, { coord_80k: true, coord_115k: true, coord_135k: true });
+  } finally {
+    if (prevTel === undefined) delete process.env.TOKEN_GOVERNOR_TELEMETRY;
+    else process.env.TOKEN_GOVERNOR_TELEMETRY = prevTel;
+  }
+});

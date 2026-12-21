@@ -24,6 +24,11 @@ const SYSTEM_DIR_MARKERS = ['/.gemini/', '/.claude/', '/appdata/', '/library/app
 
 const COORD_MAX_BYTES = 32000;
 const COORD_MAX_LINES = 600;
+const COORD_WARN_BYTES = 16000;
+const COORD_WARN_LINES = 300;
+const COORD_PRE_FIREWALL_TOKENS = 115000;
+const COORD_PRE_FIREWALL_BYTES = 8000;
+const COORD_PRE_FIREWALL_LINES = 150;
 const SUBAGENT_MAX_BYTES = 36000;
 const SUBAGENT_MAX_LINES = 800;
 const SAFE_TAIL_MAX_BYTES = 16000;
@@ -32,6 +37,40 @@ const COORD_SOFT_TOKENS = 80000;
 const COORD_HARD_TOKENS = 135000;
 const SUBAGENT_HARD_TOKENS = 135000;
 const BUCKET_RESET_TOKENS = 65000;
+
+function resolveReadLimits(isSubagent, ctxTokens) {
+  if (isSubagent) {
+    return {
+      maxBytes: SUBAGENT_MAX_BYTES,
+      maxLines: SUBAGENT_MAX_LINES,
+      safeTailMaxBytes: SAFE_TAIL_MAX_BYTES,
+      adaptiveBand: '',
+    };
+  }
+  const tokens = typeof ctxTokens === 'number' && Number.isFinite(ctxTokens) ? ctxTokens : 0;
+  if (tokens >= COORD_PRE_FIREWALL_TOKENS) {
+    return {
+      maxBytes: COORD_PRE_FIREWALL_BYTES,
+      maxLines: COORD_PRE_FIREWALL_LINES,
+      safeTailMaxBytes: COORD_PRE_FIREWALL_BYTES,
+      adaptiveBand: '115k',
+    };
+  }
+  if (tokens >= COORD_SOFT_TOKENS) {
+    return {
+      maxBytes: COORD_WARN_BYTES,
+      maxLines: COORD_WARN_LINES,
+      safeTailMaxBytes: COORD_WARN_BYTES,
+      adaptiveBand: '80k',
+    };
+  }
+  return {
+    maxBytes: COORD_MAX_BYTES,
+    maxLines: COORD_MAX_LINES,
+    safeTailMaxBytes: SAFE_TAIL_MAX_BYTES,
+    adaptiveBand: '',
+  };
+}
 
 const TAIL_SIZES = [256 * 1024, 1024 * 1024];
 const MAX_BAD_LINES = 1000;
@@ -841,7 +880,7 @@ function sanitizeState(raw) {
 
   const buckets = {};
   if (isObj(raw.buckets)) {
-    for (const k of ['coord_80k', 'coord_135k', 'sub_135k']) {
+    for (const k of ['coord_80k', 'coord_115k', 'coord_135k', 'sub_135k']) {
       if (raw.buckets[k] === true) buckets[k] = true;
     }
   }
@@ -1765,8 +1804,20 @@ function handlePreRead(payload, opts = {}) {
 
   try {
     const isSubagent = isSubagentPayload(payload);
-    const maxBytes = isSubagent ? SUBAGENT_MAX_BYTES : COORD_MAX_BYTES;
-    const maxLines = isSubagent ? SUBAGENT_MAX_LINES : COORD_MAX_LINES;
+    const stateInfo = resolveStateInfo(payload, opts);
+    const trSel = resolveTranscriptSelection(payload, platform, fsImpl);
+    const tail =
+      trSel.transcriptPath.length > 0
+        ? scanTranscriptTail(trSel.transcriptPath, {
+            fs: fsImpl,
+            platform,
+            sidechainMode: trSel.sidechainMode,
+            agentId: trSel.agentId,
+          })
+        : null;
+    const newestMarker = tail ? tail.compactMarker : '';
+    const ctxTokens = tail && tail.hasAssistantUsage ? tail.tokens : 0;
+    const { maxBytes, maxLines, safeTailMaxBytes, adaptiveBand } = resolveReadLimits(isSubagent, ctxTokens);
 
     const isBinary =
       isBinaryExtension(target.absPath, platform) ||
@@ -1809,33 +1860,23 @@ function handlePreRead(payload, opts = {}) {
           !limitInfo.present &&
           stats.exact &&
           stats.tailLines <= maxLines &&
-          stats.tailBytes <= SAFE_TAIL_MAX_BYTES;
+          stats.tailBytes <= safeTailMaxBytes;
         if (!safeSmallTail) {
           deniedLineCount = stats.lineCount;
           isTextRangeDeny = true;
+          const adaptiveGuidance = adaptiveBand
+            ? `or narrow target lines with Grep first (main-session context is >= ${adaptiveBand === '115k' ? '115K' : '80K'}; tightened to ${Math.round(maxBytes / 1000)} KB / ${maxLines} lines to avoid crossing the 135K firewall; run /compact or delegate to token-governor:lean-auditor / token-governor:lean-worker).`
+            : `or narrow target lines with Grep first.`;
           rangeDeniedReason =
             `[token-governor] ${baseName} is ${opened.size} bytes (${stats.lineCount} lines). ` +
             `Pass explicit offset and limit (max ${maxLines}-line span, e.g. offset: 1, limit: ${maxLines}) ` +
-            `or narrow target lines with Grep first.`;
+            adaptiveGuidance;
         }
       }
     } else if (pagesInfo.present && !pagesInfo.valid) {
       rangeDeniedReason =
         `[token-governor] Invalid pages parameter for ${baseName}. Pass a positive page range such as "1-5".`;
     }
-
-    const stateInfo = resolveStateInfo(payload, opts);
-    const trSel = resolveTranscriptSelection(payload, platform, fsImpl);
-    const tail =
-      stateInfo && trSel.transcriptPath.length > 0
-        ? scanTranscriptTail(trSel.transcriptPath, {
-            fs: fsImpl,
-            platform,
-            sidechainMode: trSel.sidechainMode,
-            agentId: trSel.agentId,
-          })
-        : null;
-    const newestMarker = tail ? tail.compactMarker : '';
 
     const canHash = Boolean(stateInfo) && opened.size <= MAX_HASH_BYTES;
     const sha256 = canHash ? hashFdSha256(opened.fd, opened.size, fsImpl) : '';
@@ -2473,6 +2514,7 @@ function handleUserPromptSubmit(payload, opts = {}) {
         if (tokens >= COORD_HARD_TOKENS) {
           if (!state.buckets.coord_135k) {
             state.buckets.coord_80k = true;
+            state.buckets.coord_115k = true;
             state.buckets.coord_135k = true;
             shouldSave = true;
             firedEv = 'firewall_135k';
@@ -2483,6 +2525,18 @@ function handleUserPromptSubmit(payload, opts = {}) {
               `to fresh token-governor:lean-worker or token-governor:lean-auditor subagents ` +
               `(max 2 concurrent heavy workers), and do not re-read files once a subagent returns ` +
               `tool-verified file:line evidence.`;
+          }
+        } else if (tokens >= COORD_PRE_FIREWALL_TOKENS) {
+          if (!state.buckets.coord_115k) {
+            state.buckets.coord_80k = true;
+            state.buckets.coord_115k = true;
+            shouldSave = true;
+            firedEv = 'firewall_115k';
+            message =
+              `[token-governor] Context is at ~${Math.round(tokens / 1000)}K tokens ` +
+              `(pre-firewall threshold: 115K). Main-session reads are now tightened to 8 KB / 150 lines ` +
+              `to delay crossing 135K; run /compact, start a fresh session, or delegate multi-file work ` +
+              `to token-governor:lean-worker / token-governor:lean-auditor.`;
           }
         } else if (tokens >= COORD_SOFT_TOKENS) {
           if (!state.buckets.coord_80k) {

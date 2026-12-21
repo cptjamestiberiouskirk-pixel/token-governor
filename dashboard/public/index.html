@@ -100,6 +100,17 @@
             <button type="button" class="cw-btn active" data-cw="0.1" aria-pressed="true" data-tip-title="0.1x Cached Replay Weight (10%)" data-tip-body="Weights cached prompt-read tokens at 10% of fresh uncached input (matches standard 90% prompt-cache discount pricing).">0.1x</button>
             <button type="button" class="cw-btn" data-cw="0.25" aria-pressed="false" data-tip-title="0.25x Cached Replay Weight (25%)" data-tip-body="Weights cached prompt-read tokens at 25% of fresh uncached input for stricter rate-limit and quota accounting.">0.25x</button>
           </div>
+
+          <div id="output-weight-group" class="cw-group" role="group" aria-label="Output Token Weight">
+            <button type="button" class="ow-btn active" data-ow="1" aria-pressed="true" data-tip-title="1x Output Token Weight (Baseline)" data-tip-body="Weights model output tokens at 1x fresh uncached input in Mode 1 weighted context accounting (neutral baseline).">Out 1x</button>
+            <button type="button" class="ow-btn" data-ow="3" aria-pressed="false" data-tip-title="3x Output Token Weight" data-tip-body="Weights model output tokens at 3x fresh input to reflect higher generation quota or API billing weight in Mode 1.">3x</button>
+            <button type="button" class="ow-btn" data-ow="5" aria-pressed="false" data-tip-title="5x Output Token Weight" data-tip-body="Weights model output tokens at 5x fresh input to match standard 5:1 output-to-input API pricing in Mode 1.">5x</button>
+          </div>
+
+          <div id="cache-write-weight-group" class="cw-group" role="group" aria-label="Cache Write Weight">
+            <button type="button" class="cww-btn active" data-cww="1" aria-pressed="true" data-tip-title="1x Cache Write Weight (Baseline)" data-tip-body="Weights prompt cache-creation tokens at 1x fresh input in Mode 1 accounting (neutral baseline).">CW 1x</button>
+            <button type="button" class="cww-btn" data-cww="1.25" aria-pressed="false" data-tip-title="1.25x Cache Write Weight" data-tip-body="Weights prompt cache-creation tokens at 1.25x fresh input to reflect standard 25% cache-write creation overhead in Mode 1.">1.25x</button>
+          </div>
         </div>
 
         <span class="v-sep toolbar-sep" aria-hidden="true"></span>
@@ -290,12 +301,42 @@
         <div class="proj-table-wrap" role="table" aria-label="Live Savings by Project">
           <div role="rowgroup">
             <div class="proj-grid proj-grid-head" role="row">
-              <span class="col-proj" role="columnheader" data-tip-title="Workspace / Project" data-tip-body="Derived from safe workspace folder basenames (never exposes user paths; masked as Project #1..N when Streamer Mode is enabled).">Project</span>
-              <span class="col-bars" role="columnheader" data-tip-title="Live Saved Tokens (by Attribution Type)" data-tip-body="Horizontal bar stack showing Enforced direct savings (emerald-cyan), Guided voluntary 1b savings (sky-blue), optional Calibrated local A/B routing savings (striped teal), and negative retry/over-delegation costs (crimson).">Live Saved Tokens (by type)</span>
-              <span class="col-whiskers" role="columnheader" data-tip-title="P50 / P90 Per-Tree Distribution" data-tip-body="Visualizes typical median session savings (cyan P50 diamond) versus top-10% heavy session savings (amber P90 diamond) on a shared scale.">P50 / P90 Scale</span>
-              <span id="chart1-head-p50" class="col-num" role="columnheader" tabindex="0" data-tip-title="P50 (Median Session Savings)" data-tip-body="50th percentile per project: half of matching trees in that project saved at least this many tokens. Resists marathon outliers. If pre-plugin 0-saving chats outnumber governed chats in '&gt;= 1 read', P50 is truthfully 0 -- click 'Governed' to see typical governed savings.">P50</span>
-              <span id="chart1-head-p90" class="col-num" role="columnheader" tabindex="0" data-tip-title="P90 (Heavy Session Savings)" data-tip-body="90th percentile per project: top-10% heavy multi-agent or multi-file sessions in that project saved at least this many tokens.">P90</span>
-              <span id="chart1-head-pct" class="col-pct" role="columnheader" tabindex="0" data-tip-title="Project Savings %" data-tip-body="Token-weighted savings rate for each project: Net Saved / (Actual + Net Saved) across all matching trees.">Savings %</span>
+              <span id="chart1-head-proj" class="col-proj" role="columnheader" aria-sort="none">
+                <button type="button" class="col-sort-btn" data-sort-col="project" data-tip-title="Sort by Project" data-tip-body="Workspace folder basename (masked as Project #1..N in Streamer Mode). Click to sort A-Z or Z-A.">
+                  <span class="col-sort-label">Project</span>
+                  <span class="col-sort-ind" aria-hidden="true"></span>
+                </button>
+              </span>
+              <span id="chart1-head-saved" class="col-bars" role="columnheader" aria-sort="descending">
+                <button type="button" class="col-sort-btn is-sorted sort-desc" data-sort-col="saved" data-tip-title="Sort by Live Saved Tokens" data-tip-body="Horizontal bar stack showing Enforced direct savings (emerald-cyan), Guided voluntary 1b savings (sky-blue), optional Calibrated local A/B routing savings (striped teal), and negative retry/over-delegation costs (crimson). Click to toggle descending or ascending net saved tokens.">
+                  <span class="col-sort-label">Live Saved Tokens (by type)</span>
+                  <span class="col-sort-ind" aria-hidden="true"></span>
+                </button>
+              </span>
+              <span id="chart1-head-scale" class="col-whiskers" role="columnheader" aria-sort="none">
+                <button type="button" class="col-sort-btn" data-sort-col="scale" data-tip-title="Sort by P50 / P90 Scale" data-tip-body="Visualizes typical median session savings (cyan P50 diamond) versus top-10% heavy session savings (amber P90 diamond). Click to sort by P90-P50 spread descending or ascending.">
+                  <span class="col-sort-label">P50 / P90 Scale</span>
+                  <span class="col-sort-ind" aria-hidden="true"></span>
+                </button>
+              </span>
+              <span id="chart1-head-p50" class="col-num" role="columnheader" aria-sort="none">
+                <button type="button" class="col-sort-btn" data-sort-col="p50" data-tip-title="Sort by P50 (Median Session Savings)" data-tip-body="50th percentile per project: half of matching trees in that project saved at least this many tokens. Resists marathon outliers. Click to sort descending or ascending.">
+                  <span class="col-sort-label">P50</span>
+                  <span class="col-sort-ind" aria-hidden="true"></span>
+                </button>
+              </span>
+              <span id="chart1-head-p90" class="col-num" role="columnheader" aria-sort="none">
+                <button type="button" class="col-sort-btn" data-sort-col="p90" data-tip-title="Sort by P90 (Heavy Session Savings)" data-tip-body="90th percentile per project: top-10% heavy multi-agent or multi-file sessions in that project saved at least this many tokens. Click to sort descending or ascending.">
+                  <span class="col-sort-label">P90</span>
+                  <span class="col-sort-ind" aria-hidden="true"></span>
+                </button>
+              </span>
+              <span id="chart1-head-pct" class="col-pct" role="columnheader" aria-sort="none">
+                <button type="button" class="col-sort-btn" data-sort-col="pct" data-tip-title="Sort by Project Savings %" data-tip-body="Token-weighted savings rate for each project: Net Saved / (Actual + Net Saved) across all matching trees. Click to sort descending or ascending.">
+                  <span class="col-sort-label">Savings %</span>
+                  <span class="col-sort-ind" aria-hidden="true"></span>
+                </button>
+              </span>
             </div>
           </div>
           <div id="proj-rows" class="proj-rows" role="rowgroup"></div>
@@ -497,10 +538,57 @@
               </svg>
               <h2>Gate Health &amp; Friction</h2>
             </div>
-            <span id="health-count" class="health-count-pill" tabindex="0" data-tip-title="Gate Health Event Count" data-tip-body="Shows up to 50 most-recent context zone alerts, duplicate-read blocks, hook-retry taxes, and over-delegation warnings in the active filter window.">0 events</span>
+            <div class="health-header-controls">
+              <button type="button" id="health-group-toggle" class="pill-btn pill-sm" aria-pressed="false" data-tip-title="Group by Event Type" data-tip-body="Switch between chronological event log and grouped event totals showing count, affected projects, and aggregate tokens per event type.">Group by event</button>
+              <span id="health-count" class="health-count-pill" tabindex="0" data-tip-title="Gate Health Event Count" data-tip-body="Shows matching alerts (up to 50 most-recent items per view) or grouped event totals in the active filter window.">0 events</span>
+            </div>
+          </div>
+
+          <div id="health-filter-bar" class="health-filter-bar" role="group" aria-label="Filter Gate Health by Event">
+            <button type="button" class="pill-btn pill-sm health-filter-btn active" data-health-filter="ALL" aria-pressed="true" data-tip-title="Filter: All Events" data-tip-body="Show all Gate Health and friction events in the active filter window.">All</button>
+            <button type="button" class="pill-btn pill-sm health-filter-btn sev-pill-critical" data-health-filter="FIREWALL" aria-pressed="false" data-tip-title="Filter: FIREWALL Events" data-tip-body="Show only root Coordinator sessions that reached >= 135,000 tokens.">FIREWALL</button>
+            <button type="button" class="pill-btn pill-sm health-filter-btn sev-pill-warn" data-health-filter="DELEGATE" aria-pressed="false" data-tip-title="Filter: DELEGATE Events" data-tip-body="Show only root Coordinator sessions that entered the 80,000-135,000 token delegation zone.">DELEGATE</button>
+            <button type="button" class="pill-btn pill-sm health-filter-btn sev-pill-warn" data-health-filter="OVER_DELEGATE" aria-pressed="false" data-tip-title="Filter: OVER_DELEGATE Events" data-tip-body="Show only cold-coordinator over-delegation warnings.">OVER_DELEGATE</button>
+            <button type="button" class="pill-btn pill-sm health-filter-btn sev-pill-warn" data-health-filter="RETRY_TAX" aria-pressed="false" data-tip-title="Filter: RETRY_TAX Events" data-tip-body="Show only hook-denial retry cost events.">RETRY_TAX</button>
+            <button type="button" class="pill-btn pill-sm health-filter-btn sev-pill-info" data-health-filter="DENY_DUP" aria-pressed="false" data-tip-title="Filter: DENY_DUP Events" data-tip-body="Show only blocked duplicate-read events.">DENY_DUP</button>
           </div>
 
           <div id="health-list" class="health-list" role="log" aria-live="polite"></div>
+        </article>
+      </section>
+
+      <section class="diagnostics-grid" aria-label="Token Mix, Churn, Models, and A/B Scorecard">
+        <article id="usage-mix-card" class="glass-card panel-card usage-mix-card">
+          <div class="panel-header">
+            <div class="panel-title-group" data-tip-title="Token Mix &amp; Turn Churn" data-tip-body="Breaks down raw fresh input, prompt cache writes, cache reads, and model output alongside turn churn, hook-denial retries, friction loss, compactions, and an observational cohort comparison.">
+              <svg class="panel-icon" viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M3 15V9M8 15V5M13 15V10M18 15V7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path>
+              </svg>
+              <h2>Token Mix &amp; Turn Churn</h2>
+            </div>
+          </div>
+
+          <div id="usage-mix-bar" class="mech-bar usage-mix-bar" role="img" aria-label="Token usage mix breakdown bar"></div>
+          <div id="usage-mix-chips" class="mix-chips-grid"></div>
+          <div id="efficiency-grid" class="eff-grid"></div>
+          <div id="observational-cohort-box" class="obs-cohort-box"></div>
+        </article>
+
+        <article id="model-cost-card" class="glass-card panel-card model-cost-card">
+          <div class="panel-header">
+            <div class="panel-title-group" data-tip-title="Usage by Model &amp; Paired A/B" data-tip-body="Shows per-model token volume (API-equivalent USD only when configured locally) and paired local A/B calibration metrics when benchmark summaries exist on disk.">
+              <svg class="panel-icon" viewBox="0 0 20 20" aria-hidden="true">
+                <rect x="3" y="4" width="14" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"></rect>
+                <path d="M3 8.5H17M8.5 8.5V16" fill="none" stroke="currentColor" stroke-width="1.3"></path>
+              </svg>
+              <h2>Usage by Model &amp; Paired A/B</h2>
+            </div>
+            <span id="pricing-status-pill" class="health-count-pill" tabindex="0" data-tip-title="Local Rate-Card Status" data-tip-body="Unconfigured models always show Unpriced. Copy dashboard/pricing.example.json to dashboard/pricing.local.json to compute local API-equivalent USD estimates.">Unpriced</span>
+          </div>
+
+          <div id="model-usage-table" class="model-table"></div>
+          <div id="model-pricing-note" class="model-pricing-note">Local rate card: copy dashboard/pricing.example.json -> dashboard/pricing.local.json for API-equivalent USD estimates (API-equivalent USD != fixed subscription quota; unconfigured models stay Unpriced).</div>
+          <div id="ab-scorecard" class="ab-scorecard-grid"></div>
         </article>
       </section>
     </main>
@@ -511,6 +599,19 @@
   <div id="hud-tooltip" class="hud-tooltip hidden" role="tooltip" aria-hidden="true">
     <div id="hud-tooltip-title" class="hud-tip-title"></div>
     <div id="hud-tooltip-body" class="hud-tip-body"></div>
+  </div>
+
+  <div id="session-drawer" class="session-drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="session-drawer-title">
+    <div id="session-drawer-card" class="session-drawer-card">
+      <div class="session-drawer-head">
+        <div class="session-drawer-title-wrap">
+          <h2 id="session-drawer-title" class="session-drawer-title">Session Drill-Down</h2>
+          <div id="session-drawer-sub" class="session-drawer-sub">Loading anonymized sessions...</div>
+        </div>
+        <button type="button" id="session-drawer-close" class="pill-btn pill-sm session-drawer-close" aria-label="Close session drawer">Close</button>
+      </div>
+      <div id="session-drawer-body" class="session-drawer-body"></div>
+    </div>
   </div>
 
   <script src="/stage-webgl.js" defer></script>

@@ -563,6 +563,10 @@ function extractConversation(records, opts = {}) {
     }
     if (rec.type === 'assistant') {
       const msg = rec.message && typeof rec.message === 'object' ? rec.message : null;
+      const rawModel = (msg && typeof msg.model === 'string' && msg.model.trim())
+        ? msg.model
+        : (typeof rec.model === 'string' ? rec.model : '');
+      const cleanModel = rawModel.trim().slice(0, 120);
       const rawKey = (msg && typeof msg.id === 'string' && msg.id) ||
         (typeof rec.msgId === 'string' && rec.msgId) ||
         (typeof rec.requestId === 'string' && rec.requestId) ||
@@ -577,6 +581,9 @@ function extractConversation(records, opts = {}) {
           stepIndex: i,
           tsMs: ts,
           epoch: epochs[i],
+          model: cleanModel,
+          rawInput: 0,
+          cacheCreate: 0,
           input: 0,
           cacheRead: 0,
           output: 0,
@@ -588,8 +595,13 @@ function extractConversation(records, opts = {}) {
         turns.push(turn);
         claudeUsageByTurn.set(turn, { rawIn: 0, cacheCreate: 0, cacheRead: 0, output: 0 });
         if (mapKey) claudeTurnsByKey.set(mapKey, turn);
-      } else if (!Number.isFinite(turn.tsMs) && Number.isFinite(ts)) {
-        turn.tsMs = ts;
+      } else {
+        if (!Number.isFinite(turn.tsMs) && Number.isFinite(ts)) {
+          turn.tsMs = ts;
+        }
+        if (!turn.model && cleanModel) {
+          turn.model = cleanModel;
+        }
       }
       const u = (msg && msg.usage && typeof msg.usage === 'object')
         ? msg.usage
@@ -600,6 +612,8 @@ function extractConversation(records, opts = {}) {
         st.cacheCreate = Math.max(st.cacheCreate, num(u.cache_creation_input_tokens));
         st.cacheRead = Math.max(st.cacheRead, num(u.cache_read_input_tokens));
         st.output = Math.max(st.output, num(u.output_tokens));
+        turn.rawInput = st.rawIn;
+        turn.cacheCreate = st.cacheCreate;
         turn.input = st.rawIn + st.cacheCreate;
         turn.cacheRead = st.cacheRead;
         turn.output = st.output;
@@ -755,13 +769,18 @@ function extractConversation(records, opts = {}) {
     }
     if (rec.type === 'PLANNER_RESPONSE') {
       const calls = Array.isArray(rec.tool_calls) ? rec.tool_calls : [];
+      const rawIn = num(rec.input_tokens);
+      const cleanModel = typeof rec.model === 'string' ? rec.model.trim().slice(0, 120) : '';
       currentTurn = {
         idx: turns.length,
         recIdx: i,
         stepIndex: num(rec.step_index, i),
         tsMs: parseTsMs(rec.created_at),
         epoch: epochs[i],
-        input: num(rec.input_tokens),
+        model: cleanModel,
+        rawInput: rawIn,
+        cacheCreate: 0,
+        input: rawIn,
         cacheRead: num(rec.cache_read_tokens),
         output: num(rec.output_tokens),
         calls: calls.map((c) => {
@@ -856,6 +875,48 @@ function extractConversation(records, opts = {}) {
       reads.push(read);
     }
   }
+  const firstTurnTsByEpoch = new Map();
+  for (const t of turns) {
+    if (Number.isFinite(t.tsMs) && !firstTurnTsByEpoch.has(t.epoch)) {
+      firstTurnTsByEpoch.set(t.epoch, t.tsMs);
+    }
+  }
+  const compactionTsMs = [];
+  let compactionCount = 0;
+  let prevEpoch = 0;
+  for (let i = 0; i < records.length; i++) {
+    const e = epochs[i];
+    if (e > prevEpoch && e >= 1) {
+      compactionCount += 1;
+      const rec = records[i];
+      const recTs = rec ? parseTsMs(rec.timestamp || rec.created_at) : NaN;
+      const ts = Number.isFinite(recTs) ? recTs : firstTurnTsByEpoch.get(e);
+      if (Number.isFinite(ts)) compactionTsMs.push(ts);
+    }
+    prevEpoch = e;
+  }
+
+  const sliceGroups = new Map();
+  for (const r of reads) {
+    if ((r.outcome === 'read' || r.outcome === 'read_raw') && r.bounded && r.fileKey) {
+      const gk = r.epoch + '|' + r.fileKey;
+      if (!sliceGroups.has(gk)) sliceGroups.set(gk, []);
+      sliceGroups.get(gk).push(r);
+    }
+  }
+  let sequentialMultiSliceCount = 0;
+  for (const list of sliceGroups.values()) {
+    if (list.length < 2) continue;
+    list.sort((a, b) => (a.turnIdx - b.turnIdx) || (a.recIdx - b.recIdx));
+    for (let j = 1; j < list.length; j++) {
+      const r1 = list[j - 1];
+      const r2 = list[j];
+      if (r2.turnIdx === r1.turnIdx + 1 && (r1.X_req !== r2.X_req || r1.Y_req !== r2.Y_req)) {
+        sequentialMultiSliceCount += 1;
+      }
+    }
+  }
+
   const tsList = turns.map((t) => t.tsMs).filter(Number.isFinite);
   return {
     convId: opts.convId || '',
@@ -864,6 +925,9 @@ function extractConversation(records, opts = {}) {
     turns,
     reads,
     epochs,
+    compactionTsMs,
+    compactionCount,
+    sequentialMultiSliceCount,
     childRefs: [...childRefs],
     childTypes,
     childSpawnCtx,
@@ -1436,7 +1500,8 @@ function analyzeConversation(records, opts = {}) {
     const first = fileReads[0];
     const fullBytes = fullBytesByFile.has(k) ? fullBytesByFile.get(k) : undefined;
     const total = fileReads.reduce((m, r) => Math.max(m, knownTotalLines(r.parsed)), totalByFile.get(k) || 0);
-    if (fullBytes !== undefined ? !(fullBytes > roleMaxBytes) : !(total > roleMaxSpan)) continue;
+    const hadRangeDenial = firstDenyRangeRecIdx.has(k);
+    if (!hadRangeDenial && (fullBytes !== undefined ? !(fullBytes > roleMaxBytes) : !(total > roleMaxSpan))) continue;
     let fp = { value: null };
     let avgBpl = 0;
     for (const r of fileReads) {
@@ -1658,6 +1723,52 @@ function abSummaryTokens(s, flatKey, legacyKey, treeKey) {
   return total && typeof total === 'object' ? num(total.cumCtx ?? NaN, NaN) : NaN;
 }
 
+function buildAbScorecard(summaries, rawRate) {
+  const paired = [];
+  for (const s of Array.isArray(summaries) ? summaries : []) {
+    if (s && typeof s === 'object' &&
+      s.tgOff && typeof s.tgOff === 'object' && s.tgOff.combinedTotal && typeof s.tgOff.combinedTotal === 'object' &&
+      s.tgOn && typeof s.tgOn === 'object' && s.tgOn.combinedTotal && typeof s.tgOn.combinedTotal === 'object') {
+      paired.push(s);
+    }
+  }
+  if (paired.length === 0) return null;
+  const poolMetric = (getter) => {
+    let off = 0;
+    let on = 0;
+    let count = 0;
+    for (const s of paired) {
+      const ov = getter(s.tgOff, s.tgOff.combinedTotal);
+      const nv = getter(s.tgOn, s.tgOn.combinedTotal);
+      if (typeof ov === 'number' && Number.isFinite(ov) && typeof nv === 'number' && Number.isFinite(nv)) {
+        off += ov;
+        on += nv;
+        count += 1;
+      }
+    }
+    if (count === 0) return null;
+    return {
+      off,
+      on,
+      delta: on - off,
+      deltaPct: off > 0 ? ((on - off) / off) * 100 : null,
+    };
+  };
+  return {
+    summaryCount: paired.length,
+    rawSavingsRatePct: rawRate === null ? null : rawRate * 100,
+    cumCtx: poolMetric((_, c) => c.cumCtx),
+    cumUncachedIn: poolMetric((_, c) => c.cumUncachedIn),
+    cumCacheCreate: poolMetric((_, c) => c.cumCacheCreate),
+    cumCacheRead: poolMetric((_, c) => c.cumCacheRead),
+    cumOut: poolMetric((_, c) => c.cumOut),
+    turns: poolMetric((_, c) => c.turns),
+    wallSeconds: poolMetric((t, c) => (typeof t.wallSeconds === 'number' && Number.isFinite(t.wallSeconds)) ? t.wallSeconds : c.wallSeconds),
+    totalReads: poolMetric((_, c) => c.totalReads),
+    blockedReads: poolMetric((_, c) => c.blockedReads),
+  };
+}
+
 // Pooled Tier 2 calibration with its measured inputs, so a clamped 0 can be labeled.
 // rawRate is null when no summary carries token data; clamped is true only when the
 // measured pooled rate was negative (TG=ON used more context) and savingsRate was set to 0.
@@ -1678,6 +1789,7 @@ function tier2CalibrationStatus(summaries) {
     rawRate,
     savingsRate: rawRate === null ? 0 : Math.max(0, rawRate),
     clamped: rawRate !== null && rawRate < 0,
+    scorecard: buildAbScorecard(summaries, rawRate),
   };
 }
 
@@ -1738,8 +1850,39 @@ function analyzeTree(tree, convs, opts = {}) {
   }
   const turns = [];
   for (const c of nodes) for (const t of c.turns) {
-    turns.push({ convId: c.convId, turnIdx: t.idx, tsMs: t.tsMs, input: t.input, cacheRead: t.cacheRead, output: t.output, ctx: t.ctx, isRoot: c.convId === tree.rootId });
+    turns.push({
+      convId: c.convId,
+      turnIdx: t.idx,
+      tsMs: t.tsMs,
+      epoch: num(t.epoch, 0),
+      model: typeof t.model === 'string' ? t.model : '',
+      rawInput: Number.isFinite(t.rawInput) ? t.rawInput : Math.max(0, num(t.input) - num(t.cacheCreate, 0)),
+      cacheCreate: num(t.cacheCreate, 0),
+      input: t.input,
+      cacheRead: t.cacheRead,
+      output: t.output,
+      ctx: t.ctx,
+      isRoot: c.convId === tree.rootId,
+    });
   }
+  const compactionTsMs = [];
+  let compactionCount = 0;
+  let sequentialMultiSliceCount = 0;
+  for (const c of nodes) {
+    if (Array.isArray(c.compactionTsMs)) {
+      for (const cts of c.compactionTsMs) {
+        if (Number.isFinite(cts)) compactionTsMs.push(cts);
+      }
+    }
+    compactionCount += Number.isFinite(c.compactionCount)
+      ? c.compactionCount
+      : (Array.isArray(c.compactionTsMs) ? c.compactionTsMs.length : 0);
+    sequentialMultiSliceCount += num(c.sequentialMultiSliceCount, 0);
+  }
+  compactionTsMs.sort((a, b) => a - b);
+  const userPrompts = root
+    ? num(root.userPrompts, 0)
+    : nodes.reduce((s, c) => s + num(c.userPrompts, 0), 0);
   const ts = turns.map((t) => t.tsMs).filter(Number.isFinite);
   const turnTsByConvTurn = new Map();
   for (const u of turns) {
@@ -1769,6 +1912,11 @@ function analyzeTree(tree, convs, opts = {}) {
     rootTurnCount: root ? root.turns.length : 0,
     transcriptReadCount,
     transcriptReadTsMs,
+    compactionTsMs,
+    compactionCount,
+    userPrompts,
+    sequentialMultiSliceCount,
+    subagentCount: subs.length,
     startMs: ts.length ? Math.min(...ts) : NaN,
     endMs: ts.length ? Math.max(...ts) : NaN,
     peakCtx: turns.reduce((m, t) => Math.max(m, t.ctx), 0),
@@ -1845,9 +1993,18 @@ function savedValue(e, mode, cachedWeight = MODE1_WEIGHTS.cached) {
   }
 }
 
-function actualValue(u, mode, cachedWeight = MODE1_WEIGHTS.cached) {
+function actualValue(u, mode, cachedWeight = MODE1_WEIGHTS.cached, opts = null) {
   switch (mode) {
-    case 1: return u.input * MODE1_WEIGHTS.uncached + u.cacheRead * cachedWeight + u.output * MODE1_WEIGHTS.output;
+    case 1: {
+      const outW = (opts && Number.isFinite(opts.outputWeight)) ? opts.outputWeight : MODE1_WEIGHTS.output;
+      const cwW = (opts && Number.isFinite(opts.cacheWriteWeight)) ? opts.cacheWriteWeight : 1.0;
+      if (cwW === 1.0 && outW === MODE1_WEIGHTS.output) {
+        return u.input * MODE1_WEIGHTS.uncached + u.cacheRead * cachedWeight + u.output * MODE1_WEIGHTS.output;
+      }
+      const rawIn = Number.isFinite(u.rawInput) ? u.rawInput : Math.max(0, num(u.input) - num(u.cacheCreate, 0));
+      const cacheCr = Number.isFinite(u.cacheCreate) ? u.cacheCreate : 0;
+      return rawIn * MODE1_WEIGHTS.uncached + cacheCr * cwW + u.cacheRead * cachedWeight + u.output * outW;
+    }
     case 2: return u.input;
     case 3: return u.ctx;
     default: return 0;
@@ -1906,6 +2063,10 @@ function peakForTree(turns, events) {
 // Aggregate Chart 1 for a filtered set. mode in 1..4.
 function aggregate(filtered, mode, opts = {}) {
   const cw = num(opts.cachedWeight, MODE1_WEIGHTS.cached);
+  const valOpts = {
+    outputWeight: num(opts.outputWeight, MODE1_WEIGHTS.output),
+    cacheWriteWeight: num(opts.cacheWriteWeight, 1.0),
+  };
   if (mode === 4) {
     let dSum = 0;
     let cfSum = 0;
@@ -1924,7 +2085,7 @@ function aggregate(filtered, mode, opts = {}) {
   let floor = Infinity;
   for (const f of filtered) {
     for (const e of f.events) saved += savedValue(e, mode, cw);
-    for (const u of f.turns) actual += actualValue(u, mode, cw);
+    for (const u of f.turns) actual += actualValue(u, mode, cw, valOpts);
     if (opts.includeTier2) tier2 += tier2ForFiltered(f, mode, cw);
     if (mode === 3) {
       if (f.tree.turn1Ctx > 0) floor = Math.min(floor, f.tree.turn1Ctx);
@@ -1937,7 +2098,7 @@ function aggregate(filtered, mode, opts = {}) {
       if (!t1 && treeTurns.length > 0) t1 = treeTurns[0];
       if (!t1 && Array.isArray(f.turns) && f.turns.length > 0) t1 = f.turns[0];
       if (t1) {
-        const t1Floor = actualValue(t1, mode, cw);
+        const t1Floor = actualValue(t1, mode, cw, valOpts);
         if (t1Floor > 0) floor = Math.min(floor, t1Floor);
       } else if (f.tree && f.tree.turn1Ctx > 0 && mode === 1) {
         floor = Math.min(floor, f.tree.turn1Ctx * cw);

@@ -17,6 +17,7 @@ const MAX_BUCKETS = engine.MAX_BUCKETS;
 const ONE_HOUR_MS = 3600000;
 const ONE_DAY_MS = 86400000;
 const MAX_GATE_HEALTH = 50;
+const GATE_HEALTH_TAG_ORDER = Object.freeze(['FIREWALL', 'DELEGATE', 'OVER_DELEGATE', 'RETRY_TAX', 'DENY_DUP']);
 
 const FIREWALL_COLD_MAX = 60000;
 const FIREWALL_DELEGATE_MIN = 80000;
@@ -573,6 +574,21 @@ function parseQueryParams(searchParams) {
   const rawBucket = (sp.get('bucket') || '').trim().toLowerCase();
   const rawBucketMs = sp.has('bucketMs') && (sp.get('bucketMs') || '').trim() !== '' ? sp.get('bucketMs').trim() : null;
 
+  const rawOw = Number((sp.get('outputWeight') || '').trim());
+  const outputWeight = (rawOw === 3 || rawOw === 5) ? rawOw : 1;
+
+  const rawCww = Number((sp.get('cacheWriteWeight') || '').trim());
+  const cacheWriteWeight = (rawCww === 1.25 || rawCww === 2) ? rawCww : 1;
+
+  const rawEvent = (sp.get('event') || '').trim().toUpperCase();
+  const event = GATE_HEALTH_TAG_ORDER.includes(rawEvent) ? rawEvent : '';
+
+  const rawLimitStr = sp.has('limit') ? (sp.get('limit') || '').trim() : '';
+  const rawLimitNum = rawLimitStr !== '' ? Number(rawLimitStr) : NaN;
+  const limit = Number.isFinite(rawLimitNum)
+    ? Math.max(1, Math.min(200, Math.floor(rawLimitNum)))
+    : 100;
+
   return {
     mode,
     tier,
@@ -580,6 +596,10 @@ function parseQueryParams(searchParams) {
     excludeGuided: tier === 'causal',
     source,
     cachedWeight,
+    outputWeight,
+    cacheWriteWeight,
+    event,
+    limit,
     cohort,
     duration,
     depth,
@@ -796,7 +816,12 @@ function summarizeGroup(groupFiltered, projId, projName, params, convById, ctxOp
     return out;
   }
 
-  const agg = engine.aggregate(groupFiltered, mode, { cachedWeight, includeTier2 });
+  const agg = engine.aggregate(groupFiltered, mode, {
+    cachedWeight,
+    includeTier2,
+    outputWeight: params.outputWeight,
+    cacheWriteWeight: params.cacheWriteWeight,
+  });
   const allEvents = [];
   let tier2Sum = 0;
   for (const f of groupFiltered) {
@@ -1074,10 +1099,21 @@ function withTier2Note(rows, note) {
   return rows.map((r) => (r.key === '2' ? { ...r, note } : r));
 }
 
-function buildGateHealth(filtered, params, projMetaMap) {
+function healthSeverityRank(severity) {
+  if (severity === 'critical') return 3;
+  if (severity === 'warn') return 2;
+  return 1;
+}
+
+function gateHealthTagRank(tag) {
+  const idx = GATE_HEALTH_TAG_ORDER.indexOf(tag);
+  return idx >= 0 ? idx : GATE_HEALTH_TAG_ORDER.length;
+}
+
+function buildGateHealthData(filtered, params, projMetaMap) {
   const evalMode = params.mode === 4 ? 3 : params.mode;
   const cw = params.cachedWeight;
-  const alerts = [];
+  const allItems = [];
 
   for (const f of filtered) {
     const pid = safeProjId(f.tree.project && f.tree.project.projId);
@@ -1096,26 +1132,36 @@ function buildGateHealth(filtered, params, projMetaMap) {
       }
     }
     if (peakRootCtx >= FIREWALL_CEILING) {
-      alerts.push({
-        tsMs: peakRootTs,
-        severity: 'critical',
-        tag: 'FIREWALL',
-        message: 'Coordinator reached ' + Math.round(peakRootCtx) + ' tokens (>= 135K firewall ceiling)',
-        projId: pid,
-        projName: pname,
-        projLabel,
-        convId: rootId,
+      const peakRounded = Math.round(peakRootCtx);
+      allItems.push({
+        alert: {
+          tsMs: peakRootTs,
+          severity: 'critical',
+          tag: 'FIREWALL',
+          message: 'Coordinator reached ' + peakRounded + ' tokens (>= 135K firewall ceiling)',
+          projId: pid,
+          projName: pname,
+          projLabel,
+          convId: rootId,
+        },
+        sumTokens: 0,
+        peakTokens: peakRounded,
       });
     } else if (peakRootCtx >= FIREWALL_DELEGATE_MIN) {
-      alerts.push({
-        tsMs: peakRootTs,
-        severity: 'warn',
-        tag: 'DELEGATE',
-        message: 'Coordinator entered delegation zone at ' + Math.round(peakRootCtx) + ' tokens (>= 80K)',
-        projId: pid,
-        projName: pname,
-        projLabel,
-        convId: rootId,
+      const peakRounded = Math.round(peakRootCtx);
+      allItems.push({
+        alert: {
+          tsMs: peakRootTs,
+          severity: 'warn',
+          tag: 'DELEGATE',
+          message: 'Coordinator entered delegation zone at ' + peakRounded + ' tokens (>= 80K)',
+          projId: pid,
+          projName: pname,
+          projLabel,
+          convId: rootId,
+        },
+        sumTokens: 0,
+        peakTokens: peakRounded,
       });
     }
 
@@ -1127,26 +1173,35 @@ function buildGateHealth(filtered, params, projMetaMap) {
       const cid = typeof e.convId === 'string' ? e.convId : rootId;
       if (e.tier === '1c') {
         const cost = Math.round(Math.abs(engine.savedValue(e, evalMode, cw)));
-        alerts.push({
-          tsMs: ts,
-          severity: 'warn',
-          tag: 'RETRY_TAX',
-          message: 'Hook denial retry cost ' + cost + ' weighted tokens',
-          projId: pid,
-          projName: pname,
-          projLabel,
-          convId: cid,
+        allItems.push({
+          alert: {
+            tsMs: ts,
+            severity: 'warn',
+            tag: 'RETRY_TAX',
+            message: 'Hook denial retry cost ' + cost + ' weighted tokens',
+            projId: pid,
+            projName: pname,
+            projLabel,
+            convId: cid,
+          },
+          sumTokens: cost,
+          peakTokens: cost,
         });
       } else if (e.tier === '1a' && e.uncached > 0) {
-        alerts.push({
-          tsMs: ts,
-          severity: 'info',
-          tag: 'DENY_DUP',
-          message: 'Blocked duplicate read (' + Math.round(e.uncached) + ' tokens avoided on turn 1)',
-          projId: pid,
-          projName: pname,
-          projLabel,
-          convId: cid,
+        const dupTok = Math.round(e.uncached);
+        allItems.push({
+          alert: {
+            tsMs: ts,
+            severity: 'info',
+            tag: 'DENY_DUP',
+            message: 'Blocked duplicate read (' + dupTok + ' tokens avoided on turn 1)',
+            projId: pid,
+            projName: pname,
+            projLabel,
+            convId: cid,
+          },
+          sumTokens: dupTok,
+          peakTokens: dupTok,
         });
       } else if (e.tier === '1e') {
         overDelTotal += engine.savedValue(e, evalMode, cw);
@@ -1157,21 +1212,282 @@ function buildGateHealth(filtered, params, projMetaMap) {
       }
     }
     if (overDelTotal < 0) {
-      alerts.push({
-        tsMs: overDelTs,
-        severity: 'warn',
-        tag: 'OVER_DELEGATE',
-        message: 'Cold-coordinator over-delegation penalty (' + Math.round(overDelTotal) + ' weighted tokens)',
-        projId: pid,
-        projName: pname,
-        projLabel,
-        convId: overDelConv,
+      const overCost = Math.round(Math.abs(overDelTotal));
+      allItems.push({
+        alert: {
+          tsMs: overDelTs,
+          severity: 'warn',
+          tag: 'OVER_DELEGATE',
+          message: 'Cold-coordinator over-delegation penalty (' + Math.round(overDelTotal) + ' weighted tokens)',
+          projId: pid,
+          projName: pname,
+          projLabel,
+          convId: overDelConv,
+        },
+        sumTokens: overCost,
+        peakTokens: overCost,
       });
     }
   }
 
-  alerts.sort((a, b) => (b.tsMs - a.tsMs) || a.tag.localeCompare(b.tag));
-  return alerts.slice(0, MAX_GATE_HEALTH);
+  allItems.sort((a, b) => (b.alert.tsMs - a.alert.tsMs) || a.alert.tag.localeCompare(b.alert.tag));
+  const alerts = allItems.slice(0, MAX_GATE_HEALTH).map((item) => item.alert);
+
+  const groupMap = new Map();
+  for (const item of allItems) {
+    const a = item.alert;
+    let g = groupMap.get(a.tag);
+    if (!g) {
+      g = {
+        tag: a.tag,
+        severity: a.severity,
+        count: 0,
+        latestTsMs: 0,
+        totalTokens: 0,
+        maxTokens: 0,
+        projMap: new Map(),
+        recentAlerts: [],
+      };
+      groupMap.set(a.tag, g);
+    }
+    g.count += 1;
+    if (healthSeverityRank(a.severity) > healthSeverityRank(g.severity)) {
+      g.severity = a.severity;
+    }
+    if (a.tsMs > g.latestTsMs) {
+      g.latestTsMs = a.tsMs;
+    }
+    g.totalTokens += item.sumTokens;
+    if (item.peakTokens > g.maxTokens) {
+      g.maxTokens = item.peakTokens;
+    }
+    let pEntry = g.projMap.get(a.projId);
+    if (!pEntry) {
+      pEntry = {
+        projId: a.projId,
+        projName: a.projName,
+        projLabel: a.projLabel,
+        count: 0,
+        latestTsMs: 0,
+      };
+      g.projMap.set(a.projId, pEntry);
+    }
+    pEntry.count += 1;
+    if (a.tsMs > pEntry.latestTsMs) {
+      pEntry.latestTsMs = a.tsMs;
+    }
+    if (g.recentAlerts.length < MAX_GATE_HEALTH) {
+      g.recentAlerts.push(a);
+    }
+  }
+
+  const groups = [];
+  for (const g of groupMap.values()) {
+    const projects = Array.from(g.projMap.values()).sort((a, b) =>
+      (b.count - a.count) ||
+      (b.latestTsMs - a.latestTsMs) ||
+      a.projName.localeCompare(b.projName));
+    groups.push({
+      tag: g.tag,
+      severity: g.severity,
+      count: g.count,
+      latestTsMs: g.latestTsMs,
+      totalTokens: g.totalTokens,
+      maxTokens: g.maxTokens,
+      projectCount: projects.length,
+      projects,
+      recentAlerts: g.recentAlerts,
+    });
+  }
+  groups.sort((a, b) => (gateHealthTagRank(a.tag) - gateHealthTagRank(b.tag)) || a.tag.localeCompare(b.tag));
+
+  return {
+    alerts,
+    summary: {
+      totalCount: allItems.length,
+      shownLimit: MAX_GATE_HEALTH,
+      groups,
+    },
+  };
+}
+
+function buildGateHealth(filtered, params, projMetaMap) {
+  return buildGateHealthData(filtered, params, projMetaMap).alerts;
+}
+
+function countCompactionsForItem(f, startMs, endMs, isBoundedWindow) {
+  const t = f && f.tree;
+  if (!t) return 0;
+  const tsList = Array.isArray(t.compactionTsMs) ? t.compactionTsMs : null;
+  if (isBoundedWindow) {
+    if (!tsList) return 0;
+    let count = 0;
+    for (const ts of tsList) {
+      if (Number.isFinite(ts) && ts >= startMs && ts <= endMs) count += 1;
+    }
+    return count;
+  }
+  if (Number.isFinite(t.compactionCount)) return Math.max(0, Math.floor(t.compactionCount));
+  return tsList ? tsList.length : 0;
+}
+
+function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, startMs, endMs, isBoundedWindow) {
+  const pricingModels = (pricingConfig && pricingConfig.models && typeof pricingConfig.models === 'object')
+    ? pricingConfig.models
+    : {};
+  let rawInputTokens = 0;
+  let cacheCreateTokens = 0;
+  let cacheReadTokens = 0;
+  let outputTokens = 0;
+  let longContextTurns200k = 0;
+  let totalTurns = 0;
+  let compactionCount = 0;
+  let userPrompts = 0;
+  let sequentialMultiSliceCount = 0;
+  const retryTurnKeys = new Set();
+
+  const cohortAcc = {
+    governed: { treeCount: 0, prompts: 0, turns: 0, output: 0, rawIn: 0, cacheCr: 0, cacheRd: 0 },
+    ungoverned: { treeCount: 0, prompts: 0, turns: 0, output: 0, rawIn: 0, cacheCr: 0, cacheRd: 0 },
+  };
+  const modelMap = new Map();
+
+  for (const f of evalFiltered) {
+    const t = f && f.tree;
+    const isGov = Boolean(t && t.isGoverned);
+    const cAcc = isGov ? cohortAcc.governed : cohortAcc.ungoverned;
+    cAcc.treeCount += 1;
+    const prompts = Number.isFinite(t && t.userPrompts) ? t.userPrompts : 0;
+    userPrompts += prompts;
+    cAcc.prompts += prompts;
+    sequentialMultiSliceCount += Number.isFinite(t && t.sequentialMultiSliceCount) ? t.sequentialMultiSliceCount : 0;
+    compactionCount += countCompactionsForItem(f, startMs, endMs, isBoundedWindow);
+
+    const rootTag = (t && typeof t.rootId === 'string') ? t.rootId : '';
+    for (const e of Array.isArray(f && f.events) ? f.events : []) {
+      if (e && e.tier === '1c') {
+        retryTurnKeys.add(rootTag + '|' + (e.convId || '') + '#' + e.turnIdx);
+      }
+    }
+
+    for (const u of Array.isArray(f && f.turns) ? f.turns : []) {
+      const rawIn = Number.isFinite(u.rawInput)
+        ? u.rawInput
+        : Math.max(0, (Number(u.input) || 0) - (Number(u.cacheCreate) || 0));
+      const cacheCr = Number.isFinite(u.cacheCreate) ? u.cacheCreate : 0;
+      const cacheRd = Number.isFinite(u.cacheRead) ? u.cacheRead : 0;
+      const outTok = Number.isFinite(u.output) ? u.output : 0;
+      const ctx = Number.isFinite(u.ctx) ? u.ctx : (rawIn + cacheCr + cacheRd);
+      const isLong200k = ctx >= 200000;
+
+      rawInputTokens += rawIn;
+      cacheCreateTokens += cacheCr;
+      cacheReadTokens += cacheRd;
+      outputTokens += outTok;
+      totalTurns += 1;
+      if (isLong200k) longContextTurns200k += 1;
+
+      cAcc.turns += 1;
+      cAcc.output += outTok;
+      cAcc.rawIn += rawIn;
+      cAcc.cacheCr += cacheCr;
+      cAcc.cacheRd += cacheRd;
+
+      const modelKey = (typeof u.model === 'string' && u.model.trim()) ? u.model.trim().slice(0, 120) : 'unknown';
+      const hasRate = Object.prototype.hasOwnProperty.call(pricingModels, modelKey);
+      const rate = hasRate ? pricingModels[modelKey] : null;
+      let mEntry = modelMap.get(modelKey);
+      if (!mEntry) {
+        mEntry = {
+          model: modelKey,
+          turns: 0,
+          rawInputTokens: 0,
+          cacheCreateTokens: 0,
+          cacheReadTokens: 0,
+          outputTokens: 0,
+          longContextTurns200k: 0,
+          priced: Boolean(rate),
+          estimatedUsd: rate ? 0 : null,
+        };
+        modelMap.set(modelKey, mEntry);
+      }
+      mEntry.turns += 1;
+      mEntry.rawInputTokens += rawIn;
+      mEntry.cacheCreateTokens += cacheCr;
+      mEntry.cacheReadTokens += cacheRd;
+      mEntry.outputTokens += outTok;
+      if (isLong200k) mEntry.longContextTurns200k += 1;
+      if (rate) {
+        const mult = (rate.longCtxThreshold !== null && ctx >= rate.longCtxThreshold) ? rate.longCtxMultiplier : 1;
+        const turnUsd = ((rawIn * rate.inputPer1M + cacheCr * rate.cacheWritePer1M +
+          cacheRd * rate.cacheReadPer1M + outTok * rate.outputPer1M) / 1000000) * mult;
+        mEntry.estimatedUsd += turnUsd;
+      }
+    }
+  }
+
+  const totalInputTokens = cleanZero(rawInputTokens + cacheCreateTokens + cacheReadTokens);
+  const cacheHitRatePct = cleanZero(totalInputTokens > 0 ? (cacheReadTokens / totalInputTokens) * 100 : 0);
+  const totalAllTokens = totalInputTokens + outputTokens;
+  const outputSharePct = cleanZero(totalAllTokens > 0 ? (outputTokens / totalAllTokens) * 100 : 0);
+
+  const denialRetryTurns = retryTurnKeys.size;
+  const grossPositiveSavedTokens = cleanZero((overall.verifiedTokens || 0) + (overall.calibratedTokens || 0));
+  const frictionPenaltyTokens = cleanZero(Math.abs(overall.negativeTokens || 0));
+  const summarizeCohort = (c) => {
+    const cIn = c.rawIn + c.cacheCr + c.cacheRd;
+    return {
+      treeCount: c.treeCount,
+      turnsPerPrompt: cleanZero(c.prompts > 0 ? c.turns / c.prompts : 0),
+      outputPerPrompt: cleanZero(c.prompts > 0 ? c.output / c.prompts : 0),
+      cacheHitRatePct: cleanZero(cIn > 0 ? (c.cacheRd / cIn) * 100 : 0),
+    };
+  };
+
+  const byModel = [...modelMap.values()].map((m) => ({
+    ...m,
+    rawInputTokens: cleanZero(m.rawInputTokens),
+    cacheCreateTokens: cleanZero(m.cacheCreateTokens),
+    cacheReadTokens: cleanZero(m.cacheReadTokens),
+    outputTokens: cleanZero(m.outputTokens),
+    estimatedUsd: m.priced ? cleanZero(m.estimatedUsd) : null,
+  }));
+  byModel.sort((a, b) => {
+    const totA = a.rawInputTokens + a.cacheCreateTokens + a.cacheReadTokens + a.outputTokens;
+    const totB = b.rawInputTokens + b.cacheCreateTokens + b.cacheReadTokens + b.outputTokens;
+    return (totB - totA) || a.model.localeCompare(b.model);
+  });
+
+  return {
+    usageBreakdown: {
+      rawInputTokens: cleanZero(rawInputTokens),
+      cacheCreateTokens: cleanZero(cacheCreateTokens),
+      cacheReadTokens: cleanZero(cacheReadTokens),
+      outputTokens: cleanZero(outputTokens),
+      totalInputTokens,
+      cacheHitRatePct,
+      outputSharePct,
+      longContextTurns200k,
+      totalTurns,
+      compactionCount,
+    },
+    efficiency: {
+      userPrompts,
+      turnsPerPrompt: cleanZero(userPrompts > 0 ? totalTurns / userPrompts : 0),
+      outputPerPrompt: cleanZero(userPrompts > 0 ? outputTokens / userPrompts : 0),
+      denialRetryTurns,
+      denialRetryRatePct: cleanZero(totalTurns > 0 ? (denialRetryTurns / totalTurns) * 100 : 0),
+      grossPositiveSavedTokens,
+      frictionPenaltyTokens,
+      frictionLossPct: cleanZero(grossPositiveSavedTokens > 0 ? (frictionPenaltyTokens / grossPositiveSavedTokens) * 100 : 0),
+      sequentialMultiSliceCount,
+      observationalByCohort: {
+        governed: summarizeCohort(cohortAcc.governed),
+        ungoverned: summarizeCohort(cohortAcc.ungoverned),
+      },
+    },
+    byModel,
+  };
 }
 
 function buildSnapshotPayload(indexer, params, nowMs) {
@@ -1253,7 +1569,13 @@ function buildSnapshotPayload(indexer, params, nowMs) {
   const tier2Status = typeof indexer.getTier2CalibrationStatus === 'function'
     ? indexer.getTier2CalibrationStatus()
     : null;
+  const pricingConfig = typeof indexer.getPricingConfig === 'function'
+    ? indexer.getPricingConfig()
+    : { loaded: false, models: {} };
+  const pricingConfigured = Boolean(pricingConfig && pricingConfig.loaded && pricingConfig.models && Object.keys(pricingConfig.models).length > 0);
+  const analytics = buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, startMs, endMs, isBoundedWindow);
   const tier2Note = tier2ClampNote(tier2Status, params);
+  const gateHealthData = buildGateHealthData(evalFiltered, params, projMetaMap);
 
   const generatedAtMs = Math.floor(Number.isFinite(nowMs) ? nowMs : Date.now());
   return {
@@ -1265,6 +1587,9 @@ function buildSnapshotPayload(indexer, params, nowMs) {
       tier: params.tier,
       source: params.source,
       cachedWeight: params.cachedWeight,
+      outputWeight: params.outputWeight,
+      cacheWriteWeight: params.cacheWriteWeight,
+      pricingConfigured,
       cohort: params.cohort,
       duration: params.duration,
       depth: params.depth,
@@ -1303,10 +1628,15 @@ function buildSnapshotPayload(indexer, params, nowMs) {
       ceilingMarginTokens,
     },
     overall,
+    usageBreakdown: analytics.usageBreakdown,
+    efficiency: analytics.efficiency,
+    byModel: analytics.byModel,
+    abScorecard: tier2Status && tier2Status.scorecard ? tier2Status.scorecard : null,
     projects,
     mechanisms: withTier2Note(buildMechanisms(evalFiltered, params), tier2Note),
     mechanismsDetailed: withTier2Note(buildMechanismsDetailed(evalFiltered, params), tier2Note),
-    gateHealth: buildGateHealth(evalFiltered, params, projMetaMap),
+    gateHealth: gateHealthData.alerts,
+    gateHealthSummary: gateHealthData.summary,
   };
 }
 
@@ -1477,6 +1807,7 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
       peakEnforcedTokens: 0,
       peakGuidedTokens: 0,
       turnCount: 0,
+      compactions: 0,
       byProj: new Map(),
     };
   }
@@ -1508,6 +1839,12 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
     for (const u of f.turns) {
       if (!Number.isFinite(u.tsMs) || u.tsMs < startMs || u.tsMs > endMs) continue;
       acc[idxOf(u.tsMs)].turnCount += 1;
+    }
+
+    const compTsList = Array.isArray(f.tree && f.tree.compactionTsMs) ? f.tree.compactionTsMs : [];
+    for (const cts of compTsList) {
+      if (!Number.isFinite(cts) || cts < startMs || cts > endMs) continue;
+      acc[idxOf(cts)].compactions += 1;
     }
 
     const split = getMode4SplitForTree(indexer, f, startMs, endMs, params.tier, isBoundedWindow);
@@ -1587,9 +1924,11 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
   let sumCalibrated = 0;
   let maxPeak = 0;
   let totalTurns = 0;
+  let totalCompactions = 0;
 
   const buckets = acc.map((b) => {
     totalTurns += b.turnCount;
+    totalCompactions += b.compactions;
     const peak = cleanZero(b.peakSavedTokens);
     if (peak > maxPeak) maxPeak = peak;
     const byProject = buildBucketByProject(b.byProj, isMode4);
@@ -1608,6 +1947,7 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
         calibratedTokens: 0,
         peakSavedTokens: peak,
         turnCount: b.turnCount,
+        compactions: b.compactions,
         byProject,
       };
     }
@@ -1650,6 +1990,7 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
       calibratedTokens,
       peakSavedTokens: peak,
       turnCount: b.turnCount,
+      compactions: b.compactions,
       byProject,
     };
   });
@@ -1693,12 +2034,15 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
       actualTokens: cleanZero(mode4ActualPeakSum),
       savingsPct: cleanZero(mode4TotalDelta / Math.max(mode4CfPeakSum, 1) * 100),
       turnCount: totalTurns,
+      compactions: totalCompactions,
       treeCount: evalFiltered.length,
     };
   } else {
     const tsAgg = engine.aggregate(evalFiltered, params.mode, {
       cachedWeight: params.cachedWeight,
       includeTier2: params.includeTier2,
+      outputWeight: params.outputWeight,
+      cacheWriteWeight: params.cacheWriteWeight,
     });
     const decomp = decomposeEvents(inWindowEvents, params.mode, params.cachedWeight, sumCalibrated, params.includeTier2);
     summary = {
@@ -1714,6 +2058,7 @@ function buildTimeseriesPayload(indexer, params, nowMs) {
       actualTokens: cleanZero(tsAgg.actual),
       savingsPct: cleanZero(tsAgg.rate),
       turnCount: totalTurns,
+      compactions: totalCompactions,
       treeCount: evalFiltered.length,
     };
   }
@@ -1784,6 +2129,107 @@ function buildProjectsPayload(indexer, nowMs, sourceOrParams = 'all') {
     version: indexer.getVersion(),
     source: wantSource,
     projects,
+  };
+}
+
+function buildSessionsPayload(indexer, params, nowMs) {
+  const { convById, projMetaMap, filtered, startMs, endMs, isBoundedWindow } = filterDataset(indexer, params, nowMs);
+  const evalFiltered = applyTierToFiltered(filtered, params.tier);
+  const ctxOpts = { indexer, startMs, endMs, isBoundedWindow };
+  const items = [];
+
+  for (const f of evalFiltered) {
+    const t = f && f.tree;
+    if (!t) continue;
+    const pid = safeProjId(t.project && t.project.projId);
+    const pname = safeProjName(t.project && t.project.projName);
+    const metaEntry = projMetaMap.get(pid);
+    const projLabel = metaEntry ? metaEntry.projLabel : pname;
+    const source = resolveTreeSource(t, convById);
+
+    const gateData = buildGateHealthData([f], params, projMetaMap);
+    const alerts = gateData.summary.groups.map((g) => g.tag);
+    if (params.event && !alerts.includes(params.event)) continue;
+
+    const grp = summarizeGroup([f], pid, pname, params, convById, ctxOpts);
+    let peakRootCtx = 0;
+    let rawInputTokens = 0;
+    let cacheCreateTokens = 0;
+    let cacheReadTokens = 0;
+    let outputTokens = 0;
+    let lastActiveMs = 0;
+
+    for (const u of Array.isArray(f.turns) ? f.turns : []) {
+      const rawIn = Number.isFinite(u.rawInput)
+        ? u.rawInput
+        : Math.max(0, (Number(u.input) || 0) - (Number(u.cacheCreate) || 0));
+      const cacheCr = Number.isFinite(u.cacheCreate) ? u.cacheCreate : 0;
+      const cacheRd = Number.isFinite(u.cacheRead) ? u.cacheRead : 0;
+      const outTok = Number.isFinite(u.output) ? u.output : 0;
+      const ctx = Number.isFinite(u.ctx) ? u.ctx : (rawIn + cacheCr + cacheRd);
+      if (u.isRoot && ctx > peakRootCtx) peakRootCtx = ctx;
+      rawInputTokens += rawIn;
+      cacheCreateTokens += cacheCr;
+      cacheReadTokens += cacheRd;
+      outputTokens += outTok;
+      if (Number.isFinite(u.tsMs) && u.tsMs > lastActiveMs) lastActiveMs = Math.floor(u.tsMs);
+    }
+    if (!(lastActiveMs > 0) && Number.isFinite(t.endMs)) {
+      lastActiveMs = Math.floor(t.endMs);
+    }
+
+    const subagentCount = Number.isFinite(t.subagentCount)
+      ? Math.max(0, Math.floor(t.subagentCount))
+      : Math.max(0, (Array.isArray(t.members) ? t.members.length - 1 : 0));
+
+    items.push({
+      projId: pid,
+      projName: pname,
+      projLabel,
+      source,
+      isGoverned: Boolean(t.isGoverned),
+      turnCount: Array.isArray(f.turns) ? f.turns.length : 0,
+      subagentCount,
+      userPrompts: Number.isFinite(t.userPrompts) ? Math.max(0, Math.floor(t.userPrompts)) : 0,
+      compactionCount: countCompactionsForItem(f, startMs, endMs, isBoundedWindow),
+      peakRootCtx: cleanZero(peakRootCtx),
+      firewallZone: firewallZoneFor(peakRootCtx),
+      netSavedTokens: grp.netSavedTokens,
+      enforcedTokens: grp.enforcedDirectTokens,
+      guidedTokens: grp.guidedDirectTokens,
+      negativeTokens: grp.negativeTokens,
+      actualTokens: grp.actualTokens,
+      savingsPct: grp.savingsPct,
+      rawInputTokens: cleanZero(rawInputTokens),
+      cacheCreateTokens: cleanZero(cacheCreateTokens),
+      cacheReadTokens: cleanZero(cacheReadTokens),
+      outputTokens: cleanZero(outputTokens),
+      lastActiveMs,
+      alerts,
+    });
+  }
+
+  items.sort((a, b) =>
+    (b.lastActiveMs - a.lastActiveMs) ||
+    (Math.abs(b.netSavedTokens) - Math.abs(a.netSavedTokens)) ||
+    a.projLabel.localeCompare(b.projLabel));
+
+  const limit = Number.isFinite(params.limit) ? Math.max(1, Math.min(200, Math.floor(params.limit))) : 100;
+  const sessions = items.slice(0, limit).map((item, idx) => ({
+    sessionIndex: idx + 1,
+    sessionLabel: 'Session #' + (idx + 1),
+    ...item,
+  }));
+
+  const generatedAtMs = Math.floor(Number.isFinite(nowMs) ? nowMs : Date.now());
+  return {
+    generatedAt: new Date(generatedAtMs).toISOString(),
+    generatedAtMs,
+    version: indexer.getVersion(),
+    totalMatching: items.length,
+    limit,
+    event: typeof params.event === 'string' ? params.event : '',
+    sessions,
   };
 }
 
@@ -2061,6 +2507,10 @@ function createDashboardServer(options = {}) {
       const params = parseQueryParams(parsedUrl.searchParams);
       return sendJson(res, 200, buildProjectsPayload(indexer, now(), params), isHead);
     }
+    if (pathname === '/api/sessions') {
+      const params = parseQueryParams(parsedUrl.searchParams);
+      return sendJson(res, 200, buildSessionsPayload(indexer, params, now()), isHead);
+    }
     if (pathname === '/api/events') {
       return handleSse(req, res, isHead);
     }
@@ -2334,9 +2784,11 @@ module.exports = {
   resolveTreeSource,
   buildProjectMetaMap,
   parseQueryParams,
+  buildGateHealthData,
   buildSnapshotPayload,
   buildTimeseriesPayload,
   buildProjectsPayload,
+  buildSessionsPayload,
   createDashboardServer,
   parseCliArgs,
   runCli,

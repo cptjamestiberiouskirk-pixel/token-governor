@@ -247,8 +247,64 @@ function medianTokens(values) {
     : Math.round((sorted[mid - 1] + sorted[mid]) / 2);
 }
 
+const DEFAULT_PRICING_PATH = path.join(__dirname, 'pricing.local.json');
+const MAX_PRICING_BYTES = 1024 * 1024;
+
+function isFiniteNonNeg(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0;
+}
+
+function loadPricingConfig(pricingPath = DEFAULT_PRICING_PATH, fsImpl = nodeFs) {
+  const empty = () => ({ loaded: false, models: {} });
+  if (typeof pricingPath !== 'string' || !pricingPath.trim()) return empty();
+  const targetPath = pricingPath.trim();
+  try {
+    if (typeof fsImpl.lstatSync === 'function') {
+      const st = fsImpl.lstatSync(targetPath);
+      if (!st ||
+        (typeof st.isSymbolicLink === 'function' && st.isSymbolicLink()) ||
+        (typeof st.isFile === 'function' && !st.isFile()) ||
+        !(Number(st.size) > 0 && Number(st.size) <= MAX_PRICING_BYTES)) {
+        return empty();
+      }
+    }
+    const raw = fsImpl.readFileSync(targetPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty();
+    if (!parsed.models || typeof parsed.models !== 'object' || Array.isArray(parsed.models)) return empty();
+    const models = {};
+    for (const [rawKey, entry] of Object.entries(parsed.models)) {
+      if (typeof rawKey !== 'string') continue;
+      const key = rawKey.trim().slice(0, 120);
+      if (!key || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      if (!isFiniteNonNeg(entry.inputPer1M) || !isFiniteNonNeg(entry.outputPer1M)) continue;
+      if (entry.cacheWritePer1M !== undefined && entry.cacheWritePer1M !== null && !isFiniteNonNeg(entry.cacheWritePer1M)) continue;
+      if (entry.cacheReadPer1M !== undefined && entry.cacheReadPer1M !== null && !isFiniteNonNeg(entry.cacheReadPer1M)) continue;
+      const longCtxThreshold = (typeof entry.longCtxThreshold === 'number' && Number.isFinite(entry.longCtxThreshold) && entry.longCtxThreshold > 0)
+        ? entry.longCtxThreshold
+        : null;
+      const longCtxMultiplier = (typeof entry.longCtxMultiplier === 'number' && Number.isFinite(entry.longCtxMultiplier) && entry.longCtxMultiplier >= 1)
+        ? entry.longCtxMultiplier
+        : 1;
+      models[key] = {
+        inputPer1M: entry.inputPer1M,
+        cacheWritePer1M: isFiniteNonNeg(entry.cacheWritePer1M) ? entry.cacheWritePer1M : 0,
+        cacheReadPer1M: isFiniteNonNeg(entry.cacheReadPer1M) ? entry.cacheReadPer1M : 0,
+        outputPer1M: entry.outputPer1M,
+        longCtxThreshold,
+        longCtxMultiplier,
+      };
+    }
+    return { loaded: Object.keys(models).length > 0, models };
+  } catch {
+    return empty();
+  }
+}
+
 function createIndexer(options = {}) {
   const fs = options.fs || nodeFs;
+  const pricingPath = options.pricingPath === undefined ? DEFAULT_PRICING_PATH : options.pricingPath;
+  let pricingConfig = loadPricingConfig(pricingPath, fs);
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
   const roots = normRoots(options.brainRoots);
   const claudeRoots = options.claudeProjectsRoots !== undefined
@@ -385,12 +441,12 @@ function createIndexer(options = {}) {
   }
 
   // source: 'option' (caller-supplied calibration), 'ab-results' (read from abResultsDir), 'none' (no directory).
-  let tier2CalibrationStatus = { source: 'none', summaryCount: 0, rawRate: null, clamped: false };
+  let tier2CalibrationStatus = { source: 'none', summaryCount: 0, rawRate: null, clamped: false, scorecard: null };
   const effectiveTier2Calibration = options.tier2Calibration !== undefined
     ? options.tier2Calibration
     : loadDefaultTier2Calibration();
   if (options.tier2Calibration !== undefined) {
-    tier2CalibrationStatus = { source: 'option', summaryCount: 0, rawRate: null, clamped: false };
+    tier2CalibrationStatus = { source: 'option', summaryCount: 0, rawRate: null, clamped: false, scorecard: null };
   }
 
   // lstat every hop; reject symlinks; return the transcript path + stat or null.
@@ -627,11 +683,15 @@ function createIndexer(options = {}) {
           recordPendingClaudeCall(entry, id, { name, req: {} });
         }
       }
+      const rawModel = (msg && typeof msg.model === 'string' && msg.model.trim())
+        ? msg.model
+        : (typeof rec.model === 'string' ? rec.model : '');
       return {
         type: 'assistant',
         timestamp: rec.timestamp || rec.created_at || null,
         requestId: typeof rec.requestId === 'string' ? rec.requestId : '',
         msgId: (msg && typeof msg.id === 'string') ? msg.id : (typeof rec.msgId === 'string' ? rec.msgId : ''),
+        model: rawModel.trim().slice(0, 120),
         usage,
         toolUses,
       };
@@ -1121,6 +1181,7 @@ function createIndexer(options = {}) {
   }
 
   function sweepOnce() {
+    pricingConfig = loadPricingConfig(pricingPath, fs);
     const prevActive = new Set(activeConvSet);
     const prevVersion = version;
     const changedSet = new Set();
@@ -1295,6 +1356,7 @@ function createIndexer(options = {}) {
   }
 
   function pollOnce() {
+    pricingConfig = loadPricingConfig(pricingPath, fs);
     const prevActive = new Set(activeConvSet);
     const prevVersion = version;
     const changedSet = new Set();
@@ -1569,6 +1631,7 @@ function createIndexer(options = {}) {
   async function start() {
     if (!stopped) return;
     stopped = false;
+    pricingConfig = loadPricingConfig(pricingPath, fs);
     ingestTelemetryOnce({ silent: true, deferColdClaude: backgroundBackfill });
     await backfill();
     if (stopped) return;
@@ -1932,6 +1995,14 @@ function createIndexer(options = {}) {
     };
   }
 
+  function getPricingConfig() {
+    const copy = {};
+    for (const [k, v] of Object.entries(pricingConfig.models)) {
+      copy[k] = { ...v };
+    }
+    return { loaded: pricingConfig.loaded, models: copy };
+  }
+
   return {
     start,
     stop,
@@ -1947,6 +2018,7 @@ function createIndexer(options = {}) {
     getVersion: () => version,
     getActiveConvIds: () => [...activeConvSet],
     getTier2CalibrationStatus: () => ({ ...tier2CalibrationStatus }),
+    getPricingConfig,
     hasWatcher: () => !!watcher,
     _readLines: readLines,
   };
@@ -1962,6 +2034,7 @@ module.exports = {
   isSafeLocalPath,
   localIsSafeLocalPath,
   normalizeClaudeWorkspace,
+  loadPricingConfig,
   createIndexer,
   defaultBrainRoots,
   defaultClaudeProjectsRoots,
