@@ -1365,6 +1365,99 @@ const QUOTA_BUCKET_SPECS = Object.freeze([
   { bucketId: 'claude-5h', label: 'Claude Code 5h', source: 'claude', window: '5h', pool: 'claude' },
   { bucketId: 'claude-7d', label: 'Claude Code 7d', source: 'claude', window: '7d', pool: 'claude' },
 ]);
+const CORE_QUOTA_BUCKET_IDS = new Set(QUOTA_BUCKET_SPECS.map((s) => s.bucketId));
+const BANNED_QUOTA_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const CLAUDE_FAMILY_RE = /^[a-z0-9._-]{1,32}$/i;
+
+function isValidClaudeFamily(family) {
+  if (typeof family !== 'string' || !CLAUDE_FAMILY_RE.test(family)) return false;
+  const fam = family.toLowerCase();
+  if (!/[a-z0-9]/.test(fam)) return false;
+  if (BANNED_QUOTA_KEYS.has(fam)) return false;
+  const sepTokens = fam.split(/[-./\s]+/).filter(Boolean);
+  for (const tok of sepTokens) {
+    if (BANNED_QUOTA_KEYS.has(tok)) return false;
+  }
+  const tokens = fam.split(/[-_./\s]+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  for (const tok of tokens) {
+    if (BANNED_QUOTA_KEYS.has(tok)) return false;
+  }
+  return true;
+}
+
+function modelMatchesClaudeFamily(modelKey, family) {
+  const fam = typeof family === 'string' ? family.trim().toLowerCase() : '';
+  if (!fam) return false;
+  const famTokens = fam.split(/[-_./\s]+/).filter(Boolean);
+  const modelTokens = String(modelKey || '').toLowerCase().split(/[-_./\s]+/).filter(Boolean);
+  if (famTokens.length === 0 || modelTokens.length < famTokens.length) return false;
+  for (let i = 0; i <= modelTokens.length - famTokens.length; i++) {
+    let matched = true;
+    for (let j = 0; j < famTokens.length; j++) {
+      if (modelTokens[i + j] !== famTokens[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return true;
+  }
+  return false;
+}
+
+function capitalizeLabel(s) {
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+}
+
+function collectExtraClaudeQuotaSpecs(quotaSnapshots) {
+  const snaps = Array.isArray(quotaSnapshots) ? quotaSnapshots : [];
+  const ids = new Set();
+  for (const s of snaps) {
+    if (!s || s.source !== 'claude' || !s.buckets || typeof s.buckets !== 'object') continue;
+    for (const bucketId of Object.keys(s.buckets)) {
+      if (BANNED_QUOTA_KEYS.has(bucketId)) continue;
+      if (CORE_QUOTA_BUCKET_IDS.has(bucketId)) continue;
+      if (bucketId.toLowerCase().startsWith('claude-7d-') && !isValidClaudeFamily(bucketId.slice('claude-7d-'.length))) {
+        continue;
+      }
+      const b = s.buckets[bucketId];
+      if (!b || !Number.isFinite(b.usedPct) || !Number.isFinite(b.remainingPct)) continue;
+      ids.add(bucketId);
+    }
+  }
+  return [...ids].sort().map((bucketId) => {
+    const m = /^claude-7d-([a-z0-9._-]+)$/i.exec(bucketId);
+    if (m) {
+      const family = m[1].toLowerCase();
+      if (!isValidClaudeFamily(family)) return null;
+      return {
+        bucketId,
+        label: 'Claude 7d (' + capitalizeLabel(family) + ')',
+        source: 'claude',
+        window: '7d',
+        pool: 'claude:' + family,
+        modelFamily: family,
+      };
+    }
+    if (bucketId === 'claude-spend') {
+      return {
+        bucketId: 'claude-spend',
+        label: 'Claude Spend Limit',
+        source: 'claude',
+        window: 'spend',
+        pool: 'claude',
+        maxWindowMs: 31 * 86400e3,
+      };
+    }
+    return {
+      bucketId,
+      label: bucketId,
+      source: 'claude',
+      window: 'custom',
+      pool: null,
+    };
+  }).filter(Boolean);
+}
 
 function classifySubscriptionPool(source, modelKey) {
   if (source === 'claude') return 'claude';
@@ -1455,7 +1548,7 @@ function ensureModelEntry(modelMap, modelKey, rate) {
   return mEntry;
 }
 
-function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, startMs, endMs, isBoundedWindow, convById = null) {
+function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, startMs, endMs, isBoundedWindow, convById = null, claudeFamilies = []) {
   const pricingModels = (pricingConfig && pricingConfig.models && typeof pricingConfig.models === 'object')
     ? pricingConfig.models
     : {};
@@ -1481,6 +1574,18 @@ function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, sta
     'antigravity-3p': makePoolAcc(),
     'claude': makePoolAcc(),
   };
+  const activeClaudeFamilies = [];
+  const seenFam = new Set();
+  for (const rawFam of Array.isArray(claudeFamilies) ? claudeFamilies : []) {
+    const fam = typeof rawFam === 'string' ? rawFam.trim().toLowerCase() : '';
+    if (!fam || !isValidClaudeFamily(fam) || seenFam.has(fam)) continue;
+    seenFam.add(fam);
+    activeClaudeFamilies.push(fam);
+    const famPool = 'claude:' + fam;
+    if (!Object.prototype.hasOwnProperty.call(poolTotals, famPool)) {
+      poolTotals[famPool] = makePoolAcc();
+    }
+  }
 
   const cohortAcc = {
     governed: { treeCount: 0, prompts: 0, turns: 0, output: 0, rawIn: 0, cacheCr: 0, cacheRd: 0 },
@@ -1530,8 +1635,14 @@ function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, sta
 
       const turnTokens = rawIn + cacheCr + cacheRd + outTok;
       const pool = classifySubscriptionPool(treeSource, modelKey);
-      const pAcc = poolTotals[pool] || null;
+      const pAcc = Object.prototype.hasOwnProperty.call(poolTotals, pool) ? poolTotals[pool] : null;
       if (pAcc) pAcc.totalTurns += 1;
+      const matchingFamilies = (pool === 'claude' && activeClaudeFamilies.length > 0)
+        ? activeClaudeFamilies.filter((fam) => modelMatchesClaudeFamily(modelKey, fam))
+        : [];
+      for (const fam of matchingFamilies) {
+        poolTotals['claude:' + fam].totalTurns += 1;
+      }
       if (rate) {
         const turnUsd = computeTurnUsd(rawIn, cacheCr, cacheRd, outTok, ctx, rate);
         mEntry.estimatedUsd += turnUsd;
@@ -1540,6 +1651,11 @@ function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, sta
         if (pAcc) {
           pAcc.pricedTurns += 1;
           pAcc.actualUsd += turnUsd;
+        }
+        for (const fam of matchingFamilies) {
+          const fpAcc = poolTotals['claude:' + fam];
+          fpAcc.pricedTurns += 1;
+          fpAcc.actualUsd += turnUsd;
         }
       } else {
         unpricedTokensTotal += turnTokens;
@@ -1569,11 +1685,20 @@ function buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, sta
       if (evUsd >= 0) grossSavedUsd += evUsd;
       else frictionUsd += Math.abs(evUsd);
       const evPool = classifySubscriptionPool(treeSource, evModelKey);
-      const epAcc = poolTotals[evPool] || null;
+      const epAcc = Object.prototype.hasOwnProperty.call(poolTotals, evPool) ? poolTotals[evPool] : null;
       if (epAcc) {
         epAcc.savedUsd += evUsd;
         if (evUsd >= 0) epAcc.grossSavedUsd += evUsd;
         else epAcc.frictionUsd += Math.abs(evUsd);
+      }
+      if (evPool === 'claude' && activeClaudeFamilies.length > 0) {
+        for (const fam of activeClaudeFamilies) {
+          if (!modelMatchesClaudeFamily(evModelKey, fam)) continue;
+          const efpAcc = poolTotals['claude:' + fam];
+          efpAcc.savedUsd += evUsd;
+          if (evUsd >= 0) efpAcc.grossSavedUsd += evUsd;
+          else efpAcc.frictionUsd += Math.abs(evUsd);
+        }
       }
     }
   }
@@ -1703,11 +1828,24 @@ function buildSubscriptionQuotaCalibration(allTrees, pricingConfig, quotaSnapsho
     ? pricingConfig.models
     : {};
   const snaps = Array.isArray(quotaSnapshots) ? quotaSnapshots : [];
-  const turnsByPool = {
-    'antigravity-gemini': [],
-    'antigravity-3p': [],
-    'claude': [],
-  };
+  const extraClaudeSpecs = collectExtraClaudeQuotaSpecs(snaps);
+  const allSpecs = QUOTA_BUCKET_SPECS.concat(extraClaudeSpecs);
+  const claudeFamilies = [];
+  const seenFam = new Set();
+  for (const spec of extraClaudeSpecs) {
+    if (spec.modelFamily && isValidClaudeFamily(spec.modelFamily) && !seenFam.has(spec.modelFamily)) {
+      seenFam.add(spec.modelFamily);
+      claudeFamilies.push(spec.modelFamily);
+    }
+  }
+
+  const turnsByPool = Object.create(null);
+  turnsByPool['antigravity-gemini'] = [];
+  turnsByPool['antigravity-3p'] = [];
+  turnsByPool['claude'] = [];
+  for (const fam of claudeFamilies) {
+    turnsByPool['claude:' + fam] = [];
+  }
 
   for (const tree of Array.isArray(allTrees) ? allTrees : []) {
     const treeSource = resolveTreeSource(tree, convById);
@@ -1721,11 +1859,18 @@ function buildSubscriptionQuotaCalibration(allTrees, pricingConfig, quotaSnapsho
       const usd = computeTurnUsd(rawIn, cacheCr, cacheRd, outTok, ctx, rate);
       if (Number.isFinite(usd) && usd > 0) {
         turnsByPool[pool].push({ tsMs: u.tsMs, usd });
+        if (pool === 'claude' && claudeFamilies.length > 0) {
+          for (const fam of claudeFamilies) {
+            if (modelMatchesClaudeFamily(modelKey, fam)) {
+              turnsByPool['claude:' + fam].push({ tsMs: u.tsMs, usd });
+            }
+          }
+        }
       }
     }
   }
 
-  const prefixByPool = {};
+  const prefixByPool = Object.create(null);
   for (const [pool, list] of Object.entries(turnsByPool)) {
     list.sort((a, b) => a.tsMs - b.tsMs);
     const prefix = new Array(list.length + 1);
@@ -1737,7 +1882,7 @@ function buildSubscriptionQuotaCalibration(allTrees, pricingConfig, quotaSnapsho
   }
 
   let calibratedBucketCount = 0;
-  const buckets = QUOTA_BUCKET_SPECS.map((spec) => {
+  const buckets = allSpecs.map((spec) => {
     const matching = [];
     for (const s of snaps) {
       if (!s || s.source !== spec.source || !Number.isFinite(s.ts)) continue;
@@ -1749,77 +1894,83 @@ function buildSubscriptionQuotaCalibration(allTrees, pricingConfig, quotaSnapsho
     matching.sort((a, b) => a.ts - b.ts);
 
     const latest = matching.length > 0 ? matching[matching.length - 1] : null;
-    const poolIdx = prefixByPool[spec.pool];
+    const poolIdx = (spec.pool !== null && Object.prototype.hasOwnProperty.call(prefixByPool, spec.pool))
+      ? prefixByPool[spec.pool]
+      : null;
     let validIntervals = 0;
     let totalDeltaPct = 0;
     let totalIntervalUsd = 0;
     let pendingZeroUsd = 0;
     let pendingStartTs = null;
 
-    const maxWindowMs = spec.window === '5h'
-      ? 18e6
-      : ((spec.window === 'weekly' || spec.window === '7d') ? 6048e5 : 18e6);
-    for (let i = 1; i < matching.length; i++) {
-      const s1 = matching[i - 1];
-      const s2 = matching[i];
-      const b1 = s1.bucket;
-      const b2 = s2.bucket;
-      if (b1.disabled || b2.disabled || !(s2.ts > s1.ts)) {
-        pendingZeroUsd = 0;
-        pendingStartTs = null;
-        continue;
-      }
-      const r1 = b1.resetAt ? Date.parse(b1.resetAt) : NaN;
-      const r2 = b2.resetAt ? Date.parse(b2.resetAt) : NaN;
-      const hasR1 = Number.isFinite(r1);
-      const hasR2 = Number.isFinite(r2);
-      if (hasR1 && s2.ts >= r1) {
-        pendingZeroUsd = 0;
-        pendingStartTs = null;
-        continue;
-      }
-      let sameCycle = false;
-      if (hasR1 && hasR2) {
-        sameCycle = r1 === r2;
-      } else if (hasR1 !== hasR2) {
-        pendingZeroUsd = 0;
-        pendingStartTs = null;
-        continue;
-      } else {
-        sameCycle = b2.usedPct >= b1.usedPct && (s2.ts - s1.ts) <= maxWindowMs;
-      }
-      if (!sameCycle || !(b2.usedPct < 99.999)) {
-        pendingZeroUsd = 0;
-        pendingStartTs = null;
-        continue;
-      }
-      const deltaUsedPct = b2.usedPct - b1.usedPct;
-      if (deltaUsedPct < 0) {
-        pendingZeroUsd = 0;
-        pendingStartTs = null;
-        continue;
-      }
-      const loIdx = upperBoundTs(poolIdx.list, s1.ts);
-      const hiIdx = upperBoundTs(poolIdx.list, s2.ts);
-      const intervalUsd = poolIdx.prefix[hiIdx] - poolIdx.prefix[loIdx];
-      if (!hasR1 && !hasR2 && pendingStartTs !== null && (s2.ts - pendingStartTs) > maxWindowMs) {
-        pendingZeroUsd = 0;
-        pendingStartTs = null;
-      }
-      if (deltaUsedPct === 0) {
-        if (intervalUsd > 0) {
-          if (pendingStartTs === null) pendingStartTs = s1.ts;
-          pendingZeroUsd += intervalUsd;
+    const maxWindowMs = (Number.isFinite(spec.maxWindowMs) && spec.maxWindowMs > 0)
+      ? spec.maxWindowMs
+      : (spec.window === '5h'
+        ? 18e6
+        : ((spec.window === 'weekly' || spec.window === '7d') ? 6048e5 : 18e6));
+    if (poolIdx) {
+      for (let i = 1; i < matching.length; i++) {
+        const s1 = matching[i - 1];
+        const s2 = matching[i];
+        const b1 = s1.bucket;
+        const b2 = s2.bucket;
+        if (b1.disabled || b2.disabled || !(s2.ts > s1.ts)) {
+          pendingZeroUsd = 0;
+          pendingStartTs = null;
+          continue;
         }
-        continue;
+        const r1 = b1.resetAt ? Date.parse(b1.resetAt) : NaN;
+        const r2 = b2.resetAt ? Date.parse(b2.resetAt) : NaN;
+        const hasR1 = Number.isFinite(r1);
+        const hasR2 = Number.isFinite(r2);
+        if (hasR1 && s2.ts >= r1) {
+          pendingZeroUsd = 0;
+          pendingStartTs = null;
+          continue;
+        }
+        let sameCycle = false;
+        if (hasR1 && hasR2) {
+          sameCycle = r1 === r2;
+        } else if (hasR1 !== hasR2) {
+          pendingZeroUsd = 0;
+          pendingStartTs = null;
+          continue;
+        } else {
+          sameCycle = b2.usedPct >= b1.usedPct && (s2.ts - s1.ts) <= maxWindowMs;
+        }
+        if (!sameCycle || !(b2.usedPct < 99.999)) {
+          pendingZeroUsd = 0;
+          pendingStartTs = null;
+          continue;
+        }
+        const deltaUsedPct = b2.usedPct - b1.usedPct;
+        if (deltaUsedPct < 0) {
+          pendingZeroUsd = 0;
+          pendingStartTs = null;
+          continue;
+        }
+        const loIdx = upperBoundTs(poolIdx.list, s1.ts);
+        const hiIdx = upperBoundTs(poolIdx.list, s2.ts);
+        const intervalUsd = poolIdx.prefix[hiIdx] - poolIdx.prefix[loIdx];
+        if (!hasR1 && !hasR2 && pendingStartTs !== null && (s2.ts - pendingStartTs) > maxWindowMs) {
+          pendingZeroUsd = 0;
+          pendingStartTs = null;
+        }
+        if (deltaUsedPct === 0) {
+          if (intervalUsd > 0) {
+            if (pendingStartTs === null) pendingStartTs = s1.ts;
+            pendingZeroUsd += intervalUsd;
+          }
+          continue;
+        }
+        const mergedUsd = pendingZeroUsd + intervalUsd;
+        pendingZeroUsd = 0;
+        pendingStartTs = null;
+        if (!(mergedUsd > 0)) continue;
+        validIntervals += 1;
+        totalDeltaPct += deltaUsedPct;
+        totalIntervalUsd += mergedUsd;
       }
-      const mergedUsd = pendingZeroUsd + intervalUsd;
-      pendingZeroUsd = 0;
-      pendingStartTs = null;
-      if (!(mergedUsd > 0)) continue;
-      validIntervals += 1;
-      totalDeltaPct += deltaUsedPct;
-      totalIntervalUsd += mergedUsd;
     }
 
     const pctPerUsd = (validIntervals >= 1 && totalDeltaPct > 0 && totalIntervalUsd > 0)
@@ -1829,7 +1980,7 @@ function buildSubscriptionQuotaCalibration(allTrees, pricingConfig, quotaSnapsho
       ? cleanZero(100 / pctPerUsd)
       : null;
 
-    const pt = poolTotals && poolTotals[spec.pool]
+    const pt = (spec.pool !== null && poolTotals && Object.prototype.hasOwnProperty.call(poolTotals, spec.pool) && poolTotals[spec.pool])
       ? poolTotals[spec.pool]
       : { actualUsd: 0, savedUsd: 0, pricedTurns: 0 };
     const windowActualUsd = cleanZero(pt.actualUsd);
@@ -1959,7 +2110,9 @@ function buildSnapshotPayload(indexer, params, nowMs) {
     ? indexer.getQuotaSnapshots()
     : [];
   const quotaSnapshotsLoaded = Array.isArray(quotaSnapshots) && quotaSnapshots.length > 0;
-  const analytics = buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, startMs, endMs, isBoundedWindow, convById);
+  const extraClaudeSpecs = collectExtraClaudeQuotaSpecs(quotaSnapshots);
+  const claudeFamilies = [...new Set(extraClaudeSpecs.filter((s) => s.modelFamily).map((s) => s.modelFamily))];
+  const analytics = buildUsageEfficiencyAndModels(evalFiltered, overall, pricingConfig, startMs, endMs, isBoundedWindow, convById, claudeFamilies);
   const quotaCalibration = buildSubscriptionQuotaCalibration(allTrees, pricingConfig, quotaSnapshots, analytics.poolTotals, convById);
   const tier2Note = tier2ClampNote(tier2Status, params);
   const gateHealthData = buildGateHealthData(evalFiltered, params, projMetaMap);

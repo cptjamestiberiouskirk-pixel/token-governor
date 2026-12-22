@@ -11737,3 +11737,400 @@ test('PR #20 Codex P2 fix: quotaCalibration retains spend from eligible unchange
 });
 
 
+
+test('parseClaudeStatusLineJson and formatClaudeStatusLine support weekly-only, model-specific, and spend buckets', () => {
+  const QS = require('../dashboard/quota-snapshot');
+  const now = Date.parse('2026-12-21T22:00:00Z');
+
+  // Weekly-only Ultra plan (no five_hour)
+  const ultraOnly = QS.parseClaudeStatusLineJson({
+    rate_limits: { seven_day: { used_percentage: 62.4, resets_at: '2026-12-26T22:00:00Z' } },
+  }, now);
+  assert.ok(ultraOnly);
+  assert.equal(ultraOnly.source, 'claude');
+  assert.deepEqual(Object.keys(ultraOnly.buckets), ['claude-7d']);
+  assert.equal(ultraOnly.buckets['claude-7d'].usedPct, 62.4);
+  assert.equal(ultraOnly.buckets['claude-7d'].remainingPct, 37.6);
+  assert.equal(ultraOnly.buckets['claude-7d'].resetAt, '2026-12-26T22:00:00Z');
+  assert.equal(QS.formatClaudeStatusLine(ultraOnly), '7d: 62%');
+
+  // Standard 5h + 7d output remains unchanged
+  const std = QS.parseClaudeStatusLineJson({
+    rate_limits: {
+      five_hour: { used_percentage: 15, resets_at: '2026-12-22T03:00:00Z' },
+      seven_day: { used_percentage: 62, resets_at: '2026-12-26T22:00:00Z' },
+    },
+  }, now);
+  assert.equal(QS.formatClaudeStatusLine(std), '5h: 15% | 7d: 62%');
+
+  // seven_day + seven_day_fable + seven_day_opus + seven_day_sonnet + spend_limit + generic family
+  const multi = QS.parseClaudeStatusLineJson({
+    rate_limits: {
+      seven_day: { used_percentage: 62 },
+      seven_day_fable: { used_percentage: 21 },
+      seven_day_opus: { used_percentage: 14 },
+      seven_day_sonnet: { used_percentage: 8 },
+      spend_limit: { used_percentage: 44 },
+      seven_day_custom_v2: { used_percentage: 9 },
+      seven_day___proto__: { used_percentage: 50 },
+      seven_day_: { used_percentage: 50 },
+      'seven_day_---': { used_percentage: 50 },
+      'seven_day_fable-__proto__': { used_percentage: 50 },
+      __proto__: { used_percentage: 50 },
+    },
+  }, now);
+  assert.ok(multi);
+  assert.deepEqual(Object.keys(multi.buckets).sort(), [
+    'claude-7d',
+    'claude-7d-custom_v2',
+    'claude-7d-fable',
+    'claude-7d-opus',
+    'claude-7d-sonnet',
+    'claude-spend',
+  ]);
+  assert.equal(
+    QS.formatClaudeStatusLine(multi),
+    '7d: 62% | 7d-custom_v2: 9% | 7d-fable: 21% | 7d-opus: 14% | 7d-sonnet: 8% | spend: 44%',
+  );
+});
+
+test('buildManualClaudeRecord, parseCliArgs, and quota-snapshot CLI validate manual Claude flags strictly', () => {
+  const { spawnSync } = require('child_process');
+  const QS = require('../dashboard/quota-snapshot');
+  const scriptPath = path.resolve(__dirname, '..', 'dashboard', 'quota-snapshot.js');
+  const now = Date.parse('2026-12-21T22:00:00Z');
+
+  // Implicit mode=claude when weekly flags are passed without --claude
+  const parsed = QS.parseCliArgs([
+    '--claude-7d=62',
+    '--claude-7d-fable', '21.5',
+    '--claude-5h', '5',
+    '--claude-bucket', 'opus=14',
+    '--claude-bucket', 'claude-spend=33',
+    '--claude-reset-at', '2026-12-26T22:00:00Z',
+    '--claude-5h-reset-at', '2026-12-22T03:00:00Z',
+  ]);
+  assert.equal(parsed.mode, 'claude');
+  const built = QS.buildManualClaudeRecord(parsed, now);
+  assert.equal(built.ok, true);
+  assert.equal(built.record.source, 'claude');
+  assert.equal(built.record.buckets['claude-7d'].usedPct, 62);
+  assert.equal(built.record.buckets['claude-7d'].remainingPct, 38);
+  assert.equal(built.record.buckets['claude-7d'].resetAt, '2026-12-26T22:00:00Z');
+  assert.equal(built.record.buckets['claude-7d-fable'].usedPct, 21.5);
+  assert.equal(built.record.buckets['claude-7d-fable'].resetAt, '2026-12-26T22:00:00Z');
+  assert.equal(built.record.buckets['claude-7d-opus'].usedPct, 14);
+  assert.equal(built.record.buckets['claude-7d-opus'].resetAt, '2026-12-26T22:00:00Z');
+  assert.equal(built.record.buckets['claude-5h'].usedPct, 5);
+  assert.equal(built.record.buckets['claude-5h'].resetAt, '2026-12-22T03:00:00Z');
+  assert.equal(built.record.buckets['claude-spend'].usedPct, 33);
+  assert.equal(built.record.buckets['claude-spend'].resetAt, null);
+
+  // Strict rejection cases
+  const badCases = [
+    { claude7d: '-1' },
+    { claude7d: '101' },
+    { claude7d: 'abc' },
+    { claude7d: '' },
+    { claude7d: '   ' },
+    { claude7d: '62%' },
+    { claude7d: 50, claudeResetAt: 'not-a-date' },
+    { claude7d: 50, claudeResetAt: '' },
+    { claude5h: 10, claude5hResetAt: 'bad' },
+    {},
+    { claudeBuckets: ['__proto__=10'] },
+    { claudeBuckets: ['constructor=10'] },
+    { claudeBuckets: ['claude-7d-=20'] },
+    { claudeBuckets: ['claude-7d-__proto__=20'] },
+    { claudeBuckets: ['fable-__proto__=20'] },
+    { claudeBuckets: ['___=20'] },
+    { claudeBuckets: ['fable=105'] },
+    { claudeBuckets: ['missingeq'] },
+    { claude7d: 50, unknownClaudeFlags: ['--claude-typo'] },
+    QS.parseCliArgs(['--claude-7d', 'bad', '--claude-7d', '62']),
+    QS.parseCliArgs(['--claude-7d-fable', '10', '--claude-bucket', 'fable=20']),
+    QS.parseCliArgs(['--claude-bucket', 'fable=10', '--claude-bucket', 'FABLE=20']),
+    QS.parseCliArgs(['--claude-bucket', 'claude-7d=10', '--claude-7d', '20']),
+    QS.parseCliArgs(['--claude-7d', '62', '--antigravity']),
+    QS.parseCliArgs(['--claude-7d', '62', '--stdin-json']),
+    QS.parseCliArgs(['--antigravity', '--stdin-json']),
+    QS.parseCliArgs(['--claude', '--antigravity']),
+    QS.parseCliArgs(['--telemetry-dir', '--claude-7d', '62']),
+    QS.parseCliArgs(['--claude-7d']),
+    QS.parseCliArgs(['--claude7d', '62']),
+  ];
+  for (const c of badCases) {
+    const r = QS.buildManualClaudeRecord(c, now);
+    assert.equal(r.ok, false, 'Expected failure for ' + JSON.stringify(c));
+  }
+
+  // CLI writes to isolated telemetry dir and rejects unknown flag
+  const tmpDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-claude-cli-'));
+  try {
+    const okRun = spawnSync(process.execPath, [
+      scriptPath,
+      '--telemetry-dir', tmpDir,
+      '--claude-7d', '62',
+      '--claude-7d-fable', '21',
+      '--claude-bucket', 'haiku=7',
+      '--claude-reset-at', '2026-12-26T22:00:00Z',
+    ], { encoding: 'utf8', shell: false });
+    assert.equal(okRun.status, 0, okRun.stderr);
+    assert.match(okRun.stdout, /^\[OK\] claude quota snapshot:/);
+    const snapPath = path.join(tmpDir, QS.QUOTA_SNAPSHOTS_FILE);
+    const lines = fs.readFileSync(snapPath, 'utf8').trim().split(/\r?\n/);
+    assert.equal(lines.length, 1);
+    const rec = JSON.parse(lines[0]);
+    assert.equal(rec.source, 'claude');
+    assert.equal(rec.buckets['claude-7d'].usedPct, 62);
+    assert.equal(rec.buckets['claude-7d-fable'].usedPct, 21);
+    assert.equal(rec.buckets['claude-7d-haiku'].usedPct, 7);
+    assert.equal(rec.buckets['claude-5h'], undefined);
+
+    const typoRun = spawnSync(process.execPath, [
+      scriptPath,
+      '--telemetry-dir', tmpDir,
+      '--claude-typo', '10',
+    ], { encoding: 'utf8', shell: false });
+    assert.equal(typoRun.status, 1);
+    assert.match(typoRun.stderr, /Unknown Claude flag/);
+
+    const cliRejectCases = [
+      { args: ['--telemetry-dir', tmpDir, '--claude-7d', 'bad', '--claude-7d', '62'], re: /Duplicate flag: --claude-7d/ },
+      { args: ['--telemetry-dir', tmpDir, '--claude-7d-fable', '10', '--claude-bucket', 'fable=20'], re: /Duplicate or colliding/ },
+      { args: ['--telemetry-dir', tmpDir, '--claude-bucket', 'fable=10', '--claude-bucket', 'FABLE=20'], re: /Duplicate or colliding/ },
+      { args: ['--telemetry-dir', tmpDir, '--claude-bucket', 'claude-7d=10', '--claude-7d', '20'], re: /Duplicate or colliding/ },
+      { args: ['--telemetry-dir', tmpDir, '--claude-7d', '62', '--antigravity'], re: /cannot be combined/ },
+      { args: ['--telemetry-dir', tmpDir, '--claude-7d', '62', '--stdin-json'], re: /cannot be combined/ },
+      { args: ['--telemetry-dir', tmpDir, '--antigravity', '--stdin-json'], re: /Conflicting mode flags/ },
+      { args: ['--telemetry-dir', tmpDir, '--claude', '--antigravity'], re: /Conflicting mode flags/ },
+      { args: ['--telemetry-dir', '--claude-7d', '62'], re: /Missing value for flag --telemetry-dir/ },
+      { args: ['--telemetry-dir', tmpDir, '--claude-7d'], re: /Missing value for flag --claude-7d/ },
+      { args: ['--telemetry-dir', tmpDir, '--claude-7d', '-1'], re: /Out-of-range percentage/ },
+      { args: ['--telemetry-dir', tmpDir, '--claude7d', '62'], re: /Unknown flag\(s\): --claude7d/ },
+      { args: ['--telemetry-dir', tmpDir, '--claude-bucket', 'claude-7d-=20'], re: /Invalid --claude-bucket/ },
+      { args: ['--telemetry-dir', tmpDir, '--claude-bucket', 'claude-7d-__proto__=20'], re: /Invalid --claude-bucket/ },
+      { args: ['--telemetry-dir', tmpDir, '--claude-bucket', 'fable-__proto__=20'], re: /Invalid --claude-bucket/ },
+      { args: ['--telemetry-dir', tmpDir, '--claude-bucket', '___=20'], re: /Invalid --claude-bucket/ },
+    ];
+    for (const c of cliRejectCases) {
+      const r = spawnSync(process.execPath, [scriptPath, ...c.args], { encoding: 'utf8', shell: false });
+      assert.equal(r.status, 1, 'Expected exit 1 for ' + c.args.join(' '));
+      assert.match(r.stderr, c.re, 'Unexpected stderr for ' + c.args.join(' ') + ': ' + r.stderr);
+    }
+
+    // --claude-statusline stays strictly fail-open exit 0 even with an unknown flag
+    const statusFailOpen = spawnSync(process.execPath, [
+      scriptPath,
+      '--claude-statusline',
+      '--telemetry-dir', tmpDir,
+      '--unknown-future-flag',
+    ], { input: '{}', encoding: 'utf8', shell: false });
+    assert.equal(statusFailOpen.status, 0, statusFailOpen.stderr);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('buildSubscriptionQuotaCalibration isolates claude-7d-fable spend and leaves unmapped custom buckets uncalibrated', () => {
+  const base = Date.parse('2026-12-21T00:00:00Z');
+  const resetAt = '2026-12-27T00:00:00Z';
+  const pricing = {
+    loaded: true,
+    models: {
+      'claude-fable-5-2': { inputPer1M: 10, cacheWritePer1M: 0, cacheReadPer1M: 0, outputPer1M: 0, longCtxThreshold: null, longCtxMultiplier: 1 },
+      'claude-opus-5-5': { inputPer1M: 100, cacheWritePer1M: 0, cacheReadPer1M: 0, outputPer1M: 0, longCtxThreshold: null, longCtxMultiplier: 1 },
+      'claude-custom_v2-1': { inputPer1M: 20, cacheWritePer1M: 0, cacheReadPer1M: 0, outputPer1M: 0, longCtxThreshold: null, longCtxMultiplier: 1 },
+    },
+  };
+  const turns = [
+    { convId: 'c1', turnIdx: 1, tsMs: base + 1000, model: 'claude-fable-5-2', rawInput: 100000, cacheCreate: 0, cacheRead: 0, output: 0, ctx: 100000 },
+    { convId: 'c1', turnIdx: 2, tsMs: base + 2000, model: 'claude-opus-5-5', rawInput: 100000, cacheCreate: 0, cacheRead: 0, output: 0, ctx: 100000 },
+    { convId: 'c1', turnIdx: 3, tsMs: base + 3000, model: 'claude-custom_v2-1', rawInput: 100000, cacheCreate: 0, cacheRead: 0, output: 0, ctx: 100000 },
+  ];
+  const events = [
+    { convId: 'c1', turnIdx: 1, tsMs: base + 1000, tier: '1a', model: 'claude-fable-5-2', uncached: 100000, cached: 0, ctx: 100000 },
+    { convId: 'c1', turnIdx: 2, tsMs: base + 2000, tier: '1a', model: 'claude-opus-5-5', uncached: 100000, cached: 0, ctx: 100000 },
+    { convId: 'c1', turnIdx: 3, tsMs: base + 3000, tier: '1a', model: 'claude-custom_v2-1', uncached: 100000, cached: 0, ctx: 100000 },
+  ];
+  const tree = { rootId: 'c1', source: 'claude', members: ['c1'], isGoverned: true, turns, events, prompts: [], compactions: [], sequentialMultiSlices: 0 };
+  const evalFiltered = [{ tree, turns, events }];
+
+  // When no claude-7d-fable snapshot exists, it is omitted
+  const withoutFable = S.buildSubscriptionQuotaCalibration([tree], pricing, [
+    { v: 1, ts: base, source: 'claude', buckets: { 'claude-7d': { usedPct: 30, remainingPct: 70, resetAt, disabled: false } } },
+  ], {});
+  assert.equal(withoutFable.buckets.find((b) => b.bucketId === 'claude-7d-fable'), undefined);
+
+  // With claude-7d-fable, claude-7d-custom_v2, claude-7d, claude-custom, and invalid family keys
+  const snaps = [
+    {
+      v: 1, ts: base, source: 'claude',
+      buckets: {
+        'claude-7d': { usedPct: 30, remainingPct: 70, resetAt, disabled: false },
+        'claude-7d-fable': { usedPct: 10, remainingPct: 90, resetAt, disabled: false },
+        'claude-7d-custom_v2': { usedPct: 15, remainingPct: 85, resetAt, disabled: false },
+        'claude-7d-': { usedPct: 20, remainingPct: 80, resetAt, disabled: false },
+        'claude-7d-__proto__': { usedPct: 20, remainingPct: 80, resetAt, disabled: false },
+        'claude-7d-fable-__proto__': { usedPct: 20, remainingPct: 80, resetAt, disabled: false },
+        'claude-7d-___': { usedPct: 20, remainingPct: 80, resetAt, disabled: false },
+        'claude-custom': { usedPct: 50, remainingPct: 50, resetAt, disabled: false },
+      },
+    },
+    {
+      v: 1, ts: base + 5000, source: 'claude',
+      buckets: {
+        'claude-7d': { usedPct: 40, remainingPct: 60, resetAt, disabled: false },
+        'claude-7d-fable': { usedPct: 20, remainingPct: 80, resetAt, disabled: false },
+        'claude-7d-custom_v2': { usedPct: 25, remainingPct: 75, resetAt, disabled: false },
+        'claude-7d-': { usedPct: 30, remainingPct: 70, resetAt, disabled: false },
+        'claude-7d-__proto__': { usedPct: 30, remainingPct: 70, resetAt, disabled: false },
+        'claude-7d-fable-__proto__': { usedPct: 30, remainingPct: 70, resetAt, disabled: false },
+        'claude-7d-___': { usedPct: 30, remainingPct: 70, resetAt, disabled: false },
+        'claude-custom': { usedPct: 60, remainingPct: 40, resetAt, disabled: false },
+      },
+    },
+  ];
+  const analytics = S.buildUsageEfficiencyAndModels(evalFiltered, {}, pricing, base, base + 10000, true, null, ['fable', 'custom_v2', '', '__proto__', '___', 'fable-__proto__']);
+  assert.equal(Object.prototype.hasOwnProperty.call(analytics.poolTotals, 'claude:__proto__'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(analytics.poolTotals, 'claude:'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(analytics.poolTotals, 'claude:___'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(analytics.poolTotals, 'claude:fable-__proto__'), false);
+  const cal = S.buildSubscriptionQuotaCalibration([tree], pricing, snaps, analytics.poolTotals, null);
+
+  assert.equal(cal.buckets.find((b) => b.bucketId === 'claude-7d-'), undefined);
+  assert.equal(cal.buckets.find((b) => b.bucketId === 'claude-7d-__proto__'), undefined);
+  assert.equal(cal.buckets.find((b) => b.bucketId === 'claude-7d-fable-__proto__'), undefined);
+  assert.equal(cal.buckets.find((b) => b.bucketId === 'claude-7d-___'), undefined);
+
+  const customV2 = cal.buckets.find((b) => b.bucketId === 'claude-7d-custom_v2');
+  assert.ok(customV2);
+  assert.equal(customV2.pool, 'claude:custom_v2');
+  assert.equal(customV2.calibrated, true);
+  assert.equal(customV2.validIntervals, 1);
+  assert.ok(Math.abs(customV2.pctPerUsd - 5) < 1e-9);
+  assert.ok(Math.abs(customV2.windowActualUsd - 2) < 1e-9);
+  assert.ok(Math.abs(customV2.windowSavedUsd - 2) < 1e-9);
+
+  const fable = cal.buckets.find((b) => b.bucketId === 'claude-7d-fable');
+  assert.ok(fable);
+  assert.equal(fable.pool, 'claude:fable');
+  assert.equal(fable.calibrated, true);
+  assert.equal(fable.validIntervals, 1);
+  assert.ok(Math.abs(fable.pctPerUsd - 10) < 1e-9);
+  assert.ok(Math.abs(fable.impliedBudgetUsd - 10) < 1e-9);
+  assert.ok(Math.abs(fable.windowActualUsd - 1) < 1e-9);
+  assert.ok(Math.abs(fable.windowSavedUsd - 1) < 1e-9);
+  assert.ok(Math.abs(fable.windowCostSavingsPct - 50) < 1e-9);
+  assert.ok(Math.abs(fable.estimatedActualQuotaPts - 10) < 1e-9);
+  assert.ok(Math.abs(fable.estimatedSavedQuotaPts - 10) < 1e-9);
+
+  const overall7d = cal.buckets.find((b) => b.bucketId === 'claude-7d');
+  assert.ok(overall7d);
+  assert.equal(overall7d.pool, 'claude');
+  assert.equal(overall7d.calibrated, true);
+  assert.ok(Math.abs(overall7d.pctPerUsd - (10 / 13)) < 1e-9);
+  assert.ok(Math.abs(overall7d.windowActualUsd - 13) < 1e-9);
+  assert.ok(Math.abs(overall7d.windowSavedUsd - 13) < 1e-9);
+
+  const custom = cal.buckets.find((b) => b.bucketId === 'claude-custom');
+  assert.ok(custom);
+  assert.equal(custom.pool, null);
+  assert.equal(custom.calibrated, false);
+  assert.equal(custom.validIntervals, 0);
+  assert.equal(custom.pctPerUsd, null);
+  assert.equal(custom.impliedBudgetUsd, null);
+  assert.equal(custom.windowActualUsd, 0);
+  assert.equal(custom.windowSavedUsd, 0);
+  assert.equal(custom.windowCostSavingsPct, null);
+  assert.equal(custom.estimatedActualQuotaPts, null);
+  assert.equal(custom.estimatedSavedQuotaPts, null);
+  assert.equal(custom.latestUsedPct, 60);
+
+  // Direct call without poolTotals['claude:fable'] must NOT fall back to poolTotals['claude']
+  const noFallback = S.buildSubscriptionQuotaCalibration([tree], pricing, snaps, { claude: { actualUsd: 11, savedUsd: 11, pricedTurns: 2 } }, null);
+  const fableNoFb = noFallback.buckets.find((b) => b.bucketId === 'claude-7d-fable');
+  assert.equal(fableNoFb.windowActualUsd, 0);
+  assert.equal(fableNoFb.windowSavedUsd, 0);
+  assert.equal(fableNoFb.windowCostSavingsPct, null);
+
+  // buildSnapshotPayload wires extra Claude family poolTotals automatically
+  const mockIndexer = {
+    getTrees: () => [tree],
+    getConversations: () => [{ convId: 'c1', rootId: 'c1', source: 'claude', projectId: 'p1', projectName: 'proj', turns: 2 }],
+    getActiveConvIds: () => [],
+    getTier2CalibrationStatus: () => null,
+    getPricingConfig: () => pricing,
+    getQuotaSnapshots: () => snaps,
+    getVersion: () => 1,
+    getReadStats: () => ({}),
+    getIndexMeta: () => ({}),
+  };
+  const snapPayload = S.buildSnapshotPayload(
+    mockIndexer,
+    S.parseQueryParams(new URLSearchParams('cohort=all&window=all')),
+    base + 10000,
+  );
+  const snapFable = snapPayload.subscriptionSavings.quotaCalibration.buckets.find((b) => b.bucketId === 'claude-7d-fable');
+  assert.ok(snapFable);
+  assert.equal(snapFable.calibrated, true);
+  assert.ok(Math.abs(snapFable.windowActualUsd - 1) < 1e-9);
+  assert.ok(Math.abs(snapFable.windowSavedUsd - 1) < 1e-9);
+});
+
+test('dashboard.ps1 -SnapshotQuota supports manual Claude weekly flags without invoking agy and validates args', (t) => {
+  const { spawnSync } = require('child_process');
+  const pwshProbe = spawnSync('pwsh', ['-NoProfile', '-Command', 'exit 0'], { stdio: 'ignore' });
+  if (pwshProbe.error || pwshProbe.status !== 0) {
+    t.skip('pwsh not available on PATH');
+    return;
+  }
+  const QS = require('../dashboard/quota-snapshot');
+  const ps1Path = path.resolve(__dirname, '..', 'dashboard.ps1');
+  const tmpDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tg-ps1-claude-'));
+  try {
+    const env = { ...process.env, TOKEN_GOVERNOR_TELEMETRY_DIR: tmpDir };
+    const okRun = spawnSync('pwsh', [
+      '-NoProfile', '-File', ps1Path,
+      '-SnapshotQuota',
+      '-Claude7d', '62',
+      '-Claude7dFable', '21',
+      '-ClaudeBucket', 'opus=14,sonnet=20',
+      '-ClaudeResetAt', '2026-12-26T22:00:00Z',
+    ], { env, encoding: 'utf8', shell: false });
+    assert.equal(okRun.status, 0, (okRun.stdout || '') + (okRun.stderr || ''));
+    const snapPath = path.join(tmpDir, QS.QUOTA_SNAPSHOTS_FILE);
+    const lines = fs.readFileSync(snapPath, 'utf8').trim().split(/\r?\n/);
+    assert.equal(lines.length, 1);
+    const rec = JSON.parse(lines[0]);
+    assert.equal(rec.source, 'claude');
+    assert.equal(rec.buckets['claude-7d'].usedPct, 62);
+    assert.equal(rec.buckets['claude-7d'].resetAt, '2026-12-26T22:00:00Z');
+    assert.equal(rec.buckets['claude-7d-fable'].usedPct, 21);
+    assert.equal(rec.buckets['claude-7d-fable'].resetAt, '2026-12-26T22:00:00Z');
+    assert.equal(rec.buckets['claude-7d-opus'].usedPct, 14);
+    assert.equal(rec.buckets['claude-7d-opus'].resetAt, '2026-12-26T22:00:00Z');
+    assert.equal(rec.buckets['claude-7d-sonnet'].usedPct, 20);
+    assert.equal(rec.buckets['claude-7d-sonnet'].resetAt, '2026-12-26T22:00:00Z');
+    assert.equal(rec.buckets['claude-5h'], undefined);
+
+    const ps1RejectCases = [
+      ['-SnapshotQuota', '-Claude7d', '105'],
+      ['-SnapshotQuota', '-ClaudeBucket', 'opus=14,'],
+      ['-SnapshotQuota', '-ClaudeBucket', ',opus=14'],
+      ['-SnapshotQuota', '-ClaudeBucket', 'a=1,,b=2'],
+      ['-SnapshotQuota', '-ClaudeBucket', ''],
+      ['-Check', '-Claude7d', '50'],
+      ['-Once', '-Claude7d', '50'],
+      ['-Port', '47821', '-Claude7d', '50'],
+      ['-NoOpen', '-Claude7d', '50'],
+      ['-SnapshotQuota:$false', '-Claude7d', '50'],
+    ];
+    for (const args of ps1RejectCases) {
+      const r = spawnSync('pwsh', ['-NoProfile', '-File', ps1Path, ...args], { env, encoding: 'utf8', shell: false });
+      assert.notEqual(r.status, 0, 'Expected non-zero exit for: ' + args.join(' '));
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
