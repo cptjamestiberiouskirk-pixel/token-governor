@@ -6,7 +6,13 @@ param(
     [switch]$NoOpen,
     [switch]$Once,
     [switch]$Check,
-    [switch]$SnapshotQuota
+    [switch]$SnapshotQuota,
+    [Nullable[double]]$Claude7d,
+    [Nullable[double]]$Claude7dFable,
+    [Nullable[double]]$Claude5h,
+    [string[]]$ClaudeBucket,
+    [string]$ClaudeResetAt,
+    [string]$Claude5hResetAt
 )
 
 $ErrorActionPreference = 'Stop'
@@ -247,12 +253,94 @@ function Open-DashboardUrl {
     }
 }
 
+$claudeParamNames = @('Claude7d', 'Claude7dFable', 'Claude5h', 'ClaudeBucket', 'ClaudeResetAt', 'Claude5hResetAt')
+$hasClaudeQuotaArgs = $false
+foreach ($name in $claudeParamNames) {
+    if ($PSBoundParameters.ContainsKey($name)) {
+        $hasClaudeQuotaArgs = $true
+        break
+    }
+}
+
+if ($hasClaudeQuotaArgs -and (
+    $Check -or
+    $Once -or
+    $PSBoundParameters.ContainsKey('Port') -or
+    $PSBoundParameters.ContainsKey('NoOpen') -or
+    ($PSBoundParameters.ContainsKey('SnapshotQuota') -and -not $SnapshotQuota)
+)) {
+    throw 'Claude quota snapshot parameters cannot be combined with -Check, -Once, -Port, -NoOpen, or -SnapshotQuota:$false.'
+}
+
 if ($Check) {
     $code = Invoke-DashboardCheck
     exit $code
 }
 
 $nodeExe = Resolve-NodePath
+
+if ($hasClaudeQuotaArgs) {
+    $quotaScript = Join-Path $DashboardDir 'quota-snapshot.js'
+    if (-not (Test-Path -LiteralPath $quotaScript -PathType Leaf)) {
+        throw "Quota snapshot script not found at $(Get-NormalizedRelPath -FullPath $quotaScript)."
+    }
+    $quotaArgs = [System.Collections.Generic.List[string]]::new()
+    $quotaArgs.Add('--claude')
+
+    $pctSpecs = @(
+        @{ Name = 'Claude7d'; Flag = '--claude-7d'; Value = $Claude7d },
+        @{ Name = 'Claude7dFable'; Flag = '--claude-7d-fable'; Value = $Claude7dFable },
+        @{ Name = 'Claude5h'; Flag = '--claude-5h'; Value = $Claude5h }
+    )
+    foreach ($spec in $pctSpecs) {
+        if ($PSBoundParameters.ContainsKey($spec.Name)) {
+            if ($null -eq $spec.Value) {
+                throw "-$($spec.Name) requires a numeric value between 0 and 100."
+            }
+            $v = [double]$spec.Value
+            if ([double]::IsNaN($v) -or [double]::IsInfinity($v) -or $v -lt 0 -or $v -gt 100) {
+                throw "-$($spec.Name) must be a finite number between 0 and 100 (got $v)."
+            }
+            $quotaArgs.Add($spec.Flag)
+            $quotaArgs.Add($v.ToString([System.Globalization.CultureInfo]::InvariantCulture))
+        }
+    }
+    if ($PSBoundParameters.ContainsKey('ClaudeBucket')) {
+        if ($null -eq $ClaudeBucket -or $ClaudeBucket.Count -eq 0) {
+            throw '-ClaudeBucket requires at least one <name>=<pct> entry.'
+        }
+        $bucketCount = 0
+        foreach ($entry in $ClaudeBucket) {
+            if ($null -eq $entry) {
+                throw '-ClaudeBucket contains an empty entry; expected <name>=<pct>.'
+            }
+            foreach ($rawSeg in ([string]$entry).Split(',')) {
+                $seg = $rawSeg.Trim()
+                if ([string]::IsNullOrEmpty($seg)) {
+                    throw '-ClaudeBucket contains an empty segment; expected comma-separated <name>=<pct> entries.'
+                }
+                $quotaArgs.Add('--claude-bucket')
+                $quotaArgs.Add($seg)
+                $bucketCount++
+            }
+        }
+        if ($bucketCount -eq 0) {
+            throw '-ClaudeBucket requires at least one <name>=<pct> entry.'
+        }
+    }
+    if ($PSBoundParameters.ContainsKey('ClaudeResetAt')) {
+        $quotaArgs.Add('--claude-reset-at')
+        $quotaArgs.Add($(if ($null -eq $ClaudeResetAt) { '' } else { [string]$ClaudeResetAt }))
+    }
+    if ($PSBoundParameters.ContainsKey('Claude5hResetAt')) {
+        $quotaArgs.Add('--claude-5h-reset-at')
+        $quotaArgs.Add($(if ($null -eq $Claude5hResetAt) { '' } else { [string]$Claude5hResetAt }))
+    }
+
+    $quotaArgArr = $quotaArgs.ToArray()
+    & $nodeExe $quotaScript @quotaArgArr
+    exit $LASTEXITCODE
+}
 
 if ($SnapshotQuota) {
     $quotaScript = Join-Path $DashboardDir 'quota-snapshot.js'

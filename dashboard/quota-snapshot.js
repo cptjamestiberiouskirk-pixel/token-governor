@@ -16,9 +16,26 @@ const DEDUPE_TAIL_BYTES = 16 * 1024;
 const MAX_PATH_CHARS = 4096;
 
 const BUCKET_ID_RE = /^[a-zA-Z0-9._-]{1,48}$/;
+const CLAUDE_FAMILY_RE = /^[a-z0-9._-]{1,32}$/i;
 const BANNED_BUCKET_IDS = new Set(['__proto__', 'constructor', 'prototype']);
 function isValidBucketId(id) {
   return typeof id === 'string' && BUCKET_ID_RE.test(id) && !BANNED_BUCKET_IDS.has(id);
+}
+function isValidClaudeFamily(family) {
+  if (typeof family !== 'string' || !CLAUDE_FAMILY_RE.test(family)) return false;
+  const fam = family.toLowerCase();
+  if (!/[a-z0-9]/.test(fam)) return false;
+  if (BANNED_BUCKET_IDS.has(fam)) return false;
+  const sepTokens = fam.split(/[-./\s]+/).filter(Boolean);
+  for (const tok of sepTokens) {
+    if (BANNED_BUCKET_IDS.has(tok)) return false;
+  }
+  const tokens = fam.split(/[-_./\s]+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  for (const tok of tokens) {
+    if (BANNED_BUCKET_IDS.has(tok)) return false;
+  }
+  return true;
 }
 const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 const WIN_DOS_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])$/i;
@@ -144,13 +161,27 @@ function parseClaudeStatusLineJson(raw, nowMs = Date.now()) {
     : null;
   if (!rateLimits) return null;
 
-  const mapping = [
-    ['five_hour', 'claude-5h'],
-    ['seven_day', 'claude-7d'],
-  ];
+  const staticMap = Object.create(null);
+  staticMap.five_hour = 'claude-5h';
+  staticMap.seven_day = 'claude-7d';
+  staticMap.seven_day_fable = 'claude-7d-fable';
+  staticMap.seven_day_opus = 'claude-7d-opus';
+  staticMap.seven_day_sonnet = 'claude-7d-sonnet';
+  staticMap.spend_limit = 'claude-spend';
+
   const buckets = Object.create(null);
-  let count = 0;
-  for (const [srcKey, bucketId] of mapping) {
+  for (const srcKey of Object.keys(rateLimits)) {
+    let bucketId = staticMap[srcKey] || '';
+    if (!bucketId) {
+      const m = /^seven_day_([a-z0-9._-]{1,32})$/i.exec(srcKey);
+      if (m) {
+        const family = m[1].toLowerCase();
+        if (isValidClaudeFamily(family)) {
+          bucketId = 'claude-7d-' + family;
+        }
+      }
+    }
+    if (!bucketId || !isValidBucketId(bucketId)) continue;
     const entry = rateLimits[srcKey];
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
     const rawPct = toFiniteNumber(entry.used_percentage);
@@ -163,9 +194,8 @@ function parseClaudeStatusLineJson(raw, nowMs = Date.now()) {
       resetAt: parseClaudeResetsAt(entry.resets_at),
       disabled: false,
     };
-    count += 1;
   }
-  if (count === 0) return null;
+  if (Object.keys(buckets).length === 0) return null;
   return {
     v: 1,
     ts: safeNowMs(nowMs),
@@ -183,11 +213,28 @@ function formatClaudeStatusLine(record) {
     ['claude-5h', '5h'],
     ['claude-7d', '7d'],
   ];
+  const seen = new Set();
   for (const [key, label] of defs) {
+    seen.add(key);
+    if (!Object.prototype.hasOwnProperty.call(record.buckets, key)) continue;
     const b = record.buckets[key];
     if (b && isFiniteStrictNumber(b.usedPct)) {
       parts.push(label + ': ' + Math.round(clamp(b.usedPct, 0, 100)) + '%');
     }
+  }
+  const extraKeys = Object.keys(record.buckets).filter((k) => !seen.has(k)).sort();
+  for (const key of extraKeys) {
+    const b = record.buckets[key];
+    if (!b || !isFiniteStrictNumber(b.usedPct)) continue;
+    let label = '';
+    if (key === 'claude-spend') {
+      label = 'spend';
+    } else if (key.startsWith('claude-7d-') && key.length > 'claude-7d-'.length) {
+      label = '7d-' + key.slice('claude-7d-'.length);
+    } else {
+      continue;
+    }
+    parts.push(label + ': ' + Math.round(clamp(b.usedPct, 0, 100)) + '%');
   }
   return parts.join(' | ');
 }
@@ -540,43 +587,250 @@ function readStdinBounded(maxBytes = MAX_STDIN_BYTES) {
   });
 }
 
+const STRICT_PCT_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+
+function parseStrictPct(raw, label) {
+  let n = NaN;
+  if (typeof raw === 'number') {
+    n = raw;
+  } else if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (!s || !STRICT_PCT_RE.test(s)) {
+      return { ok: false, error: 'Invalid percentage for ' + label + ': expected a finite number between 0 and 100.' };
+    }
+    n = Number(s);
+  } else {
+    return { ok: false, error: 'Invalid percentage for ' + label + ': expected a finite number between 0 and 100.' };
+  }
+  if (!Number.isFinite(n) || n < 0 || n > 100) {
+    return { ok: false, error: 'Out-of-range percentage for ' + label + ': must be between 0 and 100.' };
+  }
+  return { ok: true, value: n };
+}
+
+function buildManualClaudeRecord(opts, nowMs = Date.now()) {
+  if (!opts || typeof opts !== 'object') {
+    return { ok: false, error: 'Invalid manual Claude snapshot options.' };
+  }
+  if (Array.isArray(opts.unknownClaudeFlags) && opts.unknownClaudeFlags.length > 0) {
+    return { ok: false, error: 'Unknown Claude flag(s): ' + opts.unknownClaudeFlags.join(', ') };
+  }
+  if (Array.isArray(opts.unknownFlags) && opts.unknownFlags.length > 0) {
+    return { ok: false, error: 'Unknown flag(s): ' + opts.unknownFlags.join(', ') };
+  }
+  if (Array.isArray(opts.cliErrors) && opts.cliErrors.length > 0) {
+    return { ok: false, error: opts.cliErrors.join(' ') };
+  }
+
+  let weeklyResetAt = null;
+  if (opts.claudeResetAt !== undefined && opts.claudeResetAt !== null) {
+    weeklyResetAt = sanitizeIsoTs(opts.claudeResetAt);
+    if (weeklyResetAt === null) {
+      return { ok: false, error: 'Invalid --claude-reset-at timestamp: expected ISO-8601 (e.g. 2026-12-26T22:00:00Z).' };
+    }
+  }
+  let fiveHourResetAt = null;
+  if (opts.claude5hResetAt !== undefined && opts.claude5hResetAt !== null) {
+    fiveHourResetAt = sanitizeIsoTs(opts.claude5hResetAt);
+    if (fiveHourResetAt === null) {
+      return { ok: false, error: 'Invalid --claude-5h-reset-at timestamp: expected ISO-8601 (e.g. 2026-12-26T22:00:00Z).' };
+    }
+  }
+
+  const buckets = Object.create(null);
+  const putBucket = (bucketId, pctVal, resetAt) => {
+    if (Object.prototype.hasOwnProperty.call(buckets, bucketId)) {
+      return { ok: false, error: 'Duplicate or colliding Claude quota bucket: ' + bucketId };
+    }
+    const usedPct = round6(clamp(pctVal, 0, 100));
+    const remainingPct = round6(clamp(100 - usedPct, 0, 100));
+    buckets[bucketId] = {
+      usedPct,
+      remainingPct,
+      resetAt,
+      disabled: false,
+    };
+    return { ok: true };
+  };
+
+  if (opts.claude7d !== undefined) {
+    const p = parseStrictPct(opts.claude7d, '--claude-7d');
+    if (!p.ok) return p;
+    const put = putBucket('claude-7d', p.value, weeklyResetAt);
+    if (!put.ok) return put;
+  }
+  if (opts.claude7dFable !== undefined) {
+    const p = parseStrictPct(opts.claude7dFable, '--claude-7d-fable');
+    if (!p.ok) return p;
+    const put = putBucket('claude-7d-fable', p.value, weeklyResetAt);
+    if (!put.ok) return put;
+  }
+  if (opts.claude5h !== undefined) {
+    const p = parseStrictPct(opts.claude5h, '--claude-5h');
+    if (!p.ok) return p;
+    const put = putBucket('claude-5h', p.value, fiveHourResetAt);
+    if (!put.ok) return put;
+  }
+
+  const extraBuckets = Array.isArray(opts.claudeBuckets) ? opts.claudeBuckets : [];
+  for (const entry of extraBuckets) {
+    if (typeof entry !== 'string') {
+      return { ok: false, error: 'Invalid --claude-bucket entry: expected <name>=<pct>.' };
+    }
+    const eq = entry.indexOf('=');
+    if (eq < 0) {
+      return { ok: false, error: 'Invalid --claude-bucket entry: expected <name>=<pct>.' };
+    }
+    const rawName = entry.slice(0, eq).trim().toLowerCase();
+    const rawPct = entry.slice(eq + 1);
+    if (!rawName || rawName === 'claude-' || BANNED_BUCKET_IDS.has(rawName)) {
+      return { ok: false, error: 'Invalid --claude-bucket name.' };
+    }
+    const bucketId = rawName.startsWith('claude-') ? rawName : 'claude-7d-' + rawName;
+    if (!isValidBucketId(bucketId)) {
+      return { ok: false, error: 'Invalid --claude-bucket id: ' + bucketId };
+    }
+    if (bucketId.startsWith('claude-7d-') && !isValidClaudeFamily(bucketId.slice('claude-7d-'.length))) {
+      return { ok: false, error: 'Invalid --claude-bucket family: ' + bucketId };
+    }
+    const p = parseStrictPct(rawPct, '--claude-bucket ' + rawName);
+    if (!p.ok) return p;
+    const isWeekly = bucketId === 'claude-7d' || bucketId.startsWith('claude-7d-');
+    const resetAt = isWeekly ? weeklyResetAt : (bucketId === 'claude-5h' ? fiveHourResetAt : null);
+    const put = putBucket(bucketId, p.value, resetAt);
+    if (!put.ok) return put;
+  }
+
+  if (Object.keys(buckets).length === 0) {
+    return { ok: false, error: 'At least one Claude quota percentage is required (e.g. --claude-7d 62).' };
+  }
+  return {
+    ok: true,
+    record: {
+      v: 1,
+      ts: safeNowMs(nowMs),
+      source: 'claude',
+      buckets,
+    },
+  };
+}
+
 function parseCliArgs(argv) {
   const args = Array.isArray(argv) ? argv : [];
   let mode = '';
+  const modesSeen = new Set();
   let telemetryDir = '';
   let snapshotsPath = '';
   let agyBin = '';
+  let claude7d = undefined;
+  let claude7dFable = undefined;
+  let claude5h = undefined;
+  const claudeBuckets = [];
+  let claudeResetAt = undefined;
+  let claude5hResetAt = undefined;
+  const unknownClaudeFlags = [];
+  const unknownFlags = [];
+  const cliErrors = [];
+  const seenScalarFlags = new Set();
+  let hasClaudeOpt = false;
 
-  const takeValue = (idx, inlineVal) => {
-    if (inlineVal !== null) return { val: inlineVal, nextIdx: idx };
-    if (idx + 1 < args.length) return { val: args[idx + 1], nextIdx: idx + 1 };
-    return { val: '', nextIdx: idx };
+  const takeValue = (idx, inlineVal, flag) => {
+    if (inlineVal !== null) return { val: inlineVal, nextIdx: idx, missing: false };
+    if (idx + 1 < args.length && !String(args[idx + 1]).startsWith('--')) {
+      return { val: args[idx + 1], nextIdx: idx + 1, missing: false };
+    }
+    cliErrors.push('Missing value for flag ' + flag + '.');
+    return { val: '', nextIdx: idx, missing: true };
+  };
+
+  const markScalar = (flag) => {
+    if (seenScalarFlags.has(flag)) {
+      cliErrors.push('Duplicate flag: ' + flag + '.');
+      return false;
+    }
+    seenScalarFlags.add(flag);
+    return true;
   };
 
   for (let i = 0; i < args.length; i++) {
     const raw = args[i];
-    if (raw === '--antigravity') { mode = 'antigravity'; continue; }
-    if (raw === '--stdin-json') { mode = 'stdin-json'; continue; }
-    if (raw === '--claude-statusline') { mode = 'claude-statusline'; continue; }
+    if (raw === '--antigravity') { modesSeen.add('antigravity'); if (!mode) mode = 'antigravity'; continue; }
+    if (raw === '--stdin-json') { modesSeen.add('stdin-json'); if (!mode) mode = 'stdin-json'; continue; }
+    if (raw === '--claude-statusline') { modesSeen.add('claude-statusline'); if (!mode) mode = 'claude-statusline'; continue; }
+    if (raw === '--claude') { modesSeen.add('claude'); if (!mode) mode = 'claude'; continue; }
     const eq = raw.indexOf('=');
     const flag = eq >= 0 ? raw.slice(0, eq) : raw;
     const inlineVal = eq >= 0 ? raw.slice(eq + 1) : null;
     if (flag === '--telemetry-dir') {
-      const r = takeValue(i, inlineVal);
-      telemetryDir = r.val;
+      const r = takeValue(i, inlineVal, flag);
+      if (!r.missing) telemetryDir = r.val;
       i = r.nextIdx;
     } else if (flag === '--snapshots-path') {
-      const r = takeValue(i, inlineVal);
-      snapshotsPath = r.val;
+      const r = takeValue(i, inlineVal, flag);
+      if (!r.missing) snapshotsPath = r.val;
       i = r.nextIdx;
     } else if (flag === '--agy-bin') {
-      const r = takeValue(i, inlineVal);
-      agyBin = r.val;
+      const r = takeValue(i, inlineVal, flag);
+      if (!r.missing) agyBin = r.val;
       i = r.nextIdx;
+    } else if (flag === '--claude-7d') {
+      const r = takeValue(i, inlineVal, flag);
+      hasClaudeOpt = true;
+      if (markScalar(flag) && !r.missing) claude7d = r.val;
+      i = r.nextIdx;
+    } else if (flag === '--claude-7d-fable') {
+      const r = takeValue(i, inlineVal, flag);
+      hasClaudeOpt = true;
+      if (markScalar(flag) && !r.missing) claude7dFable = r.val;
+      i = r.nextIdx;
+    } else if (flag === '--claude-5h') {
+      const r = takeValue(i, inlineVal, flag);
+      hasClaudeOpt = true;
+      if (markScalar(flag) && !r.missing) claude5h = r.val;
+      i = r.nextIdx;
+    } else if (flag === '--claude-bucket') {
+      const r = takeValue(i, inlineVal, flag);
+      hasClaudeOpt = true;
+      if (!r.missing) claudeBuckets.push(r.val);
+      i = r.nextIdx;
+    } else if (flag === '--claude-reset-at') {
+      const r = takeValue(i, inlineVal, flag);
+      hasClaudeOpt = true;
+      if (markScalar(flag) && !r.missing) claudeResetAt = r.val;
+      i = r.nextIdx;
+    } else if (flag === '--claude-5h-reset-at') {
+      const r = takeValue(i, inlineVal, flag);
+      hasClaudeOpt = true;
+      if (markScalar(flag) && !r.missing) claude5hResetAt = r.val;
+      i = r.nextIdx;
+    } else if (flag.startsWith('--claude-')) {
+      unknownClaudeFlags.push(flag);
+    } else if (flag.startsWith('--')) {
+      unknownFlags.push(flag);
     }
   }
-  if (!mode) mode = 'antigravity';
-  return { mode, telemetryDir, snapshotsPath, agyBin };
+  if (modesSeen.size > 1) {
+    cliErrors.push('Conflicting mode flags: ' + [...modesSeen].map((m) => '--' + m).join(', ') + '.');
+  }
+  if (modesSeen.size >= 1 && !modesSeen.has('claude') && hasClaudeOpt) {
+    cliErrors.push('Claude quota flags cannot be combined with --' + [...modesSeen][0] + '.');
+  }
+  if (!mode) mode = hasClaudeOpt ? 'claude' : 'antigravity';
+  return {
+    mode,
+    telemetryDir,
+    snapshotsPath,
+    agyBin,
+    claude7d,
+    claude7dFable,
+    claude5h,
+    claudeBuckets,
+    claudeResetAt,
+    claude5hResetAt,
+    unknownClaudeFlags,
+    unknownFlags,
+    cliErrors,
+  };
 }
 
 function formatRecordSummary(record) {
@@ -605,10 +859,39 @@ function invokeAgyUsage(explicitBin) {
 
 async function runCli(argv = process.argv.slice(2)) {
   const opts = parseCliArgs(argv);
+  if (opts.mode !== 'claude-statusline') {
+    if (opts.unknownClaudeFlags && opts.unknownClaudeFlags.length > 0) {
+      process.stderr.write('[ERR] Unknown Claude flag(s): ' + opts.unknownClaudeFlags.join(', ') + '\n');
+      return 1;
+    }
+    if (opts.unknownFlags && opts.unknownFlags.length > 0) {
+      process.stderr.write('[ERR] Unknown flag(s): ' + opts.unknownFlags.join(', ') + '\n');
+      return 1;
+    }
+    if (opts.cliErrors && opts.cliErrors.length > 0) {
+      process.stderr.write('[ERR] ' + opts.cliErrors.join(' ') + '\n');
+      return 1;
+    }
+  }
   const snapshotsPath = resolveQuotaSnapshotsPath({
     telemetryDir: opts.telemetryDir,
     snapshotsPath: opts.snapshotsPath,
   });
+
+  if (opts.mode === 'claude') {
+    const res = buildManualClaudeRecord(opts);
+    if (!res.ok) {
+      process.stderr.write('[ERR] ' + res.error + '\n');
+      return 1;
+    }
+    const writeRes = appendQuotaSnapshot(snapshotsPath, res.record);
+    if (!writeRes.ok) {
+      process.stderr.write('[ERR] failed to append quota snapshot: ' + (writeRes.reason || 'unknown') + '\n');
+      return 1;
+    }
+    process.stdout.write(formatRecordSummary(res.record) + '\n');
+    return 0;
+  }
 
   if (opts.mode === 'claude-statusline') {
     const stdinRes = await readStdinBounded(MAX_STDIN_BYTES);
@@ -677,6 +960,8 @@ module.exports = {
   parseAgyUsageJson,
   parseClaudeStatusLineJson,
   formatClaudeStatusLine,
+  buildManualClaudeRecord,
+  parseCliArgs,
   appendQuotaSnapshot,
   resolveQuotaSnapshotsPath,
 };
